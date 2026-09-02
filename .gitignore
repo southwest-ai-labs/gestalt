@@ -1,0 +1,33 @@
+# Build artifacts
+target/
+gestalt_swarm/target/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Xavier runtime
+.xavier/
+data/
+metrics.db
+*.db-shm
+*.db-wal
+*.db
+
+# Environment
+.env
+.env.local
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Patch files
+*.patch
+
+# Audit notes
+audit_notes.md
+
+# Existing checkout
+/existing

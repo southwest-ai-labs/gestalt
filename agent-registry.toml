@@ -1,0 +1,17 @@
+
+[routing]
+strategy = "CapabilityMatch"
+
+[[agents]]
+name = "agent-a"
+provider = "local"
+model = "model-a"
+type = "Cli"
+capabilities = ["code", "test"]
+
+[[agents]]
+name = "agent-b"
+provider = "local"
+model = "model-b"
+type = "Cli"
+capabilities = ["web"]

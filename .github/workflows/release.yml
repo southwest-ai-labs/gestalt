@@ -1,0 +1,139 @@
+name: Build and Release
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TARGET_DIR: target
+
+jobs:
+  quality-gate:
+    name: Quality Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cargo Fmt
+        run: cargo fmt --all --check
+
+      - name: Cargo Test And Check
+        run: |
+          cargo test -p gestalt_core --all-targets
+          cargo test -p gestalt_cli --all-targets
+          cargo test -p gestalt-router --all-targets
+          cargo test -p gestalt-state --all-targets
+          cargo test -p gestalt-ws --all-targets
+          cargo test -p gestalt-search --all-targets
+          cargo check \
+            -p synapse-agentic \
+            -p gestalt-merge \
+            -p gestalt_mcp \
+            -p gestalt-proto \
+            --all-targets
+
+      - name: Cargo Build All Features
+        run: cargo build --workspace --all-features --all-targets
+
+  build-cli:
+    name: Build CLI
+    runs-on: ${{ matrix.os }}
+    needs: [quality-gate]
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+        include:
+          - os: windows-latest
+            artifact_name: gestalt-cli-windows
+            binary_path: target/release/gestalt_cli.exe
+            rename_binary: gestalt-cli-windows.exe
+          - os: ubuntu-latest
+            artifact_name: gestalt-cli-linux
+            binary_path: target/release/gestalt_cli
+            rename_binary: gestalt-cli-linux
+          - os: macos-latest
+            artifact_name: gestalt-cli-macos
+            binary_path: target/release/gestalt_cli
+            rename_binary: gestalt-cli-macos
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+      - name: Build CLI
+        run: cargo build --release -p gestalt_cli
+      - name: Rename CLI Binary
+        run: |
+          mv ${{ matrix.binary_path }} ${{ matrix.binary_path }}.tmp
+          mv ${{ matrix.binary_path }}.tmp target/release/${{ matrix.rename_binary }}
+        shell: bash
+      - name: Upload CLI Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: target/release/${{ matrix.rename_binary }}
+
+  create-release:
+    name: Create Release
+    needs: [quality-gate, build-cli]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Windows CLI
+        uses: actions/download-artifact@v8
+        with:
+          name: gestalt-cli-windows
+          path: release-assets
+
+      - name: Download Linux CLI
+        uses: actions/download-artifact@v8
+        with:
+          name: gestalt-cli-linux
+          path: release-assets
+
+      - name: Download macOS CLI
+        uses: actions/download-artifact@v8
+        with:
+          name: gestalt-cli-macos
+          path: release-assets
+
+      - name: Generate Release Tag
+        id: tag
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG_NAME="${{ github.ref_name }}"
+          else
+            TAG_NAME="v1.0.0-${{ github.sha }}"
+          fi
+          echo "release_tag=$TAG_NAME" >> $GITHUB_OUTPUT
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.tag.outputs.release_tag }}
+          name: Gestalt ${{ steps.tag.outputs.release_tag }}
+          draft: false
+          prerelease: false
+          files: |
+            release-assets/gestalt-cli-windows/gestalt-cli-windows.exe
+            release-assets/gestalt-cli-linux/gestalt-cli-linux
+            release-assets/gestalt-cli-macos/gestalt-cli-macos
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
