@@ -129,18 +129,41 @@ impl Tool for SearchCodeTool {
     }
 }
 
-/// Shell interpreters that must never be reachable as argv[0]: invoking one
-/// would re-open arbitrary shell execution (`sh -c ...`).
-const SHELL_INTERPRETERS: &[&str] = &[
-    "sh",
-    "bash",
-    "zsh",
-    "dash",
-    "fish",
-    "env",
-    "cmd",
-    "powershell",
-    "pwsh",
+/// Programs `execute_shell` may run, as bare argv[0] names only (no `/`).
+///
+/// `date` is the single addition to the mandated list: the planner in
+/// `proactive.rs` instructs the model to obtain the current time via
+/// `execute_shell` (the `date` command), so dropping it would break that
+/// existing in-repo contract. Setting the clock (`date -s`/`--set`) is
+/// rejected in `validate_program_args`.
+const ALLOWED_PROGRAMS: &[&str] = &[
+    "cargo", "git", "ls", "cat", "rg", "grep", "head", "tail", "wc", "echo", "pwd", "mkdir", "cp",
+    "mv", "touch", "diff", "sort", "uniq", "date",
+];
+
+/// Environment variables never inherited by the executed child. Each one
+/// names a helper program (ssh command, pager, external diff, editor, ...)
+/// that an allowed tool would spawn, i.e. an execution channel bypassing
+/// the argv allowlist; `GIT_DIR`/`GIT_WORK_TREE`/index vars can also
+/// redirect git to a repository outside the workspace.
+const STRIPPED_ENV_VARS: &[&str] = &[
+    "GIT_SSH_COMMAND",
+    "GIT_SSH",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_PAGER",
+    "PAGER",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "GIT_EDITOR",
+    "EDITOR",
+    "VISUAL",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "RIPGREP_CONFIG_PATH",
 ];
 
 /// Lexically normalize a path: drop `.` components and resolve `..` against
@@ -175,56 +198,356 @@ fn is_tilde_path(candidate: &str) -> bool {
         })
 }
 
+/// Resolve `path` (against `base` when relative) the way the filesystem
+/// would: lexically normalize `..`/`.`, then canonicalize the longest
+/// existing prefix — resolving every symlink in it — and append the
+/// remaining (not yet existing) suffix. A broken symlink as the deepest
+/// existing component is followed manually so `link -> /outside/missing`
+/// still resolves outside instead of looking lexically inside.
+fn resolve_path(path: &Path, base: &Path, depth: usize) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    };
+    let normalized = normalize_path(&absolute);
+
+    let mut existing = normalized.clone();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    while existing.symlink_metadata().is_err() {
+        match existing.file_name() {
+            Some(name) => {
+                suffix.push(name.to_os_string());
+                existing.pop();
+            },
+            None => break,
+        }
+    }
+
+    let mut resolved = match existing.canonicalize() {
+        Ok(p) => p,
+        Err(_) => {
+            let is_symlink = existing
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_symlink());
+            if is_symlink && depth < 40 {
+                match std::fs::read_link(&existing) {
+                    Ok(target) => {
+                        let parent = existing
+                            .parent()
+                            .map(Path::to_path_buf)
+                            .unwrap_or_else(|| PathBuf::from("/"));
+                        resolve_path(&target, &parent, depth + 1)
+                    },
+                    Err(_) => normalize_path(&existing),
+                }
+            } else {
+                normalize_path(&existing)
+            }
+        },
+    };
+    for name in suffix.iter().rev() {
+        resolved.push(name);
+    }
+    normalize_path(&resolved)
+}
+
+fn canonical_workspace(workspace: &Path) -> PathBuf {
+    if workspace.is_absolute() {
+        resolve_path(workspace, Path::new("/"), 0)
+    } else {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+        resolve_path(workspace, &cwd, 0)
+    }
+}
+
 fn validate_path_candidate(candidate: &str, workspace: &Path) -> anyhow::Result<()> {
+    if candidate.is_empty() {
+        return Ok(());
+    }
     if is_tilde_path(candidate) {
         anyhow::bail!(
             "path '{}' escapes the workspace: '~' home references are not allowed",
             candidate
         );
     }
-    let path = Path::new(candidate);
-    if path.is_absolute() {
-        let normalized = normalize_path(path);
-        if !normalized.starts_with(workspace) {
-            anyhow::bail!(
-                "path '{}' is outside the workspace '{}'",
-                candidate,
-                workspace.display()
-            );
-        }
-    } else if path.components().any(|c| matches!(c, Component::ParentDir)) {
-        let normalized = normalize_path(&workspace.join(path));
-        if !normalized.starts_with(workspace) {
-            anyhow::bail!(
-                "path '{}' escapes the workspace '{}' via '..'",
-                candidate,
-                workspace.display()
-            );
-        }
+    let resolved = resolve_path(Path::new(candidate), workspace, 0);
+    if !resolved.starts_with(workspace) {
+        anyhow::bail!(
+            "path '{}' is outside the workspace '{}' (resolves to '{}')",
+            candidate,
+            workspace.display(),
+            resolved.display()
+        );
     }
     Ok(())
 }
 
 fn validate_argument_path(arg: &str, workspace: &Path) -> anyhow::Result<()> {
-    // Check the argument itself and, for `--flag=value` forms, the value part.
+    // Every argument is checked as a potential path: plain words resolve
+    // inside the workspace harmlessly, while absolute paths, `..` escapes
+    // and symlinks (including through symlinked parents) pointing outside
+    // are rejected.
     validate_path_candidate(arg, workspace)?;
+    // `--flag=<path>` form: check the value part as a path too.
     if let Some((_, value)) = arg.split_once('=') {
         validate_path_candidate(value, workspace)?;
+    }
+    // Attached short-flag form `-f<path>` / `-C<path>` / `-I<path>`:
+    // validate the attached value when it looks like a path.
+    if !arg.starts_with("--") {
+        if let Some(short) = arg.strip_prefix('-') {
+            let mut char_indices = short.char_indices();
+            let _ = char_indices.next();
+            if let Some((rest_start, _)) = char_indices.next() {
+                let rest = &short[rest_start..];
+                if rest.starts_with('/')
+                    || rest.starts_with("../")
+                    || rest == ".."
+                    || is_tilde_path(rest)
+                {
+                    validate_path_candidate(rest, workspace)?;
+                }
+            }
+        }
     }
     Ok(())
 }
 
+/// Arguments before a `--` separator: tokens after it are operands
+/// (usually pathspecs), never options, so flag-based rejections stop there.
+fn tokens_before_separator(args: &[String]) -> &[String] {
+    match args.iter().position(|a| a == "--") {
+        Some(i) => &args[..i],
+        None => args,
+    }
+}
+
+fn validate_git_args(args: &[String], workspace: &Path) -> anyhow::Result<()> {
+    let tokens = tokens_before_separator(args);
+    for arg in tokens {
+        if arg == "-c" || (arg.starts_with("-c") && arg.len() > 2) {
+            anyhow::bail!(
+                "git '{}' is not allowed: -c injects configuration (e.g. core.sshCommand)",
+                arg
+            );
+        }
+        if arg == "--config-env" || arg.starts_with("--config-env=") {
+            anyhow::bail!(
+                "git '{}' is not allowed: --config-env injects configuration from the environment",
+                arg
+            );
+        }
+        if arg == "--config" || arg.starts_with("--config=") {
+            anyhow::bail!(
+                "git '{}' is not allowed: --config injects configuration (clone/init)",
+                arg
+            );
+        }
+        if arg == "--exec-path" || arg.starts_with("--exec-path=") {
+            anyhow::bail!(
+                "git '{}' is not allowed: --exec-path redirects git helper programs",
+                arg
+            );
+        }
+        if arg == "--upload-pack"
+            || arg.starts_with("--upload-pack=")
+            || arg == "--receive-pack"
+            || arg.starts_with("--receive-pack=")
+            || arg == "--template"
+            || arg.starts_with("--template=")
+        {
+            anyhow::bail!(
+                "git '{}' is not allowed: it selects an external helper program or template directory",
+                arg
+            );
+        }
+        if arg.starts_with("ext::") {
+            anyhow::bail!(
+                "git '{}' is not allowed: the ext:: transport executes an external command",
+                arg
+            );
+        }
+    }
+
+    // Parse global options to find the subcommand; `-C <dir>` must stay
+    // inside the workspace. Value-taking globals are skipped (the generic
+    // argument-path check still validates their values).
+    let mut idx = 0;
+    let mut subcommand: Option<&str> = None;
+    while idx < tokens.len() {
+        let tok = &tokens[idx];
+        if tok == "-C" {
+            match tokens.get(idx + 1) {
+                Some(dir) => {
+                    validate_path_candidate(dir, workspace).map_err(|e| {
+                        anyhow::anyhow!("git -C '{}' resolves outside the workspace: {}", dir, e)
+                    })?;
+                },
+                None => anyhow::bail!("git -C requires a directory argument"),
+            }
+            idx += 2;
+            continue;
+        }
+        if tok.starts_with("-C") && !tok.starts_with("--") && tok.len() > 2 {
+            validate_path_candidate(&tok[2..], workspace).map_err(|e| {
+                anyhow::anyhow!("git '{}' resolves outside the workspace: {}", tok, e)
+            })?;
+            idx += 1;
+            continue;
+        }
+        if matches!(
+            tok.as_str(),
+            "--git-dir" | "--work-tree" | "--super-prefix" | "--namespace"
+        ) {
+            idx += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        subcommand = Some(tok.as_str());
+        idx += 1;
+        break;
+    }
+
+    if let Some(sub) = subcommand {
+        if sub.starts_with('!') {
+            anyhow::bail!(
+                "git subcommand '{}' is not allowed: '!'-aliases execute shell commands",
+                sub
+            );
+        }
+        if sub == "config" {
+            for arg in &tokens[idx..] {
+                let lower = arg.to_lowercase();
+                let key = lower.split('=').next().unwrap_or(&lower);
+                if key == "core.sshcommand"
+                    || key == "core.pager"
+                    || key == "core.hookspath"
+                    || key == "credential.helper"
+                    || key == "alias"
+                    || key.starts_with("alias.")
+                    || lower.contains("core.sshcommand")
+                    || lower.contains("core.pager")
+                {
+                    anyhow::bail!(
+                        "git config '{}' is not allowed: it sets a helper program (ssh command, pager, hooks, credential helper or alias)",
+                        arg
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_cargo_args(args: &[String]) -> anyhow::Result<()> {
+    let tokens = tokens_before_separator(args);
+    for arg in tokens {
+        if arg == "--config" || arg.starts_with("--config=") {
+            anyhow::bail!(
+                "cargo '{}' is not allowed: --config can redirect rustc, runners and registries",
+                arg
+            );
+        }
+        if arg.starts_with("-Z") {
+            anyhow::bail!(
+                "cargo '{}' is not allowed: -Z enables unstable options",
+                arg
+            );
+        }
+    }
+
+    // The subcommand is the first non-flag token (skipping `+toolchain`
+    // selectors and the value of `--color`); `cargo install` downloads and
+    // builds arbitrary crates and is never allowed here.
+    let mut idx = 0;
+    while idx < tokens.len() {
+        let tok = &tokens[idx];
+        if tok == "--color" {
+            idx += 2;
+            continue;
+        }
+        if tok.starts_with('-') || tok.starts_with('+') {
+            idx += 1;
+            continue;
+        }
+        if tok == "install" {
+            anyhow::bail!("cargo install is not allowed: it builds arbitrary external crates");
+        }
+        break;
+    }
+    Ok(())
+}
+
+fn validate_program_args(program: &str, args: &[String], workspace: &Path) -> anyhow::Result<()> {
+    let tokens = tokens_before_separator(args);
+    match program {
+        "git" => validate_git_args(args, workspace),
+        "cargo" => validate_cargo_args(args),
+        "rg" => {
+            for arg in tokens {
+                if arg == "--pre"
+                    || arg.starts_with("--pre=")
+                    || arg == "--hostname-bin"
+                    || arg.starts_with("--hostname-bin=")
+                {
+                    anyhow::bail!(
+                        "rg '{}' is not allowed: it executes an external preprocessor/hostname program",
+                        arg
+                    );
+                }
+            }
+            Ok(())
+        },
+        "sort" => {
+            for arg in tokens {
+                if arg == "--compress-program" || arg.starts_with("--compress-program=") {
+                    anyhow::bail!(
+                        "sort '{}' is not allowed: --compress-program executes an external program",
+                        arg
+                    );
+                }
+            }
+            Ok(())
+        },
+        "date" => {
+            for arg in tokens {
+                if arg == "-s"
+                    || arg == "--set"
+                    || arg.starts_with("--set=")
+                    || (arg.starts_with("-s") && !arg.starts_with("--"))
+                {
+                    anyhow::bail!(
+                        "date '{}' is not allowed: setting the system clock is not permitted",
+                        arg
+                    );
+                }
+            }
+            Ok(())
+        },
+        _ => Ok(()),
+    }
+}
+
 /// Parse `command` into argv and validate it for direct (no-shell) execution
-/// inside `workspace`. Shell metacharacters (`$()`, `|`, `>`, ...) are *not*
-/// rejected: without a shell they are passed to the program as literals.
-/// Rejected: empty commands, shell interpreters as argv[0], an argv[0]
-/// containing `/` that resolves outside the workspace, and arguments whose
-/// path escapes the workspace (absolute outside it, `~`, escaping `..`).
+/// inside `workspace`.
+///
+/// Allowlist, not denylist: argv[0] must be a bare program name in
+/// [`ALLOWED_PROGRAMS`]. Interpreters/shells and program-launching utilities
+/// get explicit rejections (they are also absent from the allowlist, which
+/// is what ultimately excludes them). Shell metacharacters (`$()`, `|`,
+/// `>`, ...) are *not* rejected: without a shell they are passed to the
+/// program as literals. Every argument is resolved like a path
+/// (canonicalizing the longest existing prefix, symlinks included) and
+/// rejected when it lands outside the workspace.
 fn parse_shell_command(command: &str, workspace: &Path) -> anyhow::Result<Vec<String>> {
     if command.trim().is_empty() {
         anyhow::bail!("command is empty");
     }
-    let workspace = normalize_path(workspace);
+    let workspace = canonical_workspace(workspace);
     let argv = shlex::split(command)
         .ok_or_else(|| anyhow::anyhow!("command has unbalanced quotes: '{}'", command))?;
     let (program, args) = argv
@@ -234,39 +557,53 @@ fn parse_shell_command(command: &str, workspace: &Path) -> anyhow::Result<Vec<St
     if program.is_empty() {
         anyhow::bail!("command is empty: argv[0] must not be empty");
     }
-    let file_name = Path::new(program)
+    let bare_name = Path::new(program)
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(program.as_str());
-    if SHELL_INTERPRETERS.contains(&program.as_str()) || SHELL_INTERPRETERS.contains(&file_name) {
-        anyhow::bail!(
-            "shell interpreter '{}' is not allowed: commands run without a shell",
-            program
-        );
+    match bare_name {
+        "sh" | "bash" | "zsh" | "dash" | "fish" | "ksh" | "csh" | "tcsh" | "cmd" | "powershell"
+        | "pwsh" => {
+            anyhow::bail!(
+                "shell interpreter '{}' is not allowed: commands run without a shell",
+                program
+            );
+        },
+        "python" | "python3" | "perl" | "node" | "ruby" | "deno" | "php" | "lua" => {
+            anyhow::bail!(
+                "interpreter '{}' is not allowlisted: inline-code execution (python -c, perl -e, node -e, ruby -e, deno eval, ...) is not allowed",
+                program
+            );
+        },
+        "find" => {
+            anyhow::bail!(
+                "'find' is not allowlisted: find -exec/-execdir/-ok execute arbitrary programs"
+            );
+        },
+        "xargs" | "env" | "nohup" | "timeout" | "sudo" | "su" | "doas" => {
+            anyhow::bail!(
+                "'{}' is not allowlisted: it launches arbitrary programs",
+                program
+            );
+        },
+        _ => {},
     }
     if program.contains('/') || program.contains('\\') {
-        // Validate the program as written first (catches `~` and absolute
-        // paths outside the workspace), then the joined form (catches
-        // relative paths, e.g. `./tool` and `../tool`, escaping via `..`).
-        validate_path_candidate(program, &workspace).map_err(|e| {
-            anyhow::anyhow!(
-                "program '{}' resolves outside the workspace: {}",
-                program,
-                e
-            )
-        })?;
-        if !Path::new(program).is_absolute() {
-            let candidate = workspace.join(program).to_string_lossy().into_owned();
-            validate_path_candidate(&candidate, &workspace).map_err(|e| {
-                anyhow::anyhow!(
-                    "program '{}' resolves outside the workspace: {}",
-                    program,
-                    e
-                )
-            })?;
-        }
+        anyhow::bail!(
+            "program '{}' is not allowlisted: only bare program names are accepted ({}), paths such as './tool' or '/usr/bin/cat' are not",
+            program,
+            ALLOWED_PROGRAMS.join(", ")
+        );
+    }
+    if !ALLOWED_PROGRAMS.contains(&program.as_str()) {
+        anyhow::bail!(
+            "program '{}' is not in the execute_shell allowlist: {}",
+            program,
+            ALLOWED_PROGRAMS.join(", ")
+        );
     }
 
+    validate_program_args(program, args, &workspace)?;
     for arg in args {
         validate_argument_path(arg, &workspace)?;
     }
@@ -281,10 +618,12 @@ impl Tool for ExecuteShellTool {
         "execute_shell"
     }
     fn description(&self) -> &str {
-        "Execute a program directly (no shell) in the project directory. \
-         The command is parsed into argv; pipes, redirections, chaining and \
-         expansions are not interpreted and are passed as literal arguments. \
-         Paths must stay inside the workspace."
+        "Execute an allowlisted program directly (no shell) in the project \
+         directory. Allowed programs: cargo, git, ls, cat, rg, grep, head, \
+         tail, wc, echo, pwd, mkdir, cp, mv, touch, diff, sort, uniq, date \
+         (bare names only). The command is parsed into argv; pipes, \
+         redirections, chaining and expansions are not interpreted and are \
+         passed as literal arguments. Paths must stay inside the workspace."
     }
     fn parameters(&self) -> Value {
         json!({
@@ -309,6 +648,12 @@ impl Tool for ExecuteShellTool {
 
         let mut cmd = tokio::process::Command::new(&argv[0]);
         cmd.args(&argv[1..]).current_dir(&workspace);
+        // GIT_SSH_COMMAND / GIT_EXTERNAL_DIFF / GIT_PAGER (and similar
+        // helper-program variables) must not reach the child: they would
+        // run a program outside the allowlist.
+        for var in STRIPPED_ENV_VARS {
+            cmd.env_remove(var);
+        }
 
         cmd.kill_on_drop(true);
         let output_res = time::timeout(std::time::Duration::from_secs(30), cmd.output())
@@ -802,7 +1147,7 @@ mod tests {
     }
 
     #[test]
-    fn shell_command_rejects_home_and_outside_workspace_paths() {
+    fn execute_shell_rejects_home_and_outside_workspace_paths() {
         // The original denylist bypass: no metacharacters, just a `~` path.
         assert!(parse("cat ~/.ssh/id_rsa").is_err());
         assert!(parse("cat ~").is_err());
@@ -813,7 +1158,7 @@ mod tests {
     }
 
     #[test]
-    fn shell_command_rejects_shell_interpreters_and_empty() {
+    fn execute_shell_rejects_shell_interpreters_and_empty() {
         assert!(parse("sh -c ls").is_err());
         assert!(parse("bash -c ls").is_err());
         assert!(parse("env ls").is_err());
@@ -823,14 +1168,19 @@ mod tests {
     }
 
     #[test]
-    fn shell_command_rejects_program_paths_outside_workspace() {
+    fn execute_shell_rejects_program_paths_outside_workspace() {
         assert!(parse("/usr/bin/cat src/main.rs").is_err());
         assert!(parse("../outside/tool").is_err());
         assert!(parse("~/tool").is_err());
+        // Allowlist takes bare names only, even for inside-workspace paths:
+        // `./scripts/tool.sh` and absolute program paths are no longer run.
+        assert!(parse("./scripts/tool.sh arg").is_err());
+        assert!(parse("/workspace/project/tool arg").is_err());
+        assert!(parse("/workspace/project/ls arg").is_err());
     }
 
     #[test]
-    fn shell_command_accepts_workspace_relative_commands() {
+    fn execute_shell_accepts_workspace_relative_commands() {
         assert_eq!(parse("ls src").unwrap(), vec!["ls", "src"]);
         assert_eq!(parse("ls -la").unwrap(), vec!["ls", "-la"]);
         assert_eq!(
@@ -838,21 +1188,176 @@ mod tests {
             vec!["cat", "src/../Cargo.toml"]
         );
         assert_eq!(
-            parse("./scripts/tool.sh arg").unwrap(),
-            vec!["./scripts/tool.sh", "arg"]
-        );
-        assert_eq!(
-            parse("/workspace/project/tool arg").unwrap(),
-            vec!["/workspace/project/tool", "arg"]
-        );
-        assert_eq!(
             parse("echo 'hello world'").unwrap(),
             vec!["echo", "hello world"]
+        );
+        assert_eq!(parse("git status").unwrap(), vec!["git", "status"]);
+        assert_eq!(
+            parse("cargo test -p gestalt_core execute_shell").unwrap(),
+            vec!["cargo", "test", "-p", "gestalt_core", "execute_shell"]
+        );
+        // `date` is allowlisted for the proactive planner's time queries.
+        assert_eq!(
+            parse("date '+%Y-%m-%d'").unwrap(),
+            vec!["date", "+%Y-%m-%d"]
         );
     }
 
     #[test]
-    fn shell_command_passes_expansions_and_metacharacters_literally() {
+    fn execute_shell_rejects_non_allowlisted_programs() {
+        for cmd in [
+            "rm -rf build",
+            "curl https://example.com/seed",
+            "wget https://example.com/seed",
+            "chmod +x tool",
+            "tee out.txt",
+            "dd if=/dev/zero of=out",
+        ] {
+            assert!(parse(cmd).is_err(), "expected rejection: {}", cmd);
+        }
+    }
+
+    #[test]
+    fn execute_shell_rejects_inline_code_interpreters() {
+        for cmd in [
+            "python -c 'print(1)'",
+            "python3 -c 'import os'",
+            "python3 script.py",
+            "perl -e 'print 1'",
+            "node -e 'console.log(1)'",
+            "ruby -e 'puts 1'",
+            "deno eval 'console.log(1)'",
+            "/usr/bin/python3 -c 'print(1)'",
+        ] {
+            assert!(parse(cmd).is_err(), "expected rejection: {}", cmd);
+        }
+    }
+
+    #[test]
+    fn execute_shell_rejects_program_launcher_utilities() {
+        for cmd in [
+            "find . -exec ls {} +",
+            "find . -execdir ls {} +",
+            "find . -ok ls {} +",
+            "find . -name '*.rs'",
+            "xargs -I{} ls {}",
+            "env ls",
+            "env FOO=bar ls",
+            "nohup echo hi",
+            "timeout 1 ls",
+            "sudo ls",
+            "sudo -u root ls",
+        ] {
+            assert!(parse(cmd).is_err(), "expected rejection: {}", cmd);
+        }
+    }
+
+    #[test]
+    fn execute_shell_rejects_git_config_injection() {
+        for cmd in [
+            "git -c core.sshCommand=evil status",
+            "git -c core.pager=evil log",
+            "git --config-env=GIT_SSH_COMMAND=evil status",
+            "git --config-env GIT_SSH_COMMAND=evil status",
+            "git --exec-path=/tmp/evil status",
+            "git --exec-path /tmp/evil status",
+            "git -C /tmp status",
+            "git -C ../outside status",
+            "git -C../outside status",
+            "git clone -c core.sshCommand=evil https://example.com/r.git",
+            "git clone --config core.sshCommand=evil https://example.com/r.git",
+            "git clone ext::sh -c evil",
+            "git !evil",
+            "git config core.sshCommand evil",
+            "git config Core.SSHCommand evil",
+            "git config core.pager less",
+            "git config alias.pwn '!evil'",
+        ] {
+            assert!(parse(cmd).is_err(), "expected rejection: {}", cmd);
+        }
+        // `-C` inside the workspace and ordinary git use stay accepted.
+        assert_eq!(
+            parse("git -C src status").unwrap(),
+            vec!["git", "-C", "src", "status"]
+        );
+        assert!(parse("git -C/workspace/project status").is_ok());
+        assert!(parse("git config user.name tester").is_ok());
+        assert!(parse("git log --oneline -5").is_ok());
+    }
+
+    #[test]
+    fn execute_shell_rejects_cargo_config_unstable_and_install() {
+        for cmd in [
+            "cargo install serde",
+            "cargo +stable install serde",
+            "cargo --color always install serde",
+            "cargo --config build.rustflags=['-Ctarget-cpu=native'] build",
+            "cargo build --config=.cargo/config.toml",
+            "cargo -Z unstable-options build",
+            "cargo build -Zunstable-options",
+        ] {
+            assert!(parse(cmd).is_err(), "expected rejection: {}", cmd);
+        }
+        assert!(parse("cargo test -p gestalt_core execute_shell").is_ok());
+        assert!(parse("cargo build --release --locked").is_ok());
+    }
+
+    #[test]
+    fn execute_shell_rejects_other_program_execution_flags() {
+        for cmd in [
+            "rg --pre /tmp/tool pattern",
+            "rg --pre=/tmp/tool pattern",
+            "rg --hostname-bin /tmp/tool pattern",
+            "sort --compress-program=gzip file.txt",
+            "sort --compress-program gzip file.txt",
+            "date -s '2026-01-01 00:00:00'",
+            "date --set '2026-01-01'",
+        ] {
+            assert!(parse(cmd).is_err(), "expected rejection: {}", cmd);
+        }
+        assert!(parse("rg pattern src").is_ok());
+        assert!(parse("sort file.txt").is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_shell_rejects_symlink_escaping_workspace() {
+        let unique = format!(
+            "gestalt-execute-shell-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let base = std::env::temp_dir().join(unique);
+        let workspace = base.join("ws");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "secret").unwrap();
+        std::fs::write(workspace.join("real.txt"), "real").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.txt"), workspace.join("link.txt")).unwrap();
+        std::os::unix::fs::symlink(&outside, workspace.join("linkdir")).unwrap();
+        std::os::unix::fs::symlink(workspace.join("real.txt"), workspace.join("inside-link"))
+            .unwrap();
+
+        // A symlink inside the workspace pointing outside must not pass,
+        // whether addressed directly or through a symlinked parent dir.
+        assert!(parse_shell_command("cat link.txt", &workspace).is_err());
+        assert!(parse_shell_command("cat linkdir/secret.txt", &workspace).is_err());
+        assert!(parse_shell_command("touch linkdir/new.txt", &workspace).is_err());
+        assert!(parse_shell_command("cp real.txt linkdir/copied.txt", &workspace).is_err());
+
+        // Symlinks resolving inside the workspace remain accepted.
+        assert!(parse_shell_command("cat inside-link", &workspace).is_ok());
+        assert!(parse_shell_command("cat real.txt", &workspace).is_ok());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn execute_shell_passes_expansions_and_metacharacters_literally() {
         // No shell runs the command, so these are plain argv tokens:
         // `$(whoami)` is printed by echo, never executed or expanded.
         assert_eq!(parse("echo $(whoami)").unwrap(), vec!["echo", "$(whoami)"]);
