@@ -2,7 +2,7 @@ use crate::context::scanner;
 use crate::domain::rag::embeddings::{DummyEmbeddingModel, EmbeddingModel};
 use crate::ports::outbound::repo_manager::{RepoManager, VectorDb};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use synapse_agentic::prelude::*;
 use tokio::time;
@@ -129,27 +129,148 @@ impl Tool for SearchCodeTool {
     }
 }
 
-fn validate_shell_command(command: &str) -> anyhow::Result<()> {
-    let forbidden = [
-        ";", "&&", "||", "|", "`", "$", "$(", "${", ">", "<", "\n", "\r", "#", "//", "/*", "*/",
-    ];
-    for token in forbidden {
-        if command.contains(token) {
+/// Shell interpreters that must never be reachable as argv[0]: invoking one
+/// would re-open arbitrary shell execution (`sh -c ...`).
+const SHELL_INTERPRETERS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "fish",
+    "env",
+    "cmd",
+    "powershell",
+    "pwsh",
+];
+
+/// Lexically normalize a path: drop `.` components and resolve `..` against
+/// preceding components without touching the filesystem.
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {},
+            Component::ParentDir => {
+                if !out.pop() {
+                    // Nothing to pop (relative path escaping its root):
+                    // keep the `..` so the containment check can reject it.
+                    out.push("..");
+                }
+            },
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn is_tilde_path(candidate: &str) -> bool {
+    // `~`, `~/...`, `~\...` and `~user/...` home-directory references.
+    candidate == "~"
+        || candidate.strip_prefix('~').is_some_and(|rest| {
+            !rest.is_empty() && rest.starts_with(['/', '\\'])
+                || rest
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_')
+        })
+}
+
+fn validate_path_candidate(candidate: &str, workspace: &Path) -> anyhow::Result<()> {
+    if is_tilde_path(candidate) {
+        anyhow::bail!(
+            "path '{}' escapes the workspace: '~' home references are not allowed",
+            candidate
+        );
+    }
+    let path = Path::new(candidate);
+    if path.is_absolute() {
+        let normalized = normalize_path(path);
+        if !normalized.starts_with(workspace) {
             anyhow::bail!(
-                "command contains forbidden shell metacharacter: {{}} ({})",
-                token
+                "path '{}' is outside the workspace '{}'",
+                candidate,
+                workspace.display()
+            );
+        }
+    } else if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        let normalized = normalize_path(&workspace.join(path));
+        if !normalized.starts_with(workspace) {
+            anyhow::bail!(
+                "path '{}' escapes the workspace '{}' via '..'",
+                candidate,
+                workspace.display()
             );
         }
     }
-    if command.contains("$(")
-        || command.contains("${")
-        || command.contains("<<<")
-        || command.contains("2>&1")
-        || command.contains("1>&2")
-    {
-        anyhow::bail!("command contains forbidden expansion pattern");
+    Ok(())
+}
+
+fn validate_argument_path(arg: &str, workspace: &Path) -> anyhow::Result<()> {
+    // Check the argument itself and, for `--flag=value` forms, the value part.
+    validate_path_candidate(arg, workspace)?;
+    if let Some((_, value)) = arg.split_once('=') {
+        validate_path_candidate(value, workspace)?;
     }
     Ok(())
+}
+
+/// Parse `command` into argv and validate it for direct (no-shell) execution
+/// inside `workspace`. Shell metacharacters (`$()`, `|`, `>`, ...) are *not*
+/// rejected: without a shell they are passed to the program as literals.
+/// Rejected: empty commands, shell interpreters as argv[0], an argv[0]
+/// containing `/` that resolves outside the workspace, and arguments whose
+/// path escapes the workspace (absolute outside it, `~`, escaping `..`).
+fn parse_shell_command(command: &str, workspace: &Path) -> anyhow::Result<Vec<String>> {
+    if command.trim().is_empty() {
+        anyhow::bail!("command is empty");
+    }
+    let workspace = normalize_path(workspace);
+    let argv = shlex::split(command)
+        .ok_or_else(|| anyhow::anyhow!("command has unbalanced quotes: '{}'", command))?;
+    let (program, args) = argv
+        .split_first()
+        .ok_or_else(|| anyhow::anyhow!("command is empty"))?;
+
+    if program.is_empty() {
+        anyhow::bail!("command is empty: argv[0] must not be empty");
+    }
+    let file_name = Path::new(program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(program.as_str());
+    if SHELL_INTERPRETERS.contains(&program.as_str()) || SHELL_INTERPRETERS.contains(&file_name) {
+        anyhow::bail!(
+            "shell interpreter '{}' is not allowed: commands run without a shell",
+            program
+        );
+    }
+    if program.contains('/') || program.contains('\\') {
+        // Validate the program as written first (catches `~` and absolute
+        // paths outside the workspace), then the joined form (catches
+        // relative paths, e.g. `./tool` and `../tool`, escaping via `..`).
+        validate_path_candidate(program, &workspace).map_err(|e| {
+            anyhow::anyhow!(
+                "program '{}' resolves outside the workspace: {}",
+                program,
+                e
+            )
+        })?;
+        if !Path::new(program).is_absolute() {
+            let candidate = workspace.join(program).to_string_lossy().into_owned();
+            validate_path_candidate(&candidate, &workspace).map_err(|e| {
+                anyhow::anyhow!(
+                    "program '{}' resolves outside the workspace: {}",
+                    program,
+                    e
+                )
+            })?;
+        }
+    }
+
+    for arg in args {
+        validate_argument_path(arg, &workspace)?;
+    }
+    Ok(argv)
 }
 
 pub struct ExecuteShellTool;
@@ -160,13 +281,16 @@ impl Tool for ExecuteShellTool {
         "execute_shell"
     }
     fn description(&self) -> &str {
-        "Execute a shell command on the host operating system."
+        "Execute a program directly (no shell) in the project directory. \
+         The command is parsed into argv; pipes, redirections, chaining and \
+         expansions are not interpreted and are passed as literal arguments. \
+         Paths must stay inside the workspace."
     }
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "command": { "type": "string", "description": "The shell command to run" }
+                "command": { "type": "string", "description": "The command to run, e.g. \"ls src\" (executed without a shell)" }
             },
             "required": ["command"]
         })
@@ -178,17 +302,13 @@ impl Tool for ExecuteShellTool {
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow::anyhow!("Missing command parameter"))?;
 
-        validate_shell_command(command)?;
+        let workspace = std::env::current_dir()
+            .map(|p| p.canonicalize().unwrap_or(p))
+            .unwrap_or_else(|_| PathBuf::from("."));
+        let argv = parse_shell_command(command, &workspace)?;
 
-        #[cfg(target_os = "windows")]
-        let mut cmd = tokio::process::Command::new("powershell");
-        #[cfg(target_os = "windows")]
-        cmd.arg("-Command").arg(command);
-
-        #[cfg(not(target_os = "windows"))]
-        let mut cmd = tokio::process::Command::new("sh");
-        #[cfg(not(target_os = "windows"))]
-        cmd.arg("-c").arg(command);
+        let mut cmd = tokio::process::Command::new(&argv[0]);
+        cmd.args(&argv[1..]).current_dir(&workspace);
 
         cmd.kill_on_drop(true);
         let output_res = time::timeout(std::time::Duration::from_secs(30), cmd.output())
@@ -674,28 +794,94 @@ impl Tool for GitPushTool {
 
 #[cfg(test)]
 mod tests {
-    use super::{validate_branch_name, validate_git_path, validate_shell_command};
+    use super::{parse_shell_command, validate_branch_name, validate_git_path};
+    use std::path::Path;
+
+    fn parse(command: &str) -> anyhow::Result<Vec<String>> {
+        parse_shell_command(command, Path::new("/workspace/project"))
+    }
 
     #[test]
-    fn shell_command_validation_rejects_dangerous_metacharacters() {
-        assert!(validate_shell_command("echo hello").is_ok());
-        assert!(validate_shell_command("dir /B").is_ok());
-        assert!(validate_shell_command("ls -la").is_ok());
-        assert!(validate_shell_command("echo hello; rm -rf /").is_err());
-        assert!(validate_shell_command("echo hello && malicious").is_err());
-        assert!(validate_shell_command("echo hello || evil").is_err());
-        assert!(validate_shell_command("cat file | grep secret").is_err());
-        assert!(validate_shell_command("echo $(whoami)").is_err());
-        assert!(validate_shell_command("echo '$foo'").is_err());
-        assert!(validate_shell_command("echo hello > /tmp/out").is_err());
-        assert!(validate_shell_command("echo < input.txt").is_err());
-        assert!(validate_shell_command("echo hello # comment").is_err());
-        assert!(validate_shell_command("echo // comment").is_err());
-        assert!(validate_shell_command("echo /* comment */").is_err());
-        assert!(validate_shell_command("echo hello\nwhoami").is_err());
-        assert!(validate_shell_command("echo hello\r\nid").is_err());
-        assert!(validate_shell_command("cat <<< input").is_err());
-        assert!(validate_shell_command("ls 2>&1").is_err());
+    fn shell_command_rejects_home_and_outside_workspace_paths() {
+        // The original denylist bypass: no metacharacters, just a `~` path.
+        assert!(parse("cat ~/.ssh/id_rsa").is_err());
+        assert!(parse("cat ~").is_err());
+        assert!(parse("cat /etc/passwd").is_err());
+        assert!(parse("cat ../secret.txt").is_err());
+        assert!(parse("cat src/../../secret.txt").is_err());
+        assert!(parse("cat --output=/tmp/out").is_err());
+    }
+
+    #[test]
+    fn shell_command_rejects_shell_interpreters_and_empty() {
+        assert!(parse("sh -c ls").is_err());
+        assert!(parse("bash -c ls").is_err());
+        assert!(parse("env ls").is_err());
+        assert!(parse("/bin/sh -c ls").is_err());
+        assert!(parse("").is_err());
+        assert!(parse("   ").is_err());
+    }
+
+    #[test]
+    fn shell_command_rejects_program_paths_outside_workspace() {
+        assert!(parse("/usr/bin/cat src/main.rs").is_err());
+        assert!(parse("../outside/tool").is_err());
+        assert!(parse("~/tool").is_err());
+    }
+
+    #[test]
+    fn shell_command_accepts_workspace_relative_commands() {
+        assert_eq!(parse("ls src").unwrap(), vec!["ls", "src"]);
+        assert_eq!(parse("ls -la").unwrap(), vec!["ls", "-la"]);
+        assert_eq!(
+            parse("cat src/../Cargo.toml").unwrap(),
+            vec!["cat", "src/../Cargo.toml"]
+        );
+        assert_eq!(
+            parse("./scripts/tool.sh arg").unwrap(),
+            vec!["./scripts/tool.sh", "arg"]
+        );
+        assert_eq!(
+            parse("/workspace/project/tool arg").unwrap(),
+            vec!["/workspace/project/tool", "arg"]
+        );
+        assert_eq!(
+            parse("echo 'hello world'").unwrap(),
+            vec!["echo", "hello world"]
+        );
+    }
+
+    #[test]
+    fn shell_command_passes_expansions_and_metacharacters_literally() {
+        // No shell runs the command, so these are plain argv tokens:
+        // `$(whoami)` is printed by echo, never executed or expanded.
+        assert_eq!(parse("echo $(whoami)").unwrap(), vec!["echo", "$(whoami)"]);
+        assert_eq!(parse("echo $HOME").unwrap(), vec!["echo", "$HOME"]);
+        assert_eq!(
+            parse("echo a|b > out").unwrap(),
+            vec!["echo", "a|b", ">", "out"]
+        );
+        assert_eq!(
+            parse("echo one; echo two").unwrap(),
+            vec!["echo", "one;", "echo", "two"]
+        );
+        assert!(parse("echo 'unbalanced").is_err());
+    }
+
+    #[tokio::test]
+    async fn execute_shell_runs_without_expansion() {
+        use super::ExecuteShellTool;
+        use synapse_agentic::prelude::{EmptyContext, Tool};
+
+        let result = ExecuteShellTool
+            .call(
+                &EmptyContext {},
+                serde_json::json!({ "command": "echo $(whoami)" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["exit_code"], 0);
+        assert_eq!(result["stdout"].as_str().unwrap().trim(), "$(whoami)");
     }
 
     #[test]

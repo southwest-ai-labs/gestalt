@@ -1,13 +1,20 @@
 ## Security Vulnerability Report - Gestalt Swarm System
 
-### Severity: CRITICAL
+### Status: FIXED on branch `fix/execute-shell-no-sh` (pending review/merge — not yet on `main`)
+### Severity: HIGH (revised; originally reported CRITICAL)
 
 ### Summary
-ExecuteShellTool in `gestalt_core/src/application/agent/tools.rs` is vulnerable to **command injection** because user-provided input is passed directly to `powershell -Command` or `sh -c` without sanitization.
+`ExecuteShellTool` in `gestalt_core/src/application/agent/tools.rs` executed the supplied command via `sh -c` / `powershell -Command`. A later denylist of shell metacharacters (`;`, `|`, `$`, `>`, ...) was bypassable without any metacharacter: `cat ~/.ssh/id_rsa` passed validation verbatim (no `~`/outside-workspace path check) and read files outside the project. The fix removes the shell entirely (see Resolution below); the tool still executes arbitrary *programs*, so the residual risk of the tool itself remains by design — hence HIGH rather than CRITICAL after the fix.
+
+### Resolution (implemented in `fix/execute-shell-no-sh`)
+- The command is parsed into argv with `shlex` and launched directly with `Command::new(argv[0]).args(&argv[1..])` in the project working directory — no `sh -c`, no `powershell -Command`.
+- Rejected with a clear error: empty commands; shell interpreters as argv[0] (`sh`, `bash`, `zsh`, `dash`, `fish`, `env`, plus `cmd`/`powershell`/`pwsh`); an argv[0] containing `/` that resolves outside the workspace; argument paths that escape the workspace (absolute paths outside it, `~` home references, `..` traversal that escapes it, including `--flag=<path>` values).
+- Shell syntax is no longer interpreted: pipes, redirections, chaining and expansions become literal arguments (`echo $(whoami)` prints `$(whoami)`). Callers relying on pipes/redirections must use dedicated tools instead; no in-repo caller constructed piped/redirected commands (the planner in `gestalt_agent.rs` only names the tool, and `proactive.rs` prompts suggest plain commands such as `date`).
+- Unit tests cover: `cat ~/.ssh/id_rsa` rejected, `sh -c ls` rejected, `ls src` accepted, `echo $(whoami)` passed literally.
 
 ---
 
-### Vulnerable Code
+### Vulnerable Code (historical — pre-fix)
 
 **File:** `gestalt_core/src/application/agent/tools.rs` (lines ~155-170)
 
@@ -91,7 +98,7 @@ Git path validation checks for `..` but doesn't handle all edge cases.
 - `gestalt_core/src/adapters/auth/google_oauth.rs` - OAuth fallback secrets
 
 ### Recommendation
-**Do not deploy** until ExecuteShellTool is fixed. The command injection vulnerability is critical and allows full system compromise.
+**Do not deploy** `main` until `fix/execute-shell-no-sh` is merged. The denylist on `main` does not stop outside-workspace file reads (`cat ~/.ssh/id_rsa`) or interpreter invocation. After the fix lands, re-audit: arbitrary program execution inside the workspace (e.g. `rm`, `git`) remains possible by design and should be allowlisted separately if the tool is ever exposed to untrusted callers.
 
 ---
 
