@@ -458,6 +458,21 @@ fn validate_cargo_args(args: &[String]) -> anyhow::Result<()> {
                 arg
             );
         }
+        // `-vZ...` cluster form: scan short-flag letters until a
+        // value-taking flag (`-p`, `-j`) makes the rest a value, not flags.
+        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 2 {
+            for flag in arg[1..].chars() {
+                if flag == 'Z' {
+                    anyhow::bail!(
+                        "cargo '{}' is not allowed: -Z enables unstable options",
+                        arg
+                    );
+                }
+                if !matches!(flag, 'v' | 'q' | 'r') {
+                    break;
+                }
+            }
+        }
     }
 
     // The subcommand is the first non-flag token (skipping `+toolchain`
@@ -1295,9 +1310,12 @@ mod tests {
             "cargo build --config=.cargo/config.toml",
             "cargo -Z unstable-options build",
             "cargo build -Zunstable-options",
+            "cargo -vZunstable-options build",
         ] {
             assert!(parse(cmd).is_err(), "expected rejection: {}", cmd);
         }
+        // `-p<value>`: the Z is part of the package value, not a -Z flag.
+        assert!(parse("cargo test -pZebra").is_ok());
         assert!(parse("cargo test -p gestalt_core execute_shell").is_ok());
         assert!(parse("cargo build --release --locked").is_ok());
     }
