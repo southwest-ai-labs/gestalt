@@ -621,10 +621,20 @@ mod tests {
             let pid_str = std::fs::read_to_string(&pid_file).unwrap();
             let bg_pid: i32 = pid_str.trim().parse().unwrap();
 
-            // Check if the background sleep process is still running.
+            // Poll until the background sleep process is gone.
+            // SIGKILL is delivered synchronously by the reaper, but the
+            // descendant only disappears from `kill(pid, 0)` once it has
+            // been reaped by its (possibly re-)parent — on a loaded CI
+            // runner that can lag well past the kill. Poll with a
+            // deadline instead of asserting instantaneously.
             // Under Unix, kill(pid, 0) returns -1 with ESRCH if the process does not exist.
-            // // SAFETY: Checks if process is alive safely.
-            let is_alive = is_process_alive(bg_pid as u32);
+            // SAFETY: Checks if process is alive safely.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut is_alive = is_process_alive(bg_pid as u32);
+            while is_alive && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                is_alive = is_process_alive(bg_pid as u32);
+            }
 
             assert!(
                 !is_alive,
