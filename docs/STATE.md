@@ -5,7 +5,7 @@
 **Status:** Stable — Router MVP complete, 119 tests passing
 
 ## 🎯 Project Purpose
-Gestalt is a context-aware AI Agent Orchestration Platform built in Rust. It provides VFS isolation, Swarm parallel execution, timeline-based event logging, git worktree agent isolation, overlap detection, automatic branch integration, and a tool registry — all via CLI/REPL.
+Gestalt is a context-aware AI Agent Orchestration Platform built in Rust. It provides VFS isolation, timeline-based event logging, git worktree agent isolation, overlap detection, automatic branch integration, and a tool registry — all via CLI/REPL. Note: the legacy `gestalt swarm` path does **not** execute agents — see "Known Issues" below.
 
 ## 🏗️ Architecture Summary
 - **Execution Model:** Async autonomy via `tokio` + `synapse-agentic` (Hive actor model)
@@ -31,7 +31,7 @@ Gestalt is a context-aware AI Agent Orchestration Platform built in Rust. It pro
 ## ✅ Completed Milestones
 
 - [x] VFS overlay with OverlayFs merge
-- [x] Swarm coordinator with TaskQueue + HealthMonitor (legacy)
+- [x] Swarm coordinator with TaskQueue + HealthMonitor (legacy) — **not real execution**; see Known Issues
 - [x] LLM adapters (OpenAI + Anthropic) with failover
 - [x] Google OAuth2 + PKCE auth
 - [x] 12+ agent tools (git, shell, file, search, clone, ask_ai...)
@@ -46,6 +46,7 @@ Gestalt is a context-aware AI Agent Orchestration Platform built in Rust. It pro
 - No long-term memory system (relies on external vector DB)
 - No telemetry/observability
 - `unwrap()` in production paths (config, indexer) — use `expect()` with messages
+- **`gestalt swarm` does not run agents.** `run_swarm_task` (`gestalt_cli/src/main.rs`) only: (1) writes `task_manifest.json` and `notes.md` through the OverlayFs VFS, (2) POSTs one `tools/call` (`analyze_project`) to an MCP server at `http://127.0.0.1:3000/mcp`, (3) discards the response body and ignores failures (non-success status or unreachable server), and (4) appends `Status: SUCCESS` to the notes and returns `Ok`. No agent/subprocess is launched and no task work is performed — "Done" in the CLI output only means the manifest/notes were written. Do not cite `gestalt swarm` output as execution evidence.
 
 ## 📈 Current Health
 
