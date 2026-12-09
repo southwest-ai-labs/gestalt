@@ -22,6 +22,22 @@ async fn test_it_detects_conflicts_and_rolls_back() {
         .status()
         .unwrap();
 
+    // CI runners have no global git identity. Without this every `git commit`
+    // below failed with "empty ident name" and, because the exit status was not
+    // checked, the test only died 40 lines later with "unknown revision main".
+    // Configure it per repo so the developer's global config is untouched.
+    for (key, value) in [
+        ("user.name", "gestalt-ci"),
+        ("user.email", "gestalt-ci@example.invalid"),
+    ] {
+        let status = Command::new("git")
+            .args(["config", key, value])
+            .current_dir(&repo_path)
+            .status()
+            .expect("git config must run");
+        assert!(status.success(), "git config {key} failed: {status}");
+    }
+
     // Create a base file
     std::fs::write(repo_path.join("file.txt"), "base content\n").unwrap();
     Command::new("git")
@@ -29,11 +45,12 @@ async fn test_it_detects_conflicts_and_rolls_back() {
         .current_dir(&repo_path)
         .status()
         .unwrap();
-    Command::new("git")
+    let status = Command::new("git")
         .args(["commit", "-m", "init"])
         .current_dir(&repo_path)
         .status()
         .unwrap();
+    assert!(status.success(), "git commit 'init' failed: {status}");
 
     let run_id = uuid::Uuid::new_v4();
 
@@ -44,11 +61,15 @@ async fn test_it_detects_conflicts_and_rolls_back() {
         .status()
         .unwrap();
     std::fs::write(repo_path.join("file.txt"), "agent 1 content\n").unwrap();
-    Command::new("git")
+    let status = Command::new("git")
         .args(["commit", "-am", "agent 1 commit"])
         .current_dir(&repo_path)
         .status()
         .unwrap();
+    assert!(
+        status.success(),
+        "git commit 'agent 1 commit' failed: {status}"
+    );
     let sha1 = String::from_utf8_lossy(
         &Command::new("git")
             .args(["rev-parse", "HEAD"])
@@ -72,11 +93,15 @@ async fn test_it_detects_conflicts_and_rolls_back() {
         .status()
         .unwrap();
     std::fs::write(repo_path.join("file.txt"), "agent 2 content\n").unwrap();
-    Command::new("git")
+    let status = Command::new("git")
         .args(["commit", "-am", "agent 2 commit"])
         .current_dir(&repo_path)
         .status()
         .unwrap();
+    assert!(
+        status.success(),
+        "git commit 'agent 2 commit' failed: {status}"
+    );
     let sha2 = String::from_utf8_lossy(
         &Command::new("git")
             .args(["rev-parse", "HEAD"])
