@@ -42,10 +42,9 @@ jobs:
         run: cargo test --workspace --locked
 
       - name: Security Audit
-        continue-on-error: true
         run: |
-          which cargo-audit || cargo install cargo-audit --locked || true
-          cargo audit || true
+          which cargo-audit || cargo install cargo-audit --locked
+          ./scripts/audit-cargo.sh
 
       - name: Run Skill Lint Tests
         run: |
