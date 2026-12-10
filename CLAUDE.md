@@ -1,64 +1,74 @@
 # CLAUDE.md — Gestalt Development Guide
 
-You are working on **Gestalt**, a multi-agent orchestration framework in Rust.
+Gestalt is a multi-agent orchestration framework in Rust: VFS-isolated
+agent execution, event broadcasting, persistent state, and MCP/ACP
+protocol surfaces. Design non-negotiables live in `AGENTS.md` (read it
+first); this file only maps the repo as it is today.
 
-## Project Structure
+## Workspace (root `Cargo.toml`)
 
-```
-gestalt/
-├── gestalt_cli/          # CLI binary (entry point)
-├── gestalt_core/         # Core library (agents, tools, context)
-├── gestalt_timeline/     # Timeline tracking
-├── gestalt_swarm/        # EXCLUDED — Legacy swarm orchestration (not in workspace)
-├── gestalt_mcp/          # MCP protocol integration
-├── gestalt_infra_github/ # GitHub integration
-├── synapse-agentic/      # Agentic primitives
-└── .github/workflows/    # CI/CD pipelines
-```
+Edition 2021, `rust-version = "1.89"`, resolver 2, workspace version 0.2.0.
+12 members:
 
-## Build Commands
-
-| Command | Purpose |
+| Crate | Role |
 |---|---|
-| `cargo build --release -p gestalt_cli` | Build CLI binary |
-| `cargo run --release -p gestalt_cli -- serve` | Run server |
-| `cargo test -p gestalt_core --all-targets` | Test core |
-| `cargo fmt --all` | Format code |
-| `cargo clippy --all-targets -- -D warnings` | Lint |
+| `gestalt_core` | Core domain: agents, tools, VFS, LLM adapters, registry |
+| `gestalt_cli` | CLI binary (`gestalt_cli`): REPL, tasks, event-bus/server commands |
+| `gestalt_mcp` | Standalone MCP server (HTTP/SSE + stdio) exposing Gestalt tools |
+| `synapse-agentic` | Primitive agent tools and provider clients |
+| `gestalt-router` | Orchestration specs, routing, run states |
+| `gestalt-merge` | 3-way merge engine (Phase 2) for isolated branches |
+| `gestalt-state` | SQLite StateDB + DashMap MemState |
+| `gestalt-ws` | WebSocket server broadcasting timeline events |
+| `gestalt-search` | Local Tantivy BM25 full-text search (offline) |
+| `gestalt-proto` | Shared protocol types |
+| `gestalt-wasm` | WebAssembly interface/utilities (`wasm32-unknown-unknown`) |
+| `gestalt_acp` | Agent Client Protocol (ACP) for IDE integration |
 
-## Render Deployment
+`gestalt_swarm/` exists on disk but is a legacy standalone crate with its
+own workspace — excluded from root `members`, never re-add it (see
+`AGENTS.md` §5). CI tests it separately (`test-swarm` in `ci.yml`).
 
-Service: `gestalt-sxo4.onrender.com`
-Blueprint: `render.yaml`
+## Verification gate (must pass before claiming done)
 
-**Render build settings:**
-- Root Directory: leave empty (repo root)
-- Build: `cargo build --release -p gestalt_cli`
-- Start: `./target/release/gestalt_cli serve --host 0.0.0.0 --port 10000`
-- Environment: `DEEPSEEK_API_KEY` (required)
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --locked
+./scripts/audit-cargo.sh
+```
 
-## Error Resolution Workflow
+`cargo audit` is gating (no error suppression): `scripts/audit-cargo.sh`
+honours time-limited ignores in `.cargo/audit_ignore.txt`; expired entries
+and any new advisory fail the build. Warnings stay visible in the output.
 
-When CI fails:
+## Build & run
 
-1. **Check the error** — Most errors are Rust compilation or test failures
-2. **Common fixes:**
-   - `validate_shell_command` duplicates → check `gestalt_core/src/application/agent/tools.rs`
-   - `IndexerError` conversion → check `gestalt_core/src/application/indexer.rs`
-   - `async fn` errors → ensure Rust 2021 edition, run `rustup update`
-3. **Make the fix** on a branch, push, open PR
-4. **CI auto-runs** on every push/PR
+```bash
+cargo build --release -p gestalt_cli   # CLI binary -> target/release/gestalt_cli
+cargo run --release -p gestalt_cli -- serve
+cargo test -p gestalt-router           # single crate, when iterating
+```
 
-## CI Pipeline
+## Key dependencies (`[workspace.dependencies]`)
 
-See `.github/workflows/ci.yml`:
-- Rust format check
-- Clippy lint
-- Tests for `gestalt_core`, `gestalt_cli`, `gestalt_timeline`
-- Security audit with `cargo audit`
+tokio, serde/serde_json, clap, axum/tower, git2, rusqlite (bundled SQLite),
+dashmap, reqwest (rustls), anyhow/thiserror, tracing, mcp-protocol-sdk.
 
-## Environment
+## Rules that bite (from `AGENTS.md`)
 
-- Rust toolchain: stable
-- Edition: 2021
-- Key dependencies: tokio, async-trait, surrealdb, git2
+- All agent FS access goes through the VFS overlay port
+  (`gestalt_core::ports::outbound::vfs`); no writes to the host FS outside
+  the overlay, no path escaping above the virtual root.
+- Run state is deterministic: `AgentState` transitions recorded in the
+  central `RunManifest`, never only in memory.
+- Work on isolated feature branches; integration goes through the router
+  merge flow. No direct unvalidated commits to `main`.
+- LLM calls use the resilience/failover layer and return structured
+  failure/timeout states instead of panicking.
+
+## CI
+
+`.github/workflows/ci.yml` (per-crate jobs + workspace, doctests, WASM,
+binary, security audit) and `.github/workflows/rust-ci.yml` (fmt, clippy,
+workspace tests, security audit, skill lint) run on push/PR to `main`.

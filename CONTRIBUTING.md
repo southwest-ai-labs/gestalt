@@ -26,8 +26,10 @@ First off, thank you for considering contributing to Gestalt!
 Before submitting a Pull Request, you must ensure that all tests pass:
 
 ```bash
-cargo check
-cargo test --all-targets
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --locked
+cargo audit
 ```
 
 ## Pull Requests
