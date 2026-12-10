@@ -184,6 +184,7 @@ async fn test_timeout_enforcement() {
     let handler = GestaltRunStreamHandler;
 
     // Allow 'sleep' for the purpose of timeout test
+    // SAFETY: this test holds ENV_LOCK, so no concurrent code accesses these env vars; they are removed again below.
     unsafe {
         std::env::set_var(
             "GESTALT_ALLOWED_COMMANDS",
@@ -219,6 +220,7 @@ async fn test_timeout_enforcement() {
     );
 
     // Clean up env vars
+    // SAFETY: this test still holds ENV_LOCK and the vars were only set by this test above.
     unsafe {
         std::env::remove_var("GESTALT_ALLOWED_COMMANDS");
         std::env::remove_var("GESTALT_COMMAND_TIMEOUT_SECS");
