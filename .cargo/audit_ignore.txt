@@ -25,3 +25,4 @@ RUSTSEC-2026-0538 # expires=2027-03-31 quinn-udp 0.5.14; upgrade to >=0.5.16, <0
 RUSTSEC-2026-0649 # expires=2027-03-31 serde_json 1.0.154; upgrade to >=1.0.157 via lockfile update.
 RUSTSEC-2026-0650 # expires=2027-03-31 serde_json 1.0.154; upgrade to >=1.0.157 via lockfile update.
 RUSTSEC-2026-0381 # expires=2027-03-31 webpki-roots 1.0.6; upgrade to >=1.0.10 via lockfile update.
+RUSTSEC-2026-0659  2027-03-31  # serde_json 1.0.154 (upgrade >=1.0.156; pre-existing in Cargo.lock, caught by live CI advisory-db)
