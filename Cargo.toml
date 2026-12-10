@@ -30,6 +30,17 @@ dead_code = "allow"
 [workspace.lints.clippy]
 too_many_arguments = { level = "warn", priority = -1 }
 let_and_return = { level = "warn", priority = -1 }
+# Layer 1 lints adapted from BeautifulRust (MIT license) — attribution:
+# safe, high-signal Clippy lints enabled workspace-wide at "warn" so that
+# `cargo clippy --workspace --all-targets -- -D warnings` stays green.
+dbg_macro = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "warn"
+# Deferred to Layer 2 — measured with clippy before enabling (2026-12-10,
+# CARGO_NET_OFFLINE=false fetch of rand 0.10.5; allow-unwrap-in-tests=true):
+# unwrap_used = "warn" # 138 unique locations (91 in src/, 47 in tests/benches): too many production unwrap()s for the Layer 1 <=15-line trivial-fix budget.
+# allow_attributes_without_reason = "warn" # 48 unique #[allow(...)] without reason (42 in src/, 6 in tests/): adding reasons everywhere exceeds the Layer 1 budget.
+# missing_docs intentionally NOT enabled in Layer 1 (Layer 2 as well).
 
 [workspace.dependencies]
 # Workspace crates

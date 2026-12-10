@@ -67,6 +67,7 @@ fn register_sqlite_vec() -> anyhow::Result<()> {
             // elides the arguments, so we take its address and hand it to
             // SQLite via rusqlite's typed auto-extension registration (the
             // same pattern sqlite-vec uses in its own integration test).
+            // SAFETY: `sqlite3_vec_init` is the standard SQLite extension entry point; only its address is handed to rusqlite's registration, per the pattern above.
             unsafe {
                 let init: rusqlite::auto_extension::RawAutoExtension =
                     std::mem::transmute(sqlite_vec::sqlite3_vec_init as *const ());

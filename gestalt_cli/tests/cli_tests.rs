@@ -205,6 +205,7 @@ async fn run_observe_until_signal(signal: libc::c_int) -> std::process::Output {
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
     let pid = child.id().expect("Failed to get child PID");
+    // SAFETY: `pid` is the spawned child's PID from `child.id()` and `signal` is the test's valid signal number; `kill` only signals that child.
     let kill_result = unsafe { libc::kill(pid as i32, signal) };
     assert_eq!(
         kill_result, 0,
