@@ -8,3 +8,8 @@ cognitive-complexity-threshold = 25
 
 # Documentation
 doc-valid-idents = ["Xavier", "Gestalt", "MemState", "StateDb", "VirtualFS"]
+
+# Layer 1 (BeautifulRust MIT): permit unwrap() in test code when
+# clippy::unwrap_used is enabled (deferred to Layer 2, see Cargo.toml);
+# production code must not unwrap once that lint is activated.
+allow-unwrap-in-tests = true
