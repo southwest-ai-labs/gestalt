@@ -1,28 +1,28 @@
-# RustSec findings in Cargo.lock at the CI gate rollout (2026-12-10).
-# Exceptions stop applying on their expiry date in UTC: scripts/audit-cargo.sh
-# adds an entry only while today < expires, so the last day it is honoured is the
-# day before. Single review date (2027-03-31): by then the lockfile upgrades
-# below must land in a dedicated dependency PR (outside this change's island)
-# or each entry must be re-justified. The gate fails on any new advisory and
-# on these once expired. Warnings (unmaintained/unsound/yanked) are NOT ignored.
+# RustSec findings remaining in Cargo.lock after the 2026-12-11 lockfile
+# security upgrades (fix/security-lockfile-upgrades). Exceptions stop
+# applying on their expiry date in UTC: scripts/audit-cargo.sh adds an
+# entry only while today < expires, so the last day it is honoured is the
+# day before. Single review date (2027-03-31): by then the remaining entry
+# must land via a dedicated rusqlite upgrade or be re-justified. The gate
+# fails on any new advisory and on these once expired. Warnings
+# (unmaintained/unsound/yanked) are NOT ignored.
 #
-# Found by: cargo audit --no-fetch (local advisory DB, 2026-12-10) — 15
-# vulnerabilities in 450 crate dependencies. Fix path for every entry is a
-# lockfile upgrade to the version in its Solution line; none is reachable-fix
-# free to ignore beyond the expiry above.
-RUSTSEC-2026-0204 # expires=2027-03-31 crossbeam-epoch 0.9.18; upgrade to >=0.9.20 via lockfile update.
-RUSTSEC-2026-0459 # expires=2027-03-31 libsqlite3-sys 0.30.1 via rusqlite bundled SQLite; upgrade to >=0.39.0 via lockfile update.
-RUSTSEC-2026-0418 # expires=2027-03-31 libz-sys 1.1.28; upgrade to >=1.1.31 via lockfile update.
-RUSTSEC-2026-0544 # expires=2027-03-31 libz-sys 1.1.28; upgrade to >=1.1.33 via lockfile update.
-RUSTSEC-2026-0342 # expires=2027-03-31 quinn-proto 0.11.14; upgrade to >=0.11.17 via lockfile update.
-RUSTSEC-2026-0523 # expires=2027-03-31 quinn-proto 0.11.14; upgrade to >=0.11.19 via lockfile update.
-RUSTSEC-2026-0524 # expires=2027-03-31 quinn-proto 0.11.14; upgrade to >=0.11.19 via lockfile update.
-RUSTSEC-2026-0185 # expires=2027-03-31 quinn-proto 0.11.14; upgrade to >=0.11.15 via lockfile update.
-RUSTSEC-2026-0339 # expires=2027-03-31 quinn-proto 0.11.14; upgrade to >=0.11.17 via lockfile update.
-RUSTSEC-2026-0340 # expires=2027-03-31 quinn-proto 0.11.14; upgrade to >=0.11.18 via lockfile update.
-RUSTSEC-2026-0338 # expires=2027-03-31 quinn-proto 0.11.14; upgrade to >=0.11.18 via lockfile update.
-RUSTSEC-2026-0538 # expires=2027-03-31 quinn-udp 0.5.14; upgrade to >=0.5.16, <0.6.0 or >=0.6.3 via lockfile update.
-RUSTSEC-2026-0649 # expires=2027-03-31 serde_json 1.0.154; upgrade to >=1.0.157 via lockfile update.
-RUSTSEC-2026-0650 # expires=2027-03-31 serde_json 1.0.154; upgrade to >=1.0.157 via lockfile update.
-RUSTSEC-2026-0381 # expires=2027-03-31 webpki-roots 1.0.6; upgrade to >=1.0.10 via lockfile update.
-RUSTSEC-2026-0659 # expires=2027-03-31 serde_json 1.0.154; upgrade to >=1.0.156 via lockfile update.
+# Resolved 2026-12-11 by targeted `cargo update` (15 of the original 16):
+# crossbeam-epoch 0.9.18->0.9.21 (RUSTSEC-2026-0204),
+# libz-sys 1.1.28->1.1.33 (RUSTSEC-2026-0418, RUSTSEC-2026-0544),
+# quinn-proto 0.11.14->0.11.19 (RUSTSEC-2026-0342, RUSTSEC-2026-0523,
+# RUSTSEC-2026-0524, RUSTSEC-2026-0185, RUSTSEC-2026-0339,
+# RUSTSEC-2026-0340, RUSTSEC-2026-0338),
+# quinn-udp 0.5.14->0.5.16 (RUSTSEC-2026-0538),
+# serde_json 1.0.154->1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650,
+# RUSTSEC-2026-0659), webpki-roots 1.0.6->1.0.12 (RUSTSEC-2026-0381).
+# Verified with `cargo audit --no-fetch`: only the entry below remains.
+#
+# Remaining: libsqlite3-sys 0.30.1 is pinned transitively by rusqlite
+# 0.32.1 (workspace Cargo.toml: rusqlite = { version = "0.32", features =
+# ["bundled"] }). `cargo update -p rusqlite` under the 0.32 constraint
+# locks 0 packages, and reaching libsqlite3-sys >=0.39.0 requires a
+# rusqlite upgrade beyond 0.32.x (a breaking 0.x minor bump, not a
+# compatible minor bump reachable lockfile-only), so it is blocked
+# outside this lockfile-only island.
+RUSTSEC-2026-0459 # expires=2027-03-31 libsqlite3-sys 0.30.1 via rusqlite 0.32.1 bundled SQLite; upgrade to >=0.39.0 blocked by rusqlite 0.32 constraint, needs dedicated rusqlite upgrade.
