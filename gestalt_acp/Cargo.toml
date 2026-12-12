@@ -25,7 +25,7 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 dashmap = { workspace = true }
 uuid = { workspace = true }
-similar = "2.6.0"
+similar = "3.2.1"
 axum = { workspace = true, features = ["ws"] }
 tower = { workspace = true }
 tower-http = { version = "0.6", features = ["cors", "trace"] }
