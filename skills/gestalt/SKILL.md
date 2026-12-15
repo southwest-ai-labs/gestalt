@@ -23,3 +23,5 @@ Filter timelines, diffs, and bus events in code (`jq` / `python3`) before printi
   `gestalt acp-tap --agent <name> -- <agent_command> [args...]`
 - Cross-model review of HEAD (exit 2 = blocked): `gestalt review --author <claude|codex|gemini> [--base main] [--dry-run]`
 - Provider quota vs budgets: `gestalt quota status [--json]`
+- Decision memory: `gestalt decide --title <t> --decision <d> [--rationale <r>] [--remember]`
+- Insight approval queue: `gestalt insights list [--json] [--all]` · `gestalt insights approve|reject <id> [--note ...]`

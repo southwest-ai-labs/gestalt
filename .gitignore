@@ -94,3 +94,7 @@ HANDOFF*.md
 # Gestalt shadow collector local state
 .gestalt/bookmarks.json
 .gestalt/bookmarks.json.tmp
+# F04: runtime state written by router/CLI from any cwd (incl. crate dirs under cargo test)
+**/.gestalt/quota-state.json
+**/.gestalt/pending-insights.json
+**/.gestalt/thinking-state.json

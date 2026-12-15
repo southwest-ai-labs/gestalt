@@ -500,6 +500,81 @@ impl Router {
             }
         }
 
+        // 3b. FEAT-GT-024: `xavier recall` (CLI, 5s, fail-open) overrides the
+        // legacy XAVIER_CONTEXT with a bounded, embedding-free summary.
+        let repo_root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let cognitive = crate::xavier_cognitive::CognitiveConfig::load_from_repo(&repo_root)
+            .unwrap_or_else(|e| {
+                tracing::warn!("cognitive.toml ignored (fail-open): {e}");
+                crate::xavier_cognitive::CognitiveConfig::default()
+            });
+        if cognitive.auto_inject_context {
+            let (cfg, goal) = (cognitive.clone(), spec.task.clone());
+            let recalled = tokio::task::spawn_blocking(move || {
+                crate::xavier_cognitive::recall_context_via_cli(
+                    &cfg,
+                    &goal,
+                    std::time::Duration::from_secs(5),
+                )
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(ctx) = recalled {
+                for agent in &mut spec.agents {
+                    let env = agent.env.get_or_insert_with(HashMap::new);
+                    env.insert("XAVIER_CONTEXT".into(), ctx.clone());
+                }
+            }
+        }
+
+        // 3c. Quota-aware routing (advisory): the agent command fixes the CLI, so a
+        // reroute is surfaced via env + bus event rather than swapping binaries.
+        let quota_cfg = crate::quota_tracker::QuotaConfig::load_from_repo(&repo_root)
+            .unwrap_or_else(|e| {
+                tracing::warn!("quota.toml ignored (fail-open): {e}");
+                crate::quota_tracker::QuotaConfig::default()
+            });
+        let quota_path = repo_root.join(".gestalt").join("quota-state.json");
+        let quota_window = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let mut quota_state =
+            crate::quota_tracker::QuotaState::load_or_new(&quota_path, &quota_window)
+                .unwrap_or_else(|e| {
+                    tracing::warn!("quota state reset (fail-open): {e}");
+                    crate::quota_tracker::QuotaState {
+                        window_date: quota_window.clone(),
+                        usage: HashMap::new(),
+                    }
+                });
+        for agent in &mut spec.agents {
+            let provider = crate::xavier_cognitive::provider_for_command(&agent.command);
+            let decision = quota_state.select_provider(
+                &provider,
+                crate::quota_tracker::TaskComplexity::Medium,
+                &quota_cfg,
+            );
+            let env = agent.env.get_or_insert_with(HashMap::new);
+            env.insert(
+                "GESTALT_QUOTA_PROVIDER".into(),
+                decision.selected_provider.clone(),
+            );
+            if decision.rerouted {
+                let mut ev = BusEvent::new(
+                    "gestalt",
+                    "quota_reroute_advised",
+                    format!(
+                        "{}: {} -> {} ({})",
+                        agent.id,
+                        decision.requested_provider,
+                        decision.selected_provider,
+                        decision.reason
+                    ),
+                );
+                ev.metadata = serde_json::to_value(&decision).unwrap_or_default();
+                self.emit_bus_event(ev);
+            }
+        }
+
         // 4. Fire RunStarted event
         let agent_ids: Vec<String> = spec.agents.iter().map(|a| a.id.clone()).collect();
         self.log_event(Event::RunStarted {
@@ -807,6 +882,17 @@ impl Router {
             }
         }
 
+        // 6b. Record estimated token usage per provider (fail-open).
+        for r in &agent_results {
+            let cmd = author_labels.get(&r.agent_id).cloned().unwrap_or_default();
+            let tokens =
+                crate::xavier_cognitive::estimate_tokens(r.output.as_deref().unwrap_or(""));
+            quota_state.record_usage(&crate::xavier_cognitive::provider_for_command(&cmd), tokens);
+        }
+        if let Err(e) = quota_state.save(&quota_path) {
+            tracing::warn!("quota state not saved (non-fatal): {e}");
+        }
+
         // 7. Overlap detection
         let active_branches: Vec<(String, String)> = agent_results
             .iter()
@@ -836,6 +922,7 @@ impl Router {
 
         // 8. Sequential branch integration via SerialMergeQueue
         let mut merged_branches = Vec::new();
+        let mut review_blocked_branches: Vec<String> = Vec::new();
         let mut conflicts = Vec::new();
 
         let branches_to_merge: Vec<(String, String)> = agent_results
@@ -920,6 +1007,7 @@ impl Router {
                                     verdict = ?decision.verdict,
                                     "cross-model review blocked merge of {branch}"
                                 );
+                                review_blocked_branches.push(branch.clone());
                                 continue;
                             }
                         }
@@ -1034,6 +1122,7 @@ impl Router {
             conflicts: conflicts.clone(),
             events_path: events_path.clone(),
             success: true,
+            review_blocked_branches: review_blocked_branches.clone(),
         };
         let content =
             serde_json::to_string_pretty(&report.to_json()).unwrap_or_else(|_| "{}".to_string());
@@ -1085,6 +1174,7 @@ impl Router {
             conflicts,
             events_path,
             success: true,
+            review_blocked_branches,
         })
     }
 }

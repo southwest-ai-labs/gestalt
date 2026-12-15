@@ -73,6 +73,9 @@ pub struct RunReport {
     pub conflicts: Vec<ConflictInfo>,
     pub events_path: String,
     pub success: bool,
+    /// Branches the cross-model review gate refused to merge (F03 follow-up).
+    #[serde(default)]
+    pub review_blocked_branches: Vec<String>,
 }
 
 impl RunReport {
@@ -91,6 +94,7 @@ impl RunReport {
                 })
             }).collect::<Vec<_>>(),
             "merged_branches": self.merged_branches,
+            "review_blocked_branches": self.review_blocked_branches,
             "conflicts": self.conflicts.iter().map(|c| {
                 serde_json::json!({
                     "agent_id": c.agent_id,

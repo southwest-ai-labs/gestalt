@@ -15,6 +15,7 @@ use std::process::Command;
 #[serde(rename_all = "snake_case")]
 pub enum ModelFamily {
     Anthropic,
+    #[serde(alias = "openai")]
     OpenAi,
     Google,
     Local,
@@ -76,6 +77,10 @@ pub struct CrossModelReviewConfig {
     /// If true, fail-open when no alternate reviewer CLI is available
     #[serde(default)]
     pub allow_same_family_fallback: bool,
+    /// Reviewer CLI wall-clock limit; on expiry the child is killed and the
+    /// branch is blocked (fail-closed).
+    #[serde(default = "default_review_timeout_secs")]
+    pub timeout_secs: u64,
     #[serde(default)]
     pub reviewers: Vec<ReviewerCliSpec>,
 }
@@ -84,12 +89,17 @@ fn default_max_diff_chars() -> usize {
     12_000
 }
 
+fn default_review_timeout_secs() -> u64 {
+    120
+}
+
 impl Default for CrossModelReviewConfig {
     fn default() -> Self {
         Self {
             enabled: true,
             max_diff_chars: default_max_diff_chars(),
             allow_same_family_fallback: false,
+            timeout_secs: default_review_timeout_secs(),
             reviewers: vec![
                 ReviewerCliSpec {
                     family: ModelFamily::Anthropic,
@@ -235,11 +245,11 @@ impl CrossModelReviewConfig {
             format!("No enabled reviewer from a model family different to {author:?}")
         })?;
         let prompt = self.build_compact_prompt(diff_stat, diff_body);
-        let out = Command::new(&spec.program)
-            .args(&spec.args)
-            .arg(&prompt)
-            .output()
-            .map_err(|e| format!("Failed spawning reviewer '{}': {e}", spec.program))?;
+        let mut cmd = Command::new(&spec.program);
+        cmd.args(&spec.args).arg(&prompt);
+        let timeout = std::time::Duration::from_secs(self.timeout_secs.max(1));
+        let out = crate::xavier_cognitive::output_with_timeout(cmd, timeout)
+            .map_err(|e| format!("Reviewer '{}' did not complete: {e}", spec.program))?;
         if !out.status.success() {
             return Err(format!(
                 "Reviewer '{}' exited with {}: {}",
@@ -431,5 +441,13 @@ mod tests {
         );
         assert_eq!(dec.verdict, ReviewVerdict::Block);
         assert!(!dec.allows_merge());
+    }
+
+    #[test]
+    fn accepts_openai_alias_and_defaults_timeout() {
+        let cfg: CrossModelReviewConfig =
+            toml::from_str("[[reviewers]]\nfamily = \"openai\"\nprogram = \"codex\"\n").unwrap();
+        assert_eq!(cfg.reviewers[0].family, ModelFamily::OpenAi);
+        assert_eq!(cfg.timeout_secs, 120);
     }
 }

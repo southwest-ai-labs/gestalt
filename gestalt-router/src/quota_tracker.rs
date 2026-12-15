@@ -4,6 +4,7 @@
 //! and routes low-complexity or over-threshold tasks to a local/cheaper CLI model
 //! automatically when configured thresholds are crossed.
 
+use crate::xavier_cognitive::canonical_provider_key;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -154,13 +155,16 @@ impl QuotaState {
     }
 
     pub fn record_usage(&mut self, provider: &str, tokens: u64) {
-        let entry = self.usage.entry(provider.to_ascii_lowercase()).or_default();
+        let entry = self
+            .usage
+            .entry(canonical_provider_key(provider))
+            .or_default();
         entry.tokens_used = entry.tokens_used.saturating_add(tokens);
         entry.requests = entry.requests.saturating_add(1);
     }
 
     pub fn usage_pct(&self, provider: &str, cfg: &QuotaConfig) -> f64 {
-        let key = provider.to_ascii_lowercase();
+        let key = canonical_provider_key(provider);
         let Some(budget) = cfg.budgets.get(&key) else {
             return 0.0;
         };
@@ -177,7 +181,7 @@ impl QuotaState {
         complexity: TaskComplexity,
         cfg: &QuotaConfig,
     ) -> RoutingDecision {
-        let key = requested_provider.to_ascii_lowercase();
+        let key = canonical_provider_key(requested_provider);
         let pct = self.usage_pct(&key, cfg);
         let Some(budget) = cfg.budgets.get(&key) else {
             return RoutingDecision {
@@ -249,5 +253,19 @@ mod tests {
         let high2 = state.select_provider("openai", TaskComplexity::High, &cfg);
         assert!(high2.rerouted);
         assert_eq!(high2.selected_provider, "local");
+    }
+
+    #[test]
+    fn provider_aliases_share_one_usage_bucket() {
+        let cfg = QuotaConfig::default();
+        let mut state = QuotaState {
+            window_date: "2026-12-15".to_string(),
+            usage: HashMap::new(),
+        };
+        state.record_usage("open_ai", 1_000);
+        state.record_usage("codex", 1_000);
+        assert_eq!(state.usage.len(), 1);
+        assert_eq!(state.usage["openai"].tokens_used, 2_000);
+        assert!(state.usage_pct("OpenAI", &cfg) > 0.0);
     }
 }

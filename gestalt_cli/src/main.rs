@@ -504,6 +504,30 @@ enum Commands {
         status: bool,
     },
 
+    /// Record a structured kind=decision memory (bus + optional `xavier remember`)
+    Decide {
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        decision: String,
+        #[arg(long, default_value = "")]
+        rationale: String,
+        /// Source run id for traceability
+        #[arg(long)]
+        run_id: Option<String>,
+        #[arg(long, default_value = "http://127.0.0.1:8081")]
+        bus_url: String,
+        /// Also store via `xavier remember --kind decision` (fail-open)
+        #[arg(long)]
+        remember: bool,
+    },
+
+    /// Review synthesized insights queued in .gestalt/pending-insights.json
+    Insights {
+        #[command(subcommand)]
+        action: InsightsAction,
+    },
+
     /// Provider quota tracking (.gestalt/quota.toml + .gestalt/quota-state.json)
     Quota {
         #[command(subcommand)]
@@ -724,6 +748,31 @@ pub enum ObserveAction {
         /// Override bus_url from .gestalt/collectors.toml
         #[arg(long)]
         bus_url: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum InsightsAction {
+    /// List pending insights (or all with --all)
+    List {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Approve an insight and promote it to the Event Bus
+    Approve {
+        id: String,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long, default_value = "http://127.0.0.1:8081")]
+        bus_url: String,
+    },
+    /// Reject an insight
+    Reject {
+        id: String,
+        #[arg(long)]
+        note: Option<String>,
     },
 }
 
@@ -2359,19 +2408,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("🧠 Gestalt Thinking Loop (window={}m)", window);
 
                 if gated && !force {
-                    println!(
-                        "   Checking gated run policy (MIN_EXECUTIONS={})...",
-                        gestalt_router::thinking::MIN_EXECUTIONS
-                    );
-                    if !loop_
-                        .should_run(&db, gestalt_router::thinking::MIN_EXECUTIONS)
+                    // FEAT-GT-027: execution- AND interval-gated (.gestalt/cognitive.toml).
+                    let cog = gestalt_router::xavier_cognitive::CognitiveConfig::load_from_repo(
+                        &std::env::current_dir()?,
+                    )
+                    .unwrap_or_default();
+                    let pending = loop_.pending_executions_since_last_insight(&db).await as u64;
+                    let elapsed = loop_
+                        .last_insight_time()
                         .await
-                    {
-                        let pending = loop_.pending_executions_since_last_insight(&db).await;
+                        .map(|t| (chrono::Utc::now() - t).num_seconds().max(0) as u64)
+                        .unwrap_or(u64::MAX);
+                    if !gestalt_router::xavier_cognitive::should_trigger_thinking(
+                        pending, elapsed, &cog, force,
+                    ) {
                         println!(
-                            "   ℹ️  Gated run: only {} new executions (need ≥{}) since last insight. Refusing to run (never empty ticks).",
-                            pending,
-                            gestalt_router::thinking::MIN_EXECUTIONS
+                            "   ℹ️  Gated run skipped: {} new executions (need ≥{}), {}s since last insight (need ≥{}).",
+                            pending, cog.min_executions_for_thinking, elapsed, cog.min_thinking_interval_secs
                         );
                         std::process::exit(0);
                     }
@@ -2401,9 +2454,59 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Some(insight) => {
                         println!("\n━━━ INSIGHT ━━━\n{}\n━━━━━━━━━━━━━", insight);
                         println!("✅ Insight indexed in Xavier as kind=insight");
+                        // FEAT-GT-028: queue for human approval.
+                        let qpath = commands::cognitive::insights_path(&std::env::current_dir()?);
+                        let mut q = gestalt_router::xavier_cognitive::InsightApprovalQueue::load_or_default(&qpath)
+                            .unwrap_or_default();
+                        let id = q.enqueue(
+                            &std::env::var("GESTALT_PROJECT").unwrap_or_else(|_| "default".into()),
+                            "thinking",
+                            &insight,
+                        );
+                        match q.save(&qpath) {
+                            Ok(()) => {
+                                println!("📝 Queued for approval: gestalt insights approve {id}")
+                            },
+                            Err(e) => eprintln!("⚠️  Could not queue insight: {e}"),
+                        }
                     },
                     None => println!("   No insight produced this cycle"),
                 }
+            }
+        },
+
+        Commands::Decide {
+            title,
+            decision,
+            rationale,
+            run_id,
+            bus_url,
+            remember,
+        } => {
+            commands::cognitive::decide(
+                &std::env::current_dir()?,
+                &title,
+                &decision,
+                &rationale,
+                run_id,
+                &bus_url,
+                remember,
+            )
+            .await?;
+        },
+
+        Commands::Insights { action } => {
+            let repo = std::env::current_dir()?;
+            match action {
+                InsightsAction::List { json, all } => {
+                    commands::cognitive::insights_list(&repo, json, all)?
+                },
+                InsightsAction::Approve { id, note, bus_url } => {
+                    commands::cognitive::insights_set(&repo, &id, true, note, &bus_url).await?
+                },
+                InsightsAction::Reject { id, note } => {
+                    commands::cognitive::insights_set(&repo, &id, false, note, "").await?
+                },
             }
         },
 
