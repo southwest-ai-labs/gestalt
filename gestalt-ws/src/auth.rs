@@ -92,3 +92,68 @@ where
         }
     }
 }
+
+/// FEAT-GT-035: authorizes a raw WebSocket upgrade. With no expected token
+/// (`GESTALT_BUS_TOKEN` unset) every upgrade is allowed (loopback default);
+/// otherwise the token must come from `?token=`, `Authorization: Bearer` or
+/// `x-gestalt-token`, compared in constant time.
+pub fn ws_upgrade_authorized(
+    expected: Option<&str>,
+    query: Option<&str>,
+    authorization: Option<&str>,
+    x_token: Option<&str>,
+) -> bool {
+    let Some(expected) = expected.map(str::trim).filter(|t| !t.is_empty()) else {
+        return true;
+    };
+    let from_query = query.and_then(|q| {
+        q.split('&')
+            .filter_map(|kv| kv.split_once('='))
+            .find(|(k, _)| *k == "token")
+            .map(|(_, v)| v)
+    });
+    let from_auth = authorization.and_then(|a| {
+        let a = a.trim();
+        a.strip_prefix("Bearer ")
+            .or_else(|| a.strip_prefix("bearer "))
+    });
+    [from_query, from_auth, x_token]
+        .into_iter()
+        .flatten()
+        .any(|t| TokenValidator::validate(expected, t.trim()))
+}
+
+#[cfg(test)]
+mod ws_upgrade_tests {
+    use super::ws_upgrade_authorized;
+
+    #[test]
+    fn ws_upgrade_requires_matching_token_when_configured() {
+        assert!(ws_upgrade_authorized(None, None, None, None));
+        assert!(!ws_upgrade_authorized(Some("s3cret"), None, None, None));
+        assert!(ws_upgrade_authorized(
+            Some("s3cret"),
+            Some("a=1&token=s3cret"),
+            None,
+            None
+        ));
+        assert!(ws_upgrade_authorized(
+            Some("s3cret"),
+            None,
+            Some("Bearer s3cret"),
+            None
+        ));
+        assert!(ws_upgrade_authorized(
+            Some("s3cret"),
+            None,
+            None,
+            Some("s3cret")
+        ));
+        assert!(!ws_upgrade_authorized(
+            Some("s3cret"),
+            Some("token=nope"),
+            Some("Bearer x"),
+            None
+        ));
+    }
+}

@@ -25,3 +25,4 @@ Filter timelines, diffs, and bus events in code (`jq` / `python3`) before printi
 - Provider quota vs budgets: `gestalt quota status [--json]`
 - Decision memory: `gestalt decide --title <t> --decision <d> [--rationale <r>] [--remember]`
 - Insight approval queue: `gestalt insights list [--json] [--all]` · `gestalt insights approve|reject <id> [--note ...]`
+- Scoped bus history: `gestalt bus events --project <app> [--instance <inst>] [--json]` · run telemetry: `gestalt run ... --telemetry-json [--telemetry-out <path>]`

@@ -54,7 +54,7 @@ pub fn is_loopback_host(host: &str) -> bool {
 /// Validate that non-loopback host bindings have a secure GESTALT_API_TOKEN (>= 32 chars).
 pub fn validate_bind_host_and_token(host: &str) -> Result<(), Box<dyn std::error::Error>> {
     if !is_loopback_host(host) {
-        let token = std::env::var("GESTALT_API_TOKEN").unwrap_or_default();
+        let token = configured_bus_token().unwrap_or_default();
         if token.trim().len() < 32 {
             return Err(format!(
                 "Refusing to bind to non-loopback host '{host}' without secure GESTALT_API_TOKEN (must be at least 32 characters, got {})",
@@ -64,6 +64,28 @@ pub fn validate_bind_host_and_token(host: &str) -> Result<(), Box<dyn std::error
         }
     }
     Ok(())
+}
+
+/// `.gestalt/bus-security.toml` (cwd), loaded once; defaults when absent/invalid.
+pub fn bus_security() -> &'static gestalt_router::bus_security::BusSecurityConfig {
+    static CFG: OnceLock<gestalt_router::bus_security::BusSecurityConfig> = OnceLock::new();
+    CFG.get_or_init(|| {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        gestalt_router::bus_security::BusSecurityConfig::load_from_repo(&cwd).unwrap_or_else(|e| {
+            warn!("bus-security.toml ignored, using defaults: {e}");
+            Default::default()
+        })
+    })
+}
+
+/// Bus token: `197608token_env_var>` (default `GESTALT_BUS_TOKEN`), falling back to
+/// the legacy `GESTALT_API_TOKEN`.
+pub fn configured_bus_token() -> Option<String> {
+    [bus_security().token_env_var.as_str(), "GESTALT_API_TOKEN"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .map(|t| t.trim().to_string())
+        .find(|t| !t.is_empty())
 }
 
 /// Constant-time string equality check.
@@ -93,37 +115,36 @@ pub async fn auth_middleware(mut req: Request, next: Next) -> axum::response::Re
             && path != "/healthz";
 
     if is_protected {
-        if let Ok(expected_token) = std::env::var("GESTALT_API_TOKEN") {
-            let expected_token = expected_token.trim();
-            if !expected_token.is_empty() {
-                let auth_header = req.headers().get(axum::http::header::AUTHORIZATION);
-                let is_valid = if let Some(val) = auth_header.and_then(|v| v.to_str().ok()) {
-                    let val = val.trim();
-                    if let Some(token) = val
-                        .strip_prefix("Bearer ")
-                        .or_else(|| val.strip_prefix("bearer "))
-                    {
-                        constant_time_eq_str(token.trim(), expected_token)
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-
-                if !is_valid {
-                    return (
-                        StatusCode::UNAUTHORIZED,
-                        Json(serde_json::json!({
-                            "error": "Unauthorized",
-                            "message": "Invalid or missing Bearer token"
-                        })),
-                    )
-                        .into_response();
-                }
-
+        use gestalt_router::bus_security::{extract_bearer_token, AuthOutcome};
+        let headers = req.headers();
+        let presented = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(extract_bearer_token)
+            .or_else(|| {
+                headers
+                    .get("x-gestalt-token")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+            })
+            .map(str::to_string);
+        let expected = configured_bus_token();
+        match bus_security().authorize(expected.as_deref(), presented.as_deref()) {
+            AuthOutcome::Allowed => {
                 req.extensions_mut().insert(Authenticated);
-            }
+            },
+            outcome => {
+                let message = if outcome == AuthOutcome::MisconfiguredMissingToken {
+                    "Bus token required but not configured"
+                } else {
+                    "Invalid or missing Bearer token"
+                };
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(serde_json::json!({"error": "Unauthorized", "message": message})),
+                )
+                    .into_response();
+            },
         }
     }
 

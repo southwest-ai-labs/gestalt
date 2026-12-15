@@ -1,0 +1,37 @@
+{
+  "phase": "F05",
+  "title": "Bus/WS Auth, Secret Redaction, Multi-Project Scoping, ADR-003 Telemetry & Conflict Hardening",
+  "created_at": "2026-12-15",
+  "items": [
+    {
+      "id": "F05-01",
+      "task": "Add bus_security.rs, project_scope.rs, telemetry_contract.rs and expose in lib.rs",
+      "status": "done"
+    },
+    {
+      "id": "F05-02",
+      "task": "Enforce BusSecurityConfig token auth on HTTP :8081 (FEAT-GT-020) and WS :3001 (FEAT-GT-035)",
+      "status": "done"
+    },
+    {
+      "id": "F05-03",
+      "task": "Apply redact_sensitive_snippet in shadow_collector/acp_tap before bus/Xavier push",
+      "status": "done"
+    },
+    {
+      "id": "F05-04",
+      "task": "Wire ProjectScope namespaces (FEAT-GT-019) and `gestalt run --telemetry-json` (PR #646)",
+      "status": "done"
+    },
+    {
+      "id": "F05-05",
+      "task": "Integrate detect_write_set_conflicts in OverlapDetector (FEAT-GT-008)",
+      "status": "done"
+    },
+    {
+      "id": "F05-06",
+      "task": "Pass verify-f05 and write docs/handoffs/F05-HANDOFF.md",
+      "status": "done"
+    }
+  ]
+}
