@@ -54,7 +54,7 @@ pub fn is_loopback_host(host: &str) -> bool {
 /// Validate that non-loopback host bindings have a secure GESTALT_API_TOKEN (>= 32 chars).
 pub fn validate_bind_host_and_token(host: &str) -> Result<(), Box<dyn std::error::Error>> {
     if !is_loopback_host(host) {
-        let token = std::env::var("GESTALT_API_TOKEN").unwrap_or_default();
+        let token = configured_bus_token().unwrap_or_default();
         if token.trim().len() < 32 {
             return Err(format!(
                 "Refusing to bind to non-loopback host '{host}' without secure GESTALT_API_TOKEN (must be at least 32 characters, got {})",
@@ -64,6 +64,28 @@ pub fn validate_bind_host_and_token(host: &str) -> Result<(), Box<dyn std::error
         }
     }
     Ok(())
+}
+
+/// `.gestalt/bus-security.toml` (cwd), loaded once; defaults when absent/invalid.
+pub fn bus_security() -> &'static gestalt_router::bus_security::BusSecurityConfig {
+    static CFG: OnceLock<gestalt_router::bus_security::BusSecurityConfig> = OnceLock::new();
+    CFG.get_or_init(|| {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        gestalt_router::bus_security::BusSecurityConfig::load_from_repo(&cwd).unwrap_or_else(|e| {
+            warn!("bus-security.toml ignored, using defaults: {e}");
+            Default::default()
+        })
+    })
+}
+
+/// Bus token: `197608token_env_var>` (default `GESTALT_BUS_TOKEN`), falling back to
+/// the legacy `GESTALT_API_TOKEN`.
+pub fn configured_bus_token() -> Option<String> {
+    [bus_security().token_env_var.as_str(), "GESTALT_API_TOKEN"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .map(|t| t.trim().to_string())
+        .find(|t| !t.is_empty())
 }
 
 /// Constant-time string equality check.
@@ -93,37 +115,36 @@ pub async fn auth_middleware(mut req: Request, next: Next) -> axum::response::Re
             && path != "/healthz";
 
     if is_protected {
-        if let Ok(expected_token) = std::env::var("GESTALT_API_TOKEN") {
-            let expected_token = expected_token.trim();
-            if !expected_token.is_empty() {
-                let auth_header = req.headers().get(axum::http::header::AUTHORIZATION);
-                let is_valid = if let Some(val) = auth_header.and_then(|v| v.to_str().ok()) {
-                    let val = val.trim();
-                    if let Some(token) = val
-                        .strip_prefix("Bearer ")
-                        .or_else(|| val.strip_prefix("bearer "))
-                    {
-                        constant_time_eq_str(token.trim(), expected_token)
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-
-                if !is_valid {
-                    return (
-                        StatusCode::UNAUTHORIZED,
-                        Json(serde_json::json!({
-                            "error": "Unauthorized",
-                            "message": "Invalid or missing Bearer token"
-                        })),
-                    )
-                        .into_response();
-                }
-
+        use gestalt_router::bus_security::{extract_bearer_token, AuthOutcome};
+        let headers = req.headers();
+        let presented = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(extract_bearer_token)
+            .or_else(|| {
+                headers
+                    .get("x-gestalt-token")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+            })
+            .map(str::to_string);
+        let expected = configured_bus_token();
+        match bus_security().authorize(expected.as_deref(), presented.as_deref()) {
+            AuthOutcome::Allowed => {
                 req.extensions_mut().insert(Authenticated);
-            }
+            },
+            outcome => {
+                let message = if outcome == AuthOutcome::MisconfiguredMissingToken {
+                    "Bus token required but not configured"
+                } else {
+                    "Invalid or missing Bearer token"
+                };
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(serde_json::json!({"error": "Unauthorized", "message": message})),
+                )
+                    .into_response();
+            },
         }
     }
 
@@ -152,6 +173,10 @@ pub fn build_router(state: BusState) -> Router {
             get(crate::api_routes::event_query::list_events_http),
         )
         .route("/healthz", get(healthz))
+        .route("/dashboard", get(dashboard_html))
+        .route("/api/dashboard/events", get(dashboard_events_http))
+        .route("/api/dashboard/thinking", get(dashboard_thinking_http))
+        .route("/api/dashboard/quota", get(dashboard_quota_http))
         .route("/api/health/providers", get(providers_health_http))
         .layer(middleware::from_fn(auth_middleware))
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
@@ -201,6 +226,105 @@ pub async fn handle_event_http(
             })))
         },
     }
+}
+
+// ── F06 dashboards (FEAT-GT-031/032). `/api/dashboard/*` sits behind
+// `auth_middleware` (BusSecurityConfig::authorize); `/dashboard` is static HTML
+// that sends the token the user types in the page.
+
+const DASHBOARD_HTML: &str = include_str!("../../dashboard/index.html");
+
+/// `GET /dashboard` — self-contained observability page (no Node build).
+async fn dashboard_html() -> impl IntoResponse {
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (
+                axum::http::header::CONTENT_SECURITY_POLICY,
+                "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'",
+            ),
+        ],
+        DASHBOARD_HTML,
+    )
+}
+
+/// `GET /api/dashboard/events?project=&source=&event_type=&limit=`
+async fn dashboard_events_http(
+    State(state): State<BusState>,
+    Query(q): Query<gestalt_router::dashboard_api::EventsQuery>,
+) -> Result<Json<gestalt_router::dashboard_api::DashboardEventsResponse>, (StatusCode, String)> {
+    use gestalt_router::dashboard_api::{
+        filter_dashboard_events, timeline_row_to_event, EventsQuery,
+    };
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    let fetch = if q.project.is_some() {
+        5_000
+    } else {
+        limit as i64 * 4
+    };
+    let mut rows = state
+        .db
+        .query_timeline(
+            q.source.as_deref(),
+            q.event_type.as_deref(),
+            None,
+            None,
+            fetch,
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    rows.reverse(); // StateDb returns newest-first; the filter expects chronological.
+    let events: Vec<_> = rows
+        .iter()
+        .filter(|r| {
+            gestalt_router::project_scope::label_matches(
+                r.project.as_deref(),
+                q.project.as_deref(),
+                None,
+            )
+        })
+        .map(|r| {
+            timeline_row_to_event(
+                r.agent_id.as_deref(),
+                &r.event_type,
+                r.project.as_deref(),
+                &r.payload,
+                r.dedup_hash.as_deref(),
+            )
+        })
+        .collect();
+    // Project already matched via scope labels (namespaced + legacy).
+    let rest = EventsQuery { project: None, ..q };
+    Ok(Json(filter_dashboard_events(&events, &rest)))
+}
+
+fn repo_root() -> std::path::PathBuf {
+    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+}
+
+/// `GET /api/dashboard/thinking` — `.gestalt/pending-insights.json` summary.
+async fn dashboard_thinking_http(
+) -> Result<Json<gestalt_router::dashboard_api::DashboardThinkingResponse>, (StatusCode, String)> {
+    let path = repo_root().join(".gestalt").join("pending-insights.json");
+    let q = gestalt_router::xavier_cognitive::InsightApprovalQueue::load_or_default(&path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(
+        gestalt_router::dashboard_api::build_thinking_dashboard(&q),
+    ))
+}
+
+/// `GET /api/dashboard/quota` — today's usage vs `.gestalt/quota.toml` budgets.
+async fn dashboard_quota_http(
+) -> Result<Json<gestalt_router::dashboard_api::DashboardQuotaResponse>, (StatusCode, String)> {
+    use gestalt_router::quota_tracker::{QuotaConfig, QuotaState};
+    let root = repo_root();
+    let cfg =
+        QuotaConfig::load_from_repo(&root).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let window = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let state = QuotaState::load_or_new(&root.join(".gestalt").join("quota-state.json"), &window)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(gestalt_router::dashboard_api::build_quota_dashboard(
+        &state, &cfg,
+    )))
 }
 
 /// `GET /healthz` — liveness probe.

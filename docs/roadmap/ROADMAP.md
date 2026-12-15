@@ -114,7 +114,7 @@ The engine: concurrent agent runs, file isolation, conflict control, merge.
 | FEAT-GT-005 | Isolated integration: `SerialMergeQueue`, `CleanSlateRetry`, `WriteSetValidator`, `AtomicCheckpointer` (git-aware rollback), `ProcessReaper` (cgroups SIGTERM) | `[DONE]` | `router.rs`, `integrate.rs`, `worktree.rs`, `checkpoint.rs`, `agent.rs` |
 | FEAT-GT-006 | Capability-based routing (`CapabilityMatch`) from `agent-registry.toml` | `[DONE]` | `agent-registry.toml` `[routing]` |
 | FEAT-GT-007 | Doctor / orphaned-run cleanup (`gestalt doctor`) | `[DONE]` | `gestalt-router/src/doctor.rs` |
-| FEAT-GT-008 | Real-time conflict detection hardening (issue G4: timed out) | `[PENDING]` | `GLOBAL_GOAL.md` known issues |
+| FEAT-GT-008 | Real-time conflict detection hardening (issue G4: timed out) | `[DONE]` | F05: `find_overlaps` uses `detect_write_set_conflicts` (`\\`/`/` normalisation + dir-prefix) |
 | FEAT-GT-009 | Broken test recovery (issue T1: `agent_tests`, `doctor_tests`, `router_tests` imports; T2: clippy in `gestalt-merge`/`synapse-agentic`; G3: ignored `test_try_lock_exclusive`) | `[DONE]` | PR #526 |
 | FEAT-GT-010 | LLM provider resilience layer: automatic failover (OpenRouter → local/Ollama → alt), structured error capture, clean `Timeout`/`Crashed` states | `[DONE]` | PR #527 |
 
@@ -132,8 +132,8 @@ The nervous system: one ingress for every agent event, durable + semantic.
 | FEAT-GT-016 | Replay cursor (`gestalt bus replay --after-seq`, `--dry-run`) | `[DONE]` | `gestalt_cli/src/main.rs` |
 | FEAT-GT-017 | Secret/token filter: skip or redact summaries containing `XAVIER_TOKEN`, `password`, key material before sink/WS | `[DONE]` | PR #520 |
 | FEAT-GT-018 | SRS + feature tracking sync: REQ-022/REQ-023 present (`docs/SRS/REQUIREMENTS.md`), `feat-event-bus`/`feat-xavier-thinking` present (`.gitcore/features.json`); keep both current as features land | `[PARTIAL]` | Exists; needs updates per phase |
-| FEAT-GT-019 | Multi-project scoping: `project` as first-class filter on `GET /api/events`, per-project namespaces in Xavier paths | `[IN WAVE-9]` | — |
-| FEAT-GT-020 | Bus auth (optional localhost token) — only if bus is exposed beyond localhost | `[PENDING]` | Design doc non-goal today |
+| FEAT-GT-019 | Multi-project scoping: `project` as first-class filter on `GET /api/events`, per-project namespaces in Xavier paths | `[DONE]` | F05: events labelled `app/<id>/instance/<inst>`; `gestalt bus events --project <app> [--instance]` |
+| FEAT-GT-020 | Bus auth (optional localhost token) — only if bus is exposed beyond localhost | `[DONE]` | F05: `.gestalt/bus-security.toml` + `GESTALT_BUS_TOKEN` (legacy `GESTALT_API_TOKEN`), Bearer or `x-gestalt-token` |
 
 ### Pillar C — Memory & Thinking (Xavier)
 
@@ -144,11 +144,11 @@ The brain: execution memory in, synthesized insight out, context fed back.
 | FEAT-GT-021 | Thinking Loop: recent executions → deterministic synthesis → idempotent `kind=insight` at `gestalt/thinking/<date>`; gate `MIN_EXECUTIONS=3`, 30-min window; `gestalt thinking` | `[DONE]` | `thinking.rs`; E2E 27 executions → insight indexed 2026-08-05 |
 | FEAT-GT-022 | Deterministic synthesizer (no external LLM — BELA decision 2026-08-05: zero service dependencies) | `[DONE]` | `StructuralSynthesizer` behind `InsightSynthesizer` trait |
 | FEAT-GT-023 | Xavier client (`search`/`add`/`stats`/`health`, `X-Xavier-Token`) | `[DONE]` | `gestalt_core/src/application/agent/xavier/client.rs` |
-| FEAT-GT-024 | PRE-run context feed: `search(kind=insight + execution tail)` → `XAVIER_CONTEXT` env for launched agents (`gestalt xavier cycle "task" --agent "cmd"`) | `[PARTIAL]` | Works for Gestalt-launched runs; not yet universal |
+| FEAT-GT-024 | PRE-run context feed: `search(kind=insight + execution tail)` → `XAVIER_CONTEXT` env for launched agents (`gestalt xavier cycle "task" --agent "cmd"`) | `[DONE]` | F04: router runs `xavier recall --json` (5s, fail-open) → bounded `XAVIER_CONTEXT` (`.gestalt/cognitive.toml`) |
 | FEAT-GT-025 | POST-run archival (`kind=run_result`) | `[DONE]` | `XavierClient.archive_run` |
-| FEAT-GT-026 | `kind=decision` memories (approved gate receipts, architectural decisions) | `[PENDING]` | Design doc appendix B |
-| FEAT-GT-027 | Thinking trigger policy: execution-gated cron (run only when ≥ `MIN_EXECUTIONS` new signal since last insight — never empty ticks) | `[IN WAVE-9]` | — |
-| FEAT-GT-028 | Insight quality loop: dashboard review/approve of insights; promote approved → `kind=decision` | `[IN WAVE-9]` | — |
+| FEAT-GT-026 | `kind=decision` memories (approved gate receipts, architectural decisions) | `[DONE]` | F04: `gestalt decide` → bus `decision` event (+ `--remember` via Xavier CLI) |
+| FEAT-GT-027 | Thinking trigger policy: execution-gated cron (run only when ≥ `MIN_EXECUTIONS` new signal since last insight — never empty ticks) | `[DONE]` | F04: `gestalt thinking --gated` uses `should_trigger_thinking` (executions + interval) |
+| FEAT-GT-028 | Insight quality loop: dashboard review/approve of insights; promote approved → `kind=decision` | `[DONE]` | F04: CLI `gestalt insights list/approve/reject` (dashboard UI pending F06) |
 
 ### Pillar D — Real-Time Observability
 
@@ -158,11 +158,11 @@ The eyes: live timeline, dashboards, debug-grade history, interop.
 |----|---------|--------|-------------------|
 | FEAT-GT-029 | WebSocket live broadcast of timeline + bus events (`:3001`) | `[DONE]` | `gestalt-ws`, `WsRouterBridge` |
 | FEAT-GT-030 | StateDb timeline (`StateDbEventLog`, `Event` enum: RunStarted, AgentStateChanged, Checkpoint, Overlap, MergeConflict…) | `[DONE]` | `gestalt-router/src/timeline.rs` |
-| FEAT-GT-031 | Dashboard Events view (project-admin): `GET /api/gestalt/events?since=<ts>` proxy + live WS panel | `[PENDING]` | Design doc §4.5 |
-| FEAT-GT-032 | Dashboard Thinking view: `/api/gestalt/thinking` (recent `kind=insight`) | `[PENDING]` | Design doc §4.5 |
+| FEAT-GT-031 | Dashboard Events view (project-admin): `GET /api/gestalt/events?since=<ts>` proxy + live WS panel | `[DONE]` | F06: `GET /dashboard` + `/api/dashboard/events` (StateDb, scope-aware) — served by the bus, no Node build |
+| FEAT-GT-032 | Dashboard Thinking view: `/api/gestalt/thinking` (recent `kind=insight`) | `[DONE]` | F06: `/api/dashboard/thinking` (local approval queue) + `/api/dashboard/quota` |
 | FEAT-GT-033 | Flight-recorder timeline: reconstruct one run/conversation end-to-end by `run_id` (Honeycomb pattern) — `gestalt timeline show <run_id>` | `[DONE]` | PR #521 |
 | FEAT-GT-034 | OTel GenAI interop: map `BusEvent` → `metadata.otel` (span types `invoke_agent`/`execute_tool`/`chat`, `gen_ai.*` attrs, conversation ID = `run_id`) | `[DONE]` | PR #522 |
-| FEAT-GT-035 | WS auth (token) for `:3001` | `[IN WAVE-9]` | — |
+| FEAT-GT-035 | WS auth (token) for `:3001` | `[DONE]` | F05: WS upgrade gated by `GESTALT_BUS_TOKEN` (`?token=`, Bearer, `x-gestalt-token`) |
 
 ### Pillar E — Ecosystem Integration & Autonomous Observation
 
@@ -179,7 +179,7 @@ The reach: see every agent on the machine, with or without its cooperation.
 | FEAT-GT-042 | Observe source 3: Orca bridge (`~/.config/orca/agent-hooks/endpoint.env` → `ORCA_AGENT_HOOK_PORT=42423` + token; Orca already hooks claude/codex/kimi/copilot/cursor/antigravity in `~/.orca/agent-hooks/`) | `[PENDING]` | Verified on disk |
 | FEAT-GT-043 | Observe source 4: artifact ingest (Claude `projects/*.jsonl`, Hermes session DB, Jules via GitHub API) | `[PENDING]` | — |
 | FEAT-GT-044 | `event.py` one-line push helper in project-admin (Hermes/Python agents → bus, fire-and-forget, 3s timeout, never raises) | `[PENDING]` | Design doc §4.4 |
-| FEAT-GT-045 | WASM runner: `gestalt-wasm` → `swal-agent-runner` (WebContainer browser node); currently on disk, not a workspace member | `[IN WAVE-9]` | gestalt-wasm/ |
+| FEAT-GT-045 | WASM runner: `gestalt-wasm` → `swal-agent-runner` (WebContainer browser node); currently on disk, not a workspace member | `[PARTIAL]` | F06: `scripts/build-wasm.sh` builds `gestalt_wasm.wasm` (wasm32, 491 KB); `swal-agent-runner` hookup not done (no mock existed to retire) |
 | FEAT-GT-046 | GitHub sync (force-push clean main; CI visibility for the showcase) | `[PENDING]` | `GLOBAL_GOAL.md` Fase 3 |
 
 ---
@@ -361,10 +361,10 @@ shared semantic memory + automatic synthesis** in one local system. That combina
 
 ## 11. Feature Index (status rollup)
 
-- **DONE (30):** FEAT-GT-001..007, FEAT-GT-009, FEAT-GT-010, FEAT-GT-011..017, FEAT-GT-021..023, FEAT-GT-025, FEAT-GT-029, FEAT-GT-030, FEAT-GT-033, FEAT-GT-034, FEAT-GT-036..038, FEAT-GT-039..041 (PR #520-#527)
-- **PARTIAL (2):** FEAT-GT-018, FEAT-GT-024
-- **IN WAVE-9 (7):** FEAT-GT-019, FEAT-GT-027, FEAT-GT-028, FEAT-GT-035, FEAT-GT-045, feat-belief-graph, feat-hybrid-search
-- **PENDING (9):** FEAT-GT-008, FEAT-GT-020 (bus auth non-goal), FEAT-GT-026, FEAT-GT-031, FEAT-GT-032, FEAT-GT-042, FEAT-GT-043, FEAT-GT-044, FEAT-GT-046
+- **DONE (40):** FEAT-GT-001..007, FEAT-GT-008, FEAT-GT-009, FEAT-GT-010, FEAT-GT-011..017, FEAT-GT-019, FEAT-GT-020, FEAT-GT-021..028, FEAT-GT-029, FEAT-GT-030, FEAT-GT-031, FEAT-GT-032, FEAT-GT-033, FEAT-GT-034, FEAT-GT-035, FEAT-GT-036..038, FEAT-GT-039..041 (PR #520-#527)
+- **PARTIAL (2):** FEAT-GT-018, FEAT-GT-045
+- **IN WAVE-9 (2):** feat-belief-graph, feat-hybrid-search
+- **PENDING (4):** FEAT-GT-042, FEAT-GT-043, FEAT-GT-044, FEAT-GT-046
 
 (Total: 48 features = 30 DONE + 2 PARTIAL + 7 IN WAVE-9 + 9 PENDING.)
 

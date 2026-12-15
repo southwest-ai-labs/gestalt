@@ -15,22 +15,42 @@ use std::path::PathBuf;
 use tokio::fs;
 use tracing::info;
 
+/// Read a required OAuth credential from the environment.
+///
+/// There is deliberately no fallback to a bundled or placeholder credential:
+/// callers must configure the variables explicitly or receive an error.
+fn require_oauth_env_with<F>(name: &str, lookup: F) -> anyhow::Result<String>
+where
+    F: FnOnce(&str) -> Option<String>,
+{
+    let value = lookup(name).ok_or_else(|| {
+        anyhow::anyhow!(
+            "{name} is not set; configure it in the environment or .env file (no default OAuth credentials are bundled)"
+        )
+    })?;
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.starts_with("YOUR_") {
+        anyhow::bail!(
+            "{name} is empty or still contains a placeholder; configure a real OAuth client credential"
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
+fn require_oauth_env(name: &str) -> anyhow::Result<String> {
+    require_oauth_env_with(name, |key| std::env::var(key).ok())
+}
+
 /// Get OAuth Client ID from environment variable.
 /// Set GOOGLE_OAUTH_CLIENT_ID in your environment or .env file.
-fn get_oauth_client_id() -> String {
-    std::env::var("GOOGLE_OAUTH_CLIENT_ID").unwrap_or_else(|_| {
-        tracing::warn!("GOOGLE_OAUTH_CLIENT_ID not set, using default");
-        "YOUR_CLIENT_ID_HERE".to_string()
-    })
+pub(crate) fn require_oauth_client_id() -> anyhow::Result<String> {
+    require_oauth_env("GOOGLE_OAUTH_CLIENT_ID")
 }
 
 /// Get OAuth Client Secret from environment variable.
 /// Set GOOGLE_OAUTH_CLIENT_SECRET in your environment or .env file.
-fn get_oauth_client_secret() -> String {
-    std::env::var("GOOGLE_OAUTH_CLIENT_SECRET").unwrap_or_else(|_| {
-        tracing::warn!("GOOGLE_OAUTH_CLIENT_SECRET not set, using default");
-        "YOUR_CLIENT_SECRET_HERE".to_string()
-    })
+pub(crate) fn require_oauth_client_secret() -> anyhow::Result<String> {
+    require_oauth_env("GOOGLE_OAUTH_CLIENT_SECRET")
 }
 
 /// Token structure matching gemini-cli's oauth_creds.json format.
@@ -92,19 +112,21 @@ pub async fn clear_credentials() -> anyhow::Result<()> {
 }
 
 /// Build the OAuth2 client for token refresh.
-fn build_oauth_client() -> GoogleOAuthClient {
-    BasicClient::new(ClientId::new(get_oauth_client_id()))
-        .set_client_secret(ClientSecret::new(get_oauth_client_secret()))
+fn build_oauth_client() -> anyhow::Result<GoogleOAuthClient> {
+    let client_id = require_oauth_client_id()?;
+    let client_secret = require_oauth_client_secret()?;
+    Ok(BasicClient::new(ClientId::new(client_id))
+        .set_client_secret(ClientSecret::new(client_secret))
         .set_auth_uri(
             oauth2::AuthUrl::new("https://accounts.google.com/o/oauth2/v2/auth".to_string())
                 .unwrap(),
         )
-        .set_token_uri(TokenUrl::new("https://oauth2.googleapis.com/token".to_string()).unwrap())
+        .set_token_uri(TokenUrl::new("https://oauth2.googleapis.com/token".to_string()).unwrap()))
 }
 
 /// Refresh the access token using the refresh token.
 pub async fn refresh_access_token(refresh_token: &str) -> anyhow::Result<GeminiCliToken> {
-    let client = build_oauth_client();
+    let client = build_oauth_client()?;
 
     // No redirects on the token request (oauth2 5 guidance, avoids SSRF).
     let http_client = reqwest::Client::builder()
@@ -164,4 +186,47 @@ pub async fn get_valid_access_token() -> anyhow::Result<String> {
 /// Check if gemini-cli credentials exist.
 pub async fn has_gemini_cli_credentials() -> bool {
     load_cached_credentials().await.is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn require_oauth_env_errors_when_missing() {
+        let err = require_oauth_env_with("GOOGLE_OAUTH_CLIENT_ID", |_| None)
+            .expect_err("missing credentials must return an explicit error");
+        let message = err.to_string();
+        assert!(message.contains("GOOGLE_OAUTH_CLIENT_ID"));
+        assert!(message.contains("not set"));
+    }
+
+    #[test]
+    fn require_oauth_env_rejects_empty_and_placeholder_values() {
+        assert!(
+            require_oauth_env_with("GOOGLE_OAUTH_CLIENT_ID", |_| Some("   ".to_string())).is_err()
+        );
+        assert!(require_oauth_env_with("GOOGLE_OAUTH_CLIENT_ID", |_| {
+            Some("YOUR_CLIENT_ID".to_string())
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn require_oauth_env_accepts_explicit_value() {
+        let value = require_oauth_env_with("GOOGLE_OAUTH_CLIENT_ID", |_| {
+            Some(" explicit-client-id.apps.googleusercontent.com ".to_string())
+        })
+        .expect("explicit credentials must be accepted");
+        assert_eq!(value, "explicit-client-id.apps.googleusercontent.com");
+    }
+
+    #[test]
+    fn require_oauth_env_reads_explicit_environment_variable() {
+        let key = "GESTALT_F01_TEST_OAUTH_CLIENT_ID";
+        std::env::set_var(key, "explicit-client-id");
+        let value = require_oauth_env(key).expect("explicit env var must be accepted");
+        std::env::remove_var(key);
+        assert_eq!(value, "explicit-client-id");
+    }
 }

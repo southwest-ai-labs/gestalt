@@ -35,7 +35,6 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
-use tokio_tungstenite::accept_async;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, error, info, warn};
 
@@ -377,7 +376,29 @@ impl WsServer {
         peer_addr: SocketAddr,
         mut rx: broadcast::Receiver<String>,
     ) {
-        let ws_stream = match accept_async(stream).await {
+        use tokio_tungstenite::tungstenite::handshake::server::{
+            ErrorResponse, Request as HsRequest, Response as HsResponse,
+        };
+        // FEAT-GT-035: token-gate the upgrade when GESTALT_BUS_TOKEN is set.
+        let expected = crate::auth::get_expected_token();
+        // Signature is dictated by tungstenite's `Callback`; ErrorResponse is large by design.
+        #[allow(clippy::result_large_err)]
+        let check = |req: &HsRequest, resp: HsResponse| -> Result<HsResponse, ErrorResponse> {
+            let h = |name: &str| req.headers().get(name).and_then(|v| v.to_str().ok());
+            if crate::auth::ws_upgrade_authorized(
+                expected.as_deref(),
+                req.uri().query(),
+                h("authorization"),
+                h("x-gestalt-token"),
+            ) {
+                Ok(resp)
+            } else {
+                let mut deny = ErrorResponse::new(Some("Unauthorized".to_string()));
+                *deny.status_mut() = tokio_tungstenite::tungstenite::http::StatusCode::UNAUTHORIZED;
+                Err(deny)
+            }
+        };
+        let ws_stream = match tokio_tungstenite::accept_hdr_async(stream, check).await {
             Ok(ws) => ws,
             Err(e) => {
                 warn!("WebSocket handshake failed for {peer_addr}: {e}");

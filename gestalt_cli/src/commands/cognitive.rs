@@ -1,0 +1,168 @@
+//! F04 Xavier cognitive-loop CLI surfaces (Zero-MCP):
+//! - `gestalt decide` (`FEAT-GT-026`): structured `kind=decision` memory → Event Bus
+//!   (and optionally `xavier remember --kind decision`).
+//! - `gestalt insights list|approve|reject` (`FEAT-GT-028`): local approval queue
+//!   in `.gestalt/pending-insights.json`; approval promotes the insight to the bus.
+
+use gestalt_router::event_bus::BusEvent;
+use gestalt_router::xavier_cognitive::{
+    output_with_timeout, CognitiveConfig, DecisionMemory, InsightApprovalQueue, InsightStatus,
+};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+pub fn insights_path(repo_root: &Path) -> PathBuf {
+    repo_root.join(".gestalt").join("pending-insights.json")
+}
+
+fn project_id() -> String {
+    gestalt_router::project_scope::current_project_label()
+}
+
+/// Posts one event to the bus; fail-open, returns whether it was accepted.
+async fn post_bus(bus_url: &str, ev: &BusEvent) -> bool {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let url = format!("{}/api/event", bus_url.trim_end_matches('/'));
+    matches!(client.post(url).json(ev).send().await, Ok(r) if r.status().is_success())
+}
+
+pub async fn decide(
+    repo_root: &Path,
+    title: &str,
+    decision: &str,
+    rationale: &str,
+    run_id: Option<String>,
+    bus_url: &str,
+    remember: bool,
+) -> anyhow::Result<()> {
+    let mem = DecisionMemory::new(&project_id(), title, decision, rationale, run_id.clone());
+    let mut ev = BusEvent::new(
+        "gestalt",
+        "decision",
+        format!("{}: {}", mem.title, mem.decision),
+    )
+    .with_project(mem.project_id.clone())
+    .with_metadata(serde_json::to_value(&mem)?);
+    if let Some(r) = run_id {
+        ev = ev.with_run_id(r);
+    }
+    let posted = post_bus(bus_url, &ev).await;
+    println!(
+        "decision {} → bus {}",
+        mem.dedup_key,
+        if posted {
+            "ok"
+        } else {
+            "unreachable (not stored)"
+        }
+    );
+
+    if remember {
+        let cfg = CognitiveConfig::load_from_repo(repo_root).map_err(anyhow::Error::msg)?;
+        let text = format!(
+            "{}\nDecision: {}\nRationale: {}",
+            mem.title, mem.decision, mem.rationale
+        );
+        let mut cmd = std::process::Command::new(cfg.xavier_cli.trim());
+        cmd.arg("remember").arg("--kind").arg("decision").arg(text);
+        let res =
+            tokio::task::spawn_blocking(move || output_with_timeout(cmd, Duration::from_secs(10)))
+                .await?;
+        match res {
+            Ok(o) if o.status.success() => println!("xavier remember: ok"),
+            Ok(o) => println!("xavier remember: exit {} (fail-open)", o.status),
+            Err(e) => println!("xavier remember: {e} (fail-open)"),
+        }
+    }
+    Ok(())
+}
+
+pub fn insights_list(repo_root: &Path, json: bool, all: bool) -> anyhow::Result<()> {
+    let q = InsightApprovalQueue::load_or_default(&insights_path(repo_root))
+        .map_err(anyhow::Error::msg)?;
+    let items: Vec<_> = if all {
+        q.insights.iter().collect()
+    } else {
+        q.pending()
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&items)?);
+        return Ok(());
+    }
+    if items.is_empty() {
+        println!("no {}insights", if all { "" } else { "pending " });
+    }
+    for i in items {
+        let preview: String = i.content.chars().take(100).collect();
+        println!("{}  {:?}  [{}] {}", i.id, i.status, i.category, preview);
+    }
+    Ok(())
+}
+
+/// Approves or rejects an insight. Approval promotes it to the bus (fail-open).
+pub async fn insights_set(
+    repo_root: &Path,
+    id: &str,
+    approve: bool,
+    note: Option<String>,
+    bus_url: &str,
+) -> anyhow::Result<()> {
+    let path = insights_path(repo_root);
+    let mut q = InsightApprovalQueue::load_or_default(&path).map_err(anyhow::Error::msg)?;
+    let status = if approve {
+        InsightStatus::Approved
+    } else {
+        InsightStatus::Rejected
+    };
+    let item = q
+        .set_status(id, status, note)
+        .map_err(anyhow::Error::msg)?
+        .clone();
+    q.save(&path).map_err(anyhow::Error::msg)?;
+    println!("{} → {:?}", item.id, item.status);
+
+    if approve {
+        let ev = BusEvent::new("gestalt", "insight_approved", item.content.clone())
+            .with_project(item.project_id.clone())
+            .with_metadata(serde_json::to_value(&item)?);
+        let posted = post_bus(bus_url, &ev).await;
+        println!(
+            "promoted to bus: {}",
+            if posted {
+                "ok"
+            } else {
+                "unreachable (kept approved locally)"
+            }
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reject_persists_status_without_bus() {
+        let dir = std::env::temp_dir().join(format!("gestalt_insights_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut q = InsightApprovalQueue::default();
+        let id = q.enqueue("p", "pattern", "x");
+        q.save(&insights_path(&dir)).unwrap();
+
+        insights_set(&dir, &id, false, Some("nope".into()), "http://127.0.0.1:9")
+            .await
+            .unwrap();
+        let q = InsightApprovalQueue::load_or_default(&insights_path(&dir)).unwrap();
+        assert_eq!(q.insights[0].status, InsightStatus::Rejected);
+        assert!(
+            insights_set(&dir, "missing", true, None, "http://127.0.0.1:9")
+                .await
+                .is_err()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

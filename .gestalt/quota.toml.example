@@ -1,0 +1,18 @@
+# Configuración de QuotaTracker y enrutamiento consciente de costos (`.gestalt/quota.toml`)
+fallback_provider = "local"
+route_low_complexity_to_fallback_on_warn = true
+
+[budgets.anthropic]
+daily_token_limit = 2000000
+warn_threshold_pct = 75.0
+fallback_threshold_pct = 90.0
+
+[budgets.openai]
+daily_token_limit = 2000000
+warn_threshold_pct = 75.0
+fallback_threshold_pct = 90.0
+
+[budgets.google]
+daily_token_limit = 3000000
+warn_threshold_pct = 75.0
+fallback_threshold_pct = 90.0

@@ -1,0 +1,36 @@
+# Configuración del Shadow Collector de Gestalt (`.gestalt/collectors.toml`)
+# Observa carpetas locales de agentes en modo SOLO LECTURA y envía eventos al Bus (:8081).
+
+bus_url = "http://127.0.0.1:8081"
+project_id = "default"
+poll_interval_ms = 2500
+
+[[sources]]
+name = "claude_code"
+root_dir = "~/.claude/projects"
+extensions = ["jsonl"]
+enabled = true
+
+[[sources]]
+name = "codex"
+root_dir = "~/.codex/sessions"
+extensions = ["jsonl"]
+enabled = true
+
+[[sources]]
+name = "opencode"
+root_dir = "~/.local/share/opencode"
+extensions = ["jsonl", "log"]
+enabled = true
+
+[[sources]]
+name = "gemini_cli"
+root_dir = "~/.gemini/tmp"
+extensions = ["jsonl", "json"]
+enabled = true
+
+[[sources]]
+name = "antigravity"
+root_dir = "~/.antigravity/sessions"
+extensions = ["jsonl", "log"]
+enabled = true

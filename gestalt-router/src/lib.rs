@@ -4,9 +4,13 @@
 #![allow(clippy::double_must_use)]
 #![allow(unsafe_code)]
 
+pub mod acp_tap;
 pub mod agent;
+pub mod bus_security;
 pub mod checkpoint;
 pub mod consensus;
+pub mod cross_model_review;
+pub mod dashboard_api;
 pub mod doctor;
 pub mod event_bus;
 pub mod health;
@@ -16,13 +20,19 @@ pub mod lock_reaper;
 pub mod observe;
 pub mod otel;
 pub mod overlap;
+pub mod project_scope;
+pub mod quota_tracker;
 pub mod retry;
 pub mod router;
 pub mod run;
 pub mod run_state;
+pub mod shadow_collector;
+pub mod telemetry_contract;
 pub mod thinking;
 pub mod thinking_daemon;
 pub mod timeline;
 pub mod worktree;
+pub mod worktree_hooks;
 pub mod ws;
+pub mod xavier_cognitive;
 pub mod xavier_sink;

@@ -500,6 +500,81 @@ impl Router {
             }
         }
 
+        // 3b. FEAT-GT-024: `xavier recall` (CLI, 5s, fail-open) overrides the
+        // legacy XAVIER_CONTEXT with a bounded, embedding-free summary.
+        let repo_root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let cognitive = crate::xavier_cognitive::CognitiveConfig::load_from_repo(&repo_root)
+            .unwrap_or_else(|e| {
+                tracing::warn!("cognitive.toml ignored (fail-open): {e}");
+                crate::xavier_cognitive::CognitiveConfig::default()
+            });
+        if cognitive.auto_inject_context {
+            let (cfg, goal) = (cognitive.clone(), spec.task.clone());
+            let recalled = tokio::task::spawn_blocking(move || {
+                crate::xavier_cognitive::recall_context_via_cli(
+                    &cfg,
+                    &goal,
+                    std::time::Duration::from_secs(5),
+                )
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(ctx) = recalled {
+                for agent in &mut spec.agents {
+                    let env = agent.env.get_or_insert_with(HashMap::new);
+                    env.insert("XAVIER_CONTEXT".into(), ctx.clone());
+                }
+            }
+        }
+
+        // 3c. Quota-aware routing (advisory): the agent command fixes the CLI, so a
+        // reroute is surfaced via env + bus event rather than swapping binaries.
+        let quota_cfg = crate::quota_tracker::QuotaConfig::load_from_repo(&repo_root)
+            .unwrap_or_else(|e| {
+                tracing::warn!("quota.toml ignored (fail-open): {e}");
+                crate::quota_tracker::QuotaConfig::default()
+            });
+        let quota_path = repo_root.join(".gestalt").join("quota-state.json");
+        let quota_window = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let mut quota_state =
+            crate::quota_tracker::QuotaState::load_or_new(&quota_path, &quota_window)
+                .unwrap_or_else(|e| {
+                    tracing::warn!("quota state reset (fail-open): {e}");
+                    crate::quota_tracker::QuotaState {
+                        window_date: quota_window.clone(),
+                        usage: HashMap::new(),
+                    }
+                });
+        for agent in &mut spec.agents {
+            let provider = crate::xavier_cognitive::provider_for_command(&agent.command);
+            let decision = quota_state.select_provider(
+                &provider,
+                crate::quota_tracker::TaskComplexity::Medium,
+                &quota_cfg,
+            );
+            let env = agent.env.get_or_insert_with(HashMap::new);
+            env.insert(
+                "GESTALT_QUOTA_PROVIDER".into(),
+                decision.selected_provider.clone(),
+            );
+            if decision.rerouted {
+                let mut ev = BusEvent::new(
+                    "gestalt",
+                    "quota_reroute_advised",
+                    format!(
+                        "{}: {} -> {} ({})",
+                        agent.id,
+                        decision.requested_provider,
+                        decision.selected_provider,
+                        decision.reason
+                    ),
+                );
+                ev.metadata = serde_json::to_value(&decision).unwrap_or_default();
+                self.emit_bus_event(ev);
+            }
+        }
+
         // 4. Fire RunStarted event
         let agent_ids: Vec<String> = spec.agents.iter().map(|a| a.id.clone()).collect();
         self.log_event(Event::RunStarted {
@@ -513,7 +588,7 @@ impl Router {
         self.emit_bus_event(
             BusEvent::new("gestalt", "run_started", format!("{} agents: {}", agent_ids.len(), spec.task))
                 .with_run_id(run_id.to_string())
-                .with_project(std::env::var("GESTALT_PROJECT").unwrap_or_else(|_| "default".into()))
+                .with_project(crate::project_scope::current_project_label())
                 .with_state("Running")
                 .with_metadata(serde_json::json!({
                     "agents": agent_ids,
@@ -566,6 +641,12 @@ impl Router {
 
         let router_timeout_secs = self.timeout_secs;
         let max_retries = self.max_retries;
+        // Author label per agent (its CLI command) for the cross-model review gate.
+        let author_labels: HashMap<String, String> = spec
+            .agents
+            .iter()
+            .map(|a| (a.id.clone(), a.command.clone()))
+            .collect();
         for agent in spec.agents {
             let agent_id = agent.id.clone();
             let agent_spec = agent.clone();
@@ -801,6 +882,17 @@ impl Router {
             }
         }
 
+        // 6b. Record estimated token usage per provider (fail-open).
+        for r in &agent_results {
+            let cmd = author_labels.get(&r.agent_id).cloned().unwrap_or_default();
+            let tokens =
+                crate::xavier_cognitive::estimate_tokens(r.output.as_deref().unwrap_or(""));
+            quota_state.record_usage(&crate::xavier_cognitive::provider_for_command(&cmd), tokens);
+        }
+        if let Err(e) = quota_state.save(&quota_path) {
+            tracing::warn!("quota state not saved (non-fatal): {e}");
+        }
+
         // 7. Overlap detection
         let active_branches: Vec<(String, String)> = agent_results
             .iter()
@@ -830,6 +922,7 @@ impl Router {
 
         // 8. Sequential branch integration via SerialMergeQueue
         let mut merged_branches = Vec::new();
+        let mut review_blocked_branches: Vec<String> = Vec::new();
         let mut conflicts = Vec::new();
 
         let branches_to_merge: Vec<(String, String)> = agent_results
@@ -865,7 +958,59 @@ impl Router {
                         self.dry_run,
                     );
 
+                    // Optional pre-merge cross-model review (`.gestalt/review.toml`).
+                    let review_gate = match std::env::current_dir()
+                        .map_err(|e| e.to_string())
+                        .and_then(|d| {
+                            crate::cross_model_review::CrossModelReviewConfig::load_active_gate(&d)
+                        }) {
+                        Ok(gate) => gate,
+                        Err(e) => {
+                            let _ = self.worktrees.cleanup_worktree(&integrate_wt_path).await;
+                            for wt in &created_wts {
+                                let _ = self.worktrees.cleanup_worktree(wt).await;
+                            }
+                            return Err(RouterError::InvalidSpec(format!(
+                                "invalid cross-model review config: {e}"
+                            )));
+                        },
+                    };
+
                     for (agent_id, branch) in &branches_to_merge {
+                        if let Some(gate) = &review_gate {
+                            let gate = gate.clone();
+                            let repo = integrate_wt_path.clone();
+                            let author = author_labels.get(agent_id).cloned().unwrap_or_default();
+                            let (base, br) = (base_sha.clone(), branch.clone());
+                            let decision = tokio::task::spawn_blocking(move || {
+                                gate.review_branch(&repo, &author, &base, &br)
+                            })
+                            .await
+                            .map_err(|e| RouterError::AgentError(format!("review task: {e}")))?;
+
+                            let mut ev = BusEvent::new(
+                                "gestalt",
+                                if decision.allows_merge() {
+                                    "review_approved"
+                                } else {
+                                    "review_blocked"
+                                },
+                                format!("{agent_id}: {}", decision.summary),
+                            );
+                            ev.run_id = Some(run_id.to_string());
+                            ev.metadata = serde_json::to_value(&decision).unwrap_or_default();
+                            self.emit_bus_event(ev);
+
+                            if !decision.allows_merge() {
+                                tracing::warn!(
+                                    agent = %agent_id,
+                                    verdict = ?decision.verdict,
+                                    "cross-model review blocked merge of {branch}"
+                                );
+                                review_blocked_branches.push(branch.clone());
+                                continue;
+                            }
+                        }
                         if let Err(e) = queue.enqueue_and_merge(agent_id, branch) {
                             let _ = self.worktrees.cleanup_worktree(&integrate_wt_path).await;
                             // Cleanup other worktrees
@@ -931,7 +1076,7 @@ impl Router {
         self.emit_bus_event(
             BusEvent::new("gestalt", "run_finished", summary.clone())
                 .with_run_id(run_id_str_for_bus.clone())
-                .with_project(std::env::var("GESTALT_PROJECT").unwrap_or_else(|_| "default".into()))
+                .with_project(crate::project_scope::current_project_label())
                 .with_state("Success")
                 .with_metadata(serde_json::json!({
                     "agents": agent_results.len(),
@@ -977,6 +1122,7 @@ impl Router {
             conflicts: conflicts.clone(),
             events_path: events_path.clone(),
             success: true,
+            review_blocked_branches: review_blocked_branches.clone(),
         };
         let content =
             serde_json::to_string_pretty(&report.to_json()).unwrap_or_else(|_| "{}".to_string());
@@ -1028,6 +1174,7 @@ impl Router {
             conflicts,
             events_path,
             success: true,
+            review_blocked_branches,
         })
     }
 }

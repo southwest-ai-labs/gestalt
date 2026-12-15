@@ -1,0 +1,38 @@
+{
+  "phase": "F02-R1",
+  "supersedes": "F02",
+  "title": "Shadow Log Collectors, ACP Passive Tap, Worktree Hooks & Zero-MCP CLI Skills",
+  "created_at": "2026-12-15",
+  "items": [
+    {
+      "id": "F02R1-01",
+      "task": "Add shadow_collector.rs, acp_tap.rs, worktree_hooks.rs and expose in lib.rs",
+      "status": "done"
+    },
+    {
+      "id": "F02R1-02",
+      "task": "Wire shadow collector tailing into `gestalt observe` with persistent OffsetBookmarks",
+      "status": "done"
+    },
+    {
+      "id": "F02R1-03",
+      "task": "Wire `gestalt acp-tap` transparent stdio JSON-RPC proxy to Event Bus",
+      "status": "done"
+    },
+    {
+      "id": "F02R1-04",
+      "task": "Wire WorktreeHooksConfig bootstrap/teardown into WorktreeManager",
+      "status": "done"
+    },
+    {
+      "id": "F02R1-05",
+      "task": "Install compact Zero-MCP CLI/Code-Execution SKILL.md files for Xavier and Gestalt",
+      "status": "done"
+    },
+    {
+      "id": "F02R1-06",
+      "task": "Pass verify-f02-r1 and generate docs/handoffs/F02-R1-HANDOFF.md",
+      "status": "done"
+    }
+  ]
+}

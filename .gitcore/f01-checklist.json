@@ -1,0 +1,37 @@
+{
+  "phase": "F01",
+  "title": "Security Hardening, Legacy Swarm Deprecation & Baseline Sync",
+  "created_at": "2026-12-15",
+  "items": [
+    {
+      "id": "F01-01",
+      "task": "Merge/verify fix/execute-shell-no-sh allowlist + 13 tests",
+      "status": "completed"
+    },
+    {
+      "id": "F01-02",
+      "task": "Remove hardcoded OAuth fallback secret in google_oauth.rs",
+      "status": "completed"
+    },
+    {
+      "id": "F01-03",
+      "task": "Deprecate gestalt swarm fake Status: SUCCESS with explicit error",
+      "status": "completed"
+    },
+    {
+      "id": "F01-04",
+      "task": "Sync .gitcore/implementation-score.json with .gitcore/features.json",
+      "status": "completed"
+    },
+    {
+      "id": "F01-05",
+      "task": "Triage 5 Dependabot alerts and document any deferred major bumps",
+      "status": "completed"
+    },
+    {
+      "id": "F01-06",
+      "task": "Pass verify-f01 script and write docs/handoffs/F01-HANDOFF.md",
+      "status": "completed"
+    }
+  ]
+}
