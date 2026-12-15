@@ -1,11 +1,11 @@
 # 📊 STATE.md — Project State
 
 ## 🟢 Current Version: `1.1.0`
-**Last Update:** 2026-07-25
-**Status:** Stable — Router MVP complete, 119 tests passing
+**Last Update:** 2026-12-15
+**Status:** Stable — Router MVP complete; F01 security baseline integrated on `feat/gestalt-F01-security-baseline`
 
 ## 🎯 Project Purpose
-Gestalt is a context-aware AI Agent Orchestration Platform built in Rust. It provides VFS isolation, timeline-based event logging, git worktree agent isolation, overlap detection, automatic branch integration, and a tool registry — all via CLI/REPL. Note: the legacy `gestalt swarm` path does **not** execute agents — see "Known Issues" below.
+Gestalt is a context-aware AI Agent Orchestration Platform built in Rust. It provides VFS isolation, timeline-based event logging, git worktree agent isolation, overlap detection, automatic branch integration, and a tool registry — all via CLI/REPL. Note: the legacy `gestalt swarm` path is **deprecated** and does **not** execute agents — see "Known Issues" below.
 
 ## 🏗️ Architecture Summary
 - **Execution Model:** Async autonomy via `tokio` + `synapse-agentic` (Hive actor model)
@@ -39,6 +39,7 @@ Gestalt is a context-aware AI Agent Orchestration Platform built in Rust. It pro
 - [x] **Wave 1: Router MVP** — WorktreeManager, SubprocessRunner, Checkpointer, OverlapDetector, integrate_branches, Timeline JSONL, Doctor, Router::execute
 - [x] 119 unit/integration tests passing for gestalt-router
 - [x] `cargo check --workspace` clean
+- [x] **F01 security baseline** — `ExecuteShellTool` allowlist (PR #731), OAuth env-only credentials, `gestalt swarm` deprecation, Dependabot triage (`rand` 0.8.8) and honest score baseline (93.3%)
 
 ## ⚠️ Known Issues
 
@@ -46,7 +47,7 @@ Gestalt is a context-aware AI Agent Orchestration Platform built in Rust. It pro
 - No long-term memory system (relies on external vector DB)
 - No telemetry/observability
 - `unwrap()` in production paths (config, indexer) — use `expect()` with messages
-- **`gestalt swarm` does not run agents.** `run_swarm_task` (`gestalt_cli/src/main.rs`) only: (1) writes `task_manifest.json` and `notes.md` through the OverlayFs VFS, (2) POSTs one `tools/call` (`analyze_project`) to an MCP server at `http://127.0.0.1:3000/mcp`, (3) discards the response body and ignores failures (non-success status or unreachable server), and (4) appends `Status: SUCCESS` to the notes and returns `Ok`. No agent/subprocess is launched and no task work is performed — "Done" in the CLI output only means the manifest/notes were written. Do not cite `gestalt swarm` output as execution evidence.
+- **`gestalt swarm` is deprecated and does not run agents.** As of F01 the legacy command no longer writes manifests/notes or prints `Status: SUCCESS`; it fails loudly with a non-zero exit and the explicit message: `gestalt swarm está deprecado y no ejecuta agentes reales; usa 'gestalt run' o 'scripts/swarm_bridge.py'.` Use `gestalt run` (Router) or `scripts/swarm_bridge.py` instead. Do not cite `gestalt swarm` output as execution evidence.
 
 ## 📈 Current Health
 
@@ -54,7 +55,7 @@ Gestalt is a context-aware AI Agent Orchestration Platform built in Rust. It pro
 - **Build:** ✅ `cargo check --workspace` clean
 - **Linting:** Zero clippy errors on main
 - **Tests:** ✅ gestalt_mcp — 7 integration tests passing
-- **Vulnerabilities:** 5 Dependabot alerts pending (jsonwebtoken, lru, rand, rustls-webpki)
+- **Vulnerabilities:** Root workspace `rand 0.8.5` alert (#66) patched to `0.8.8` in F01; the remaining Dependabot alerts come from the excluded legacy `gestalt_swarm/Cargo.lock` (jsonwebtoken 9.3.1, lru 0.12.5, rustls-webpki 0.101.7, rustls, surrealdb) and are documented as deferred major bumps in `docs/handoffs/F01-HANDOFF.md`.
 
 ## 🗑️ Removed (2026-04-16)
 
