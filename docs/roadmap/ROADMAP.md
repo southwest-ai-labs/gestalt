@@ -158,8 +158,8 @@ The eyes: live timeline, dashboards, debug-grade history, interop.
 |----|---------|--------|-------------------|
 | FEAT-GT-029 | WebSocket live broadcast of timeline + bus events (`:3001`) | `[DONE]` | `gestalt-ws`, `WsRouterBridge` |
 | FEAT-GT-030 | StateDb timeline (`StateDbEventLog`, `Event` enum: RunStarted, AgentStateChanged, Checkpoint, Overlap, MergeConflict…) | `[DONE]` | `gestalt-router/src/timeline.rs` |
-| FEAT-GT-031 | Dashboard Events view (project-admin): `GET /api/gestalt/events?since=<ts>` proxy + live WS panel | `[PENDING]` | Design doc §4.5 |
-| FEAT-GT-032 | Dashboard Thinking view: `/api/gestalt/thinking` (recent `kind=insight`) | `[PENDING]` | Design doc §4.5 |
+| FEAT-GT-031 | Dashboard Events view (project-admin): `GET /api/gestalt/events?since=<ts>` proxy + live WS panel | `[DONE]` | F06: `GET /dashboard` + `/api/dashboard/events` (StateDb, scope-aware) — served by the bus, no Node build |
+| FEAT-GT-032 | Dashboard Thinking view: `/api/gestalt/thinking` (recent `kind=insight`) | `[DONE]` | F06: `/api/dashboard/thinking` (local approval queue) + `/api/dashboard/quota` |
 | FEAT-GT-033 | Flight-recorder timeline: reconstruct one run/conversation end-to-end by `run_id` (Honeycomb pattern) — `gestalt timeline show <run_id>` | `[DONE]` | PR #521 |
 | FEAT-GT-034 | OTel GenAI interop: map `BusEvent` → `metadata.otel` (span types `invoke_agent`/`execute_tool`/`chat`, `gen_ai.*` attrs, conversation ID = `run_id`) | `[DONE]` | PR #522 |
 | FEAT-GT-035 | WS auth (token) for `:3001` | `[DONE]` | F05: WS upgrade gated by `GESTALT_BUS_TOKEN` (`?token=`, Bearer, `x-gestalt-token`) |
@@ -179,7 +179,7 @@ The reach: see every agent on the machine, with or without its cooperation.
 | FEAT-GT-042 | Observe source 3: Orca bridge (`~/.config/orca/agent-hooks/endpoint.env` → `ORCA_AGENT_HOOK_PORT=42423` + token; Orca already hooks claude/codex/kimi/copilot/cursor/antigravity in `~/.orca/agent-hooks/`) | `[PENDING]` | Verified on disk |
 | FEAT-GT-043 | Observe source 4: artifact ingest (Claude `projects/*.jsonl`, Hermes session DB, Jules via GitHub API) | `[PENDING]` | — |
 | FEAT-GT-044 | `event.py` one-line push helper in project-admin (Hermes/Python agents → bus, fire-and-forget, 3s timeout, never raises) | `[PENDING]` | Design doc §4.4 |
-| FEAT-GT-045 | WASM runner: `gestalt-wasm` → `swal-agent-runner` (WebContainer browser node); currently on disk, not a workspace member | `[IN WAVE-9]` | gestalt-wasm/ |
+| FEAT-GT-045 | WASM runner: `gestalt-wasm` → `swal-agent-runner` (WebContainer browser node); currently on disk, not a workspace member | `[PARTIAL]` | F06: `scripts/build-wasm.sh` builds `gestalt_wasm.wasm` (wasm32, 491 KB); `swal-agent-runner` hookup not done (no mock existed to retire) |
 | FEAT-GT-046 | GitHub sync (force-push clean main; CI visibility for the showcase) | `[PENDING]` | `GLOBAL_GOAL.md` Fase 3 |
 
 ---
@@ -361,10 +361,10 @@ shared semantic memory + automatic synthesis** in one local system. That combina
 
 ## 11. Feature Index (status rollup)
 
-- **DONE (38):** FEAT-GT-001..007, FEAT-GT-008, FEAT-GT-009, FEAT-GT-010, FEAT-GT-011..017, FEAT-GT-019, FEAT-GT-020, FEAT-GT-021..028, FEAT-GT-029, FEAT-GT-030, FEAT-GT-033, FEAT-GT-034, FEAT-GT-035, FEAT-GT-036..038, FEAT-GT-039..041 (PR #520-#527)
-- **PARTIAL (1):** FEAT-GT-018
-- **IN WAVE-9 (3):** FEAT-GT-045, feat-belief-graph, feat-hybrid-search
-- **PENDING (6):** FEAT-GT-031, FEAT-GT-032, FEAT-GT-042, FEAT-GT-043, FEAT-GT-044, FEAT-GT-046
+- **DONE (40):** FEAT-GT-001..007, FEAT-GT-008, FEAT-GT-009, FEAT-GT-010, FEAT-GT-011..017, FEAT-GT-019, FEAT-GT-020, FEAT-GT-021..028, FEAT-GT-029, FEAT-GT-030, FEAT-GT-031, FEAT-GT-032, FEAT-GT-033, FEAT-GT-034, FEAT-GT-035, FEAT-GT-036..038, FEAT-GT-039..041 (PR #520-#527)
+- **PARTIAL (2):** FEAT-GT-018, FEAT-GT-045
+- **IN WAVE-9 (2):** feat-belief-graph, feat-hybrid-search
+- **PENDING (4):** FEAT-GT-042, FEAT-GT-043, FEAT-GT-044, FEAT-GT-046
 
 (Total: 48 features = 30 DONE + 2 PARTIAL + 7 IN WAVE-9 + 9 PENDING.)
 
