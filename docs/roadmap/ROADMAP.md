@@ -144,11 +144,11 @@ The brain: execution memory in, synthesized insight out, context fed back.
 | FEAT-GT-021 | Thinking Loop: recent executions → deterministic synthesis → idempotent `kind=insight` at `gestalt/thinking/<date>`; gate `MIN_EXECUTIONS=3`, 30-min window; `gestalt thinking` | `[DONE]` | `thinking.rs`; E2E 27 executions → insight indexed 2026-08-05 |
 | FEAT-GT-022 | Deterministic synthesizer (no external LLM — BELA decision 2026-08-05: zero service dependencies) | `[DONE]` | `StructuralSynthesizer` behind `InsightSynthesizer` trait |
 | FEAT-GT-023 | Xavier client (`search`/`add`/`stats`/`health`, `X-Xavier-Token`) | `[DONE]` | `gestalt_core/src/application/agent/xavier/client.rs` |
-| FEAT-GT-024 | PRE-run context feed: `search(kind=insight + execution tail)` → `XAVIER_CONTEXT` env for launched agents (`gestalt xavier cycle "task" --agent "cmd"`) | `[PARTIAL]` | Works for Gestalt-launched runs; not yet universal |
+| FEAT-GT-024 | PRE-run context feed: `search(kind=insight + execution tail)` → `XAVIER_CONTEXT` env for launched agents (`gestalt xavier cycle "task" --agent "cmd"`) | `[DONE]` | F04: router runs `xavier recall --json` (5s, fail-open) → bounded `XAVIER_CONTEXT` (`.gestalt/cognitive.toml`) |
 | FEAT-GT-025 | POST-run archival (`kind=run_result`) | `[DONE]` | `XavierClient.archive_run` |
-| FEAT-GT-026 | `kind=decision` memories (approved gate receipts, architectural decisions) | `[PENDING]` | Design doc appendix B |
-| FEAT-GT-027 | Thinking trigger policy: execution-gated cron (run only when ≥ `MIN_EXECUTIONS` new signal since last insight — never empty ticks) | `[IN WAVE-9]` | — |
-| FEAT-GT-028 | Insight quality loop: dashboard review/approve of insights; promote approved → `kind=decision` | `[IN WAVE-9]` | — |
+| FEAT-GT-026 | `kind=decision` memories (approved gate receipts, architectural decisions) | `[DONE]` | F04: `gestalt decide` → bus `decision` event (+ `--remember` via Xavier CLI) |
+| FEAT-GT-027 | Thinking trigger policy: execution-gated cron (run only when ≥ `MIN_EXECUTIONS` new signal since last insight — never empty ticks) | `[DONE]` | F04: `gestalt thinking --gated` uses `should_trigger_thinking` (executions + interval) |
+| FEAT-GT-028 | Insight quality loop: dashboard review/approve of insights; promote approved → `kind=decision` | `[DONE]` | F04: CLI `gestalt insights list/approve/reject` (dashboard UI pending F06) |
 
 ### Pillar D — Real-Time Observability
 
@@ -361,10 +361,10 @@ shared semantic memory + automatic synthesis** in one local system. That combina
 
 ## 11. Feature Index (status rollup)
 
-- **DONE (30):** FEAT-GT-001..007, FEAT-GT-009, FEAT-GT-010, FEAT-GT-011..017, FEAT-GT-021..023, FEAT-GT-025, FEAT-GT-029, FEAT-GT-030, FEAT-GT-033, FEAT-GT-034, FEAT-GT-036..038, FEAT-GT-039..041 (PR #520-#527)
-- **PARTIAL (2):** FEAT-GT-018, FEAT-GT-024
-- **IN WAVE-9 (7):** FEAT-GT-019, FEAT-GT-027, FEAT-GT-028, FEAT-GT-035, FEAT-GT-045, feat-belief-graph, feat-hybrid-search
-- **PENDING (9):** FEAT-GT-008, FEAT-GT-020 (bus auth non-goal), FEAT-GT-026, FEAT-GT-031, FEAT-GT-032, FEAT-GT-042, FEAT-GT-043, FEAT-GT-044, FEAT-GT-046
+- **DONE (34):** FEAT-GT-001..007, FEAT-GT-009, FEAT-GT-010, FEAT-GT-011..017, FEAT-GT-021..028, FEAT-GT-029, FEAT-GT-030, FEAT-GT-033, FEAT-GT-034, FEAT-GT-036..038, FEAT-GT-039..041 (PR #520-#527)
+- **PARTIAL (1):** FEAT-GT-018
+- **IN WAVE-9 (5):** FEAT-GT-019, FEAT-GT-035, FEAT-GT-045, feat-belief-graph, feat-hybrid-search
+- **PENDING (8):** FEAT-GT-008, FEAT-GT-020 (bus auth non-goal), FEAT-GT-031, FEAT-GT-032, FEAT-GT-042, FEAT-GT-043, FEAT-GT-044, FEAT-GT-046
 
 (Total: 48 features = 30 DONE + 2 PARTIAL + 7 IN WAVE-9 + 9 PENDING.)
 

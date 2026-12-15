@@ -269,6 +269,7 @@ fn test_run_report_with_agents_and_conflicts() {
         conflicts: vec![],
         events_path: "/tmp/run.jsonl".to_string(),
         success: true,
+        review_blocked_branches: vec![],
     };
     assert_eq!(report.agents.len(), 1);
     assert!(report.success);

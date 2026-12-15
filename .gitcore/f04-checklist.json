@@ -1,0 +1,37 @@
+{
+  "phase": "F04",
+  "title": "Xavier Cognitive Loop (FEAT-GT-024/026/027/028) & F03 Dispatch/Quota Closure",
+  "created_at": "2026-12-15",
+  "items": [
+    {
+      "id": "F04-01",
+      "task": "Add xavier_cognitive.rs and expose in gestalt-router/src/lib.rs",
+      "status": "done"
+    },
+    {
+      "id": "F04-02",
+      "task": "Wire fail-open XAVIER_CONTEXT pre-run injection into gestalt run (FEAT-GT-024)",
+      "status": "done"
+    },
+    {
+      "id": "F04-03",
+      "task": "Add `gestalt decide` (FEAT-GT-026) and `gestalt insights list|approve|reject` (FEAT-GT-028)",
+      "status": "done"
+    },
+    {
+      "id": "F04-04",
+      "task": "Gate ThinkingLoop cron with should_trigger_thinking (FEAT-GT-027)",
+      "status": "done"
+    },
+    {
+      "id": "F04-05",
+      "task": "Close F03 deferred items: canonical_provider_key, dispatch record_usage/select_provider, reviewer CLI timeout, RunReport blocked branches",
+      "status": "done"
+    },
+    {
+      "id": "F04-06",
+      "task": "Pass verify-f04 and write docs/handoffs/F04-HANDOFF.md",
+      "status": "done"
+    }
+  ]
+}

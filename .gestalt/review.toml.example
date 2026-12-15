@@ -2,6 +2,8 @@
 enabled = true
 max_diff_chars = 12000
 allow_same_family_fallback = false
+# Reviewer CLI timeout in seconds (fail-closed: timeout = merge blocked)
+timeout_secs = 120
 
 [[reviewers]]
 family = "anthropic"

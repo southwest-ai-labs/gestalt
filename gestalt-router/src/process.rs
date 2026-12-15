@@ -289,6 +289,7 @@ async fn run_agents_workflow(
         conflicts: vec![],
         events_path: "".to_string(),
         success: true,
+        review_blocked_branches: vec![],
     })
 }
 
