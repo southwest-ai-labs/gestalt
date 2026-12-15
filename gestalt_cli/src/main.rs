@@ -504,6 +504,27 @@ enum Commands {
         status: bool,
     },
 
+    /// Provider quota tracking (.gestalt/quota.toml + .gestalt/quota-state.json)
+    Quota {
+        #[command(subcommand)]
+        action: QuotaAction,
+    },
+
+    /// Cross-model review of HEAD vs a base ref by a reviewer from a different model family
+    Review {
+        /// Provider/model family that authored the change (e.g. claude, codex, gemini)
+        #[arg(long)]
+        author: String,
+
+        /// Base ref to diff against
+        #[arg(long, default_value = "main")]
+        base: String,
+
+        /// Print the selected reviewer and compact prompt without invoking it
+        #[arg(long)]
+        dry_run: bool,
+    },
+
     /// Transparent ACP stdio proxy: runs an agent and copies JSON-RPC frames to the Event Bus
     AcpTap {
         /// Logical agent name recorded on bus events (e.g. claude_code, opencode)
@@ -703,6 +724,16 @@ pub enum ObserveAction {
         /// Override bus_url from .gestalt/collectors.toml
         #[arg(long)]
         bus_url: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum QuotaAction {
+    /// Show today's token consumption per provider against configured budgets
+    Status {
+        /// Emit JSON instead of a compact table
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -2373,6 +2404,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     },
                     None => println!("   No insight produced this cycle"),
                 }
+            }
+        },
+
+        Commands::Quota {
+            action: QuotaAction::Status { json },
+        } => {
+            commands::review_quota::quota_status(&std::env::current_dir()?, json)?;
+        },
+
+        Commands::Review {
+            author,
+            base,
+            dry_run,
+        } => {
+            let repo = std::env::current_dir()?;
+            let allowed = tokio::task::spawn_blocking(move || {
+                commands::review_quota::review(&repo, &author, &base, dry_run)
+            })
+            .await??;
+            if !allowed {
+                std::process::exit(2);
             }
         },
 

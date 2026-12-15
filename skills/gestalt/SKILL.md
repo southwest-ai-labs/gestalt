@@ -21,3 +21,5 @@ Filter timelines, diffs, and bus events in code (`jq` / `python3`) before printi
   `gestalt observe collect [--once]`
 - Wrap any ACP-compatible agent passively without perturbing it:
   `gestalt acp-tap --agent <name> -- <agent_command> [args...]`
+- Cross-model review of HEAD (exit 2 = blocked): `gestalt review --author <claude|codex|gemini> [--base main] [--dry-run]`
+- Provider quota vs budgets: `gestalt quota status [--json]`

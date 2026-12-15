@@ -566,6 +566,12 @@ impl Router {
 
         let router_timeout_secs = self.timeout_secs;
         let max_retries = self.max_retries;
+        // Author label per agent (its CLI command) for the cross-model review gate.
+        let author_labels: HashMap<String, String> = spec
+            .agents
+            .iter()
+            .map(|a| (a.id.clone(), a.command.clone()))
+            .collect();
         for agent in spec.agents {
             let agent_id = agent.id.clone();
             let agent_spec = agent.clone();
@@ -865,7 +871,58 @@ impl Router {
                         self.dry_run,
                     );
 
+                    // Optional pre-merge cross-model review (`.gestalt/review.toml`).
+                    let review_gate = match std::env::current_dir()
+                        .map_err(|e| e.to_string())
+                        .and_then(|d| {
+                            crate::cross_model_review::CrossModelReviewConfig::load_active_gate(&d)
+                        }) {
+                        Ok(gate) => gate,
+                        Err(e) => {
+                            let _ = self.worktrees.cleanup_worktree(&integrate_wt_path).await;
+                            for wt in &created_wts {
+                                let _ = self.worktrees.cleanup_worktree(wt).await;
+                            }
+                            return Err(RouterError::InvalidSpec(format!(
+                                "invalid cross-model review config: {e}"
+                            )));
+                        },
+                    };
+
                     for (agent_id, branch) in &branches_to_merge {
+                        if let Some(gate) = &review_gate {
+                            let gate = gate.clone();
+                            let repo = integrate_wt_path.clone();
+                            let author = author_labels.get(agent_id).cloned().unwrap_or_default();
+                            let (base, br) = (base_sha.clone(), branch.clone());
+                            let decision = tokio::task::spawn_blocking(move || {
+                                gate.review_branch(&repo, &author, &base, &br)
+                            })
+                            .await
+                            .map_err(|e| RouterError::AgentError(format!("review task: {e}")))?;
+
+                            let mut ev = BusEvent::new(
+                                "gestalt",
+                                if decision.allows_merge() {
+                                    "review_approved"
+                                } else {
+                                    "review_blocked"
+                                },
+                                format!("{agent_id}: {}", decision.summary),
+                            );
+                            ev.run_id = Some(run_id.to_string());
+                            ev.metadata = serde_json::to_value(&decision).unwrap_or_default();
+                            self.emit_bus_event(ev);
+
+                            if !decision.allows_merge() {
+                                tracing::warn!(
+                                    agent = %agent_id,
+                                    verdict = ?decision.verdict,
+                                    "cross-model review blocked merge of {branch}"
+                                );
+                                continue;
+                            }
+                        }
                         if let Err(e) = queue.enqueue_and_merge(agent_id, branch) {
                             let _ = self.worktrees.cleanup_worktree(&integrate_wt_path).await;
                             // Cleanup other worktrees
