@@ -1,0 +1,23 @@
+---
+name: gestalt-cli
+description: Run parallel isolated agents, inspect timeline/insights, and orchestrate worktrees via Gestalt CLI + code execution (Zero-MCP).
+---
+# Gestalt CLI & Code Execution Skill
+
+Use Gestalt **only via CLI or short local scripts** — do NOT install or load an MCP server.
+Gestalt's Shadow Collector observes your session logs and ACP streams automatically in the background.
+
+## Token-Efficient Pattern (Code Execution First)
+Filter timelines, diffs, and bus events in code (`jq` / `python3`) before printing to stdout so only concise summaries enter context.
+
+## Core Commands
+- Discover subcommands on demand: `gestalt --help`
+- Launch parallel isolated worktree run: `gestalt run <spec.yaml>`
+- Check recent synthesized insights (deterministic ThinkingLoop):
+  `gestalt thinking --window 24h`
+- Inspect bus status or shadow collector health:
+  `gestalt observe --status`
+- Forward native agent session logs to the Event Bus (read-only, bookmarked):
+  `gestalt observe collect [--once]`
+- Wrap any ACP-compatible agent passively without perturbing it:
+  `gestalt acp-tap --agent <name> -- <agent_command> [args...]`

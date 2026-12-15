@@ -498,6 +498,29 @@ enum Commands {
         /// Run discovery once and exit
         #[arg(long)]
         once: bool,
+
+        /// Print shadow collector sources and bookmark coverage as JSON
+        #[arg(long)]
+        status: bool,
+    },
+
+    /// Transparent ACP stdio proxy: runs an agent and copies JSON-RPC frames to the Event Bus
+    AcpTap {
+        /// Logical agent name recorded on bus events (e.g. claude_code, opencode)
+        #[arg(long)]
+        agent: String,
+
+        /// Project id recorded on bus events
+        #[arg(long, default_value = "default")]
+        project: String,
+
+        /// Event Bus base URL
+        #[arg(long, default_value = "http://127.0.0.1:8081")]
+        bus_url: String,
+
+        /// Agent command and arguments (after `--`)
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
     },
 
     /// Run a chain of agents sequentially in dependency order
@@ -670,6 +693,16 @@ pub enum ObserveAction {
         /// Dry run without writing config files
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Tail native CLI-agent session logs (read-only) and forward events to the Event Bus
+    Collect {
+        /// Run a single collection pass and exit
+        #[arg(long)]
+        once: bool,
+
+        /// Override bus_url from .gestalt/collectors.toml
+        #[arg(long)]
+        bus_url: Option<String>,
     },
 }
 
@@ -2343,10 +2376,49 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         },
 
-        Commands::Observe { action, once } => {
-            if let Some(ObserveAction::InstallHooks { dry_run }) = action {
-                let res = commands::observe_install::install_hooks(dry_run)?;
-                println!("{}", serde_json::to_string_pretty(&res)?);
+        Commands::AcpTap {
+            agent,
+            project,
+            bus_url,
+            command,
+        } => {
+            let code = commands::shadow::run_acp_tap(agent, project, bus_url, command).await?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        },
+
+        Commands::Observe {
+            action,
+            once,
+            status,
+        } => {
+            match action {
+                Some(ObserveAction::InstallHooks { dry_run }) => {
+                    let res = commands::observe_install::install_hooks(dry_run)?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                    return Ok(());
+                },
+                Some(ObserveAction::Collect {
+                    once: collect_once,
+                    bus_url,
+                }) => {
+                    let repo_root = std::env::current_dir()?;
+                    let guard = shutdown.register_task("shadow-collector");
+                    commands::shadow::run_collect(
+                        repo_root,
+                        collect_once,
+                        bus_url,
+                        shutdown.wait_for_shutdown(),
+                    )
+                    .await?;
+                    guard.finish();
+                    return Ok(());
+                },
+                None => {},
+            }
+            if status {
+                commands::shadow::print_status(&std::env::current_dir()?)?;
                 return Ok(());
             }
             if once {

@@ -4,6 +4,49 @@ use gestalt_core::ports::outbound::vfs::{BlockEdit, FileVersion, VfsError, Virtu
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
+
+/// Runs `.gestalt/worktree.toml` bootstrap hooks (env copy, shared caches,
+/// explicit-argv commands) for a freshly created worktree. No config = no-op.
+async fn run_bootstrap_hooks(repo_root: &Path, worktree_root: &Path) -> Result<(), RouterError> {
+    let repo_root = repo_root.to_path_buf();
+    let worktree_root = worktree_root.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let Some(cfg) = crate::worktree_hooks::WorktreeHooksConfig::load_from_repo(&repo_root)?
+        else {
+            return Ok(());
+        };
+        let report = cfg.run_bootstrap(&repo_root, &worktree_root)?;
+        for w in &report.warnings {
+            tracing::warn!(worktree = %worktree_root.display(), "worktree bootstrap: {w}");
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| RouterError::GitError(format!("worktree bootstrap task failed: {e}")))?
+    .map_err(|e: String| RouterError::GitError(format!("worktree bootstrap hook failed: {e}")))
+}
+
+/// Runs teardown hooks before a worktree is removed. Never fails: errors are logged.
+async fn run_teardown_hooks(repo_root: &Path, worktree_root: &Path) {
+    if !worktree_root.is_dir() {
+        return;
+    }
+    let repo_root = repo_root.to_path_buf();
+    let worktree_root = worktree_root.to_path_buf();
+    let res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        if let Some(cfg) = crate::worktree_hooks::WorktreeHooksConfig::load_from_repo(&repo_root)? {
+            cfg.run_teardown(&worktree_root)?;
+        }
+        Ok(())
+    })
+    .await;
+    match res {
+        Ok(Ok(())) => {},
+        Ok(Err(e)) => tracing::warn!("worktree teardown hook failed (non-fatal): {e}"),
+        Err(e) => tracing::warn!("worktree teardown task failed (non-fatal): {e}"),
+    }
+}
+
 pub struct WorktreeInfo {
     pub path: PathBuf,
     pub branch: Option<String>,
@@ -187,6 +230,7 @@ impl WorktreeManager {
         )
         .await?;
 
+        run_bootstrap_hooks(&repo_dir, &wt_path).await?;
         Ok(wt_path)
     }
 
@@ -300,16 +344,21 @@ impl WorktreeManager {
         )
         .await?;
 
+        run_bootstrap_hooks(repo_path, worktree_path).await?;
         Ok(())
     }
 
     /// Removes an existing worktree at the specified path.
     /// Maps to: git worktree remove <path>
+    ///
+    /// Declarative teardown hooks (`.gestalt/worktree.toml`) run first and are
+    /// non-fatal: a failing teardown is logged but never blocks removal.
     pub async fn remove_worktree(
         &self,
         repo_path: &Path,
         worktree_path: &Path,
     ) -> Result<(), RouterError> {
+        run_teardown_hooks(repo_path, worktree_path).await;
         self.remove_worktree_locked(repo_path, worktree_path).await
     }
 
