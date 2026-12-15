@@ -1,0 +1,7 @@
+# Seguridad del Event Bus (:8081) y WebSocket (:3001) — `.gestalt/bus-security.toml`
+bind_host = "127.0.0.1"
+token_env_var = "GESTALT_BUS_TOKEN"
+# Solo permite llamadas locales sin token cuando bind_host es loopback y GESTALT_BUS_TOKEN no está definido
+allow_localhost_unauthenticated = true
+# Redacta llaves/tokens (sk-, ghp_, Bearer, etc.) antes de guardar snippets de logs en StateDb/Xavier
+redact_shadow_snippets = true

@@ -1,0 +1,7 @@
+# Configuración del Ciclo Cognitivo Gestalt <-> Xavier (`.gestalt/cognitive.toml`)
+auto_inject_context = true
+max_context_chars = 3200
+recall_limit = 6
+min_executions_for_thinking = 5
+min_thinking_interval_secs = 3600
+xavier_cli = "xavier"

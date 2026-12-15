@@ -365,6 +365,7 @@ fn test_run_report_serialization() {
         conflicts: vec![conflict],
         events_path: "/tmp/run-events.jsonl".into(),
         success: true,
+        review_blocked_branches: vec![],
     };
 
     let json = serde_json::to_string(&report).unwrap();

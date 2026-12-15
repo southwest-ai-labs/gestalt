@@ -174,7 +174,18 @@ Rust 2021 edition, Tokio async runtime, SQLite (`rusqlite`), Git `merge-tree`, C
 
 ## Status
 
-**BETA / WIP**: Gestalt is actively developed under Wave 1 release candidate testing. Core CLI workflows, event bus ingress, worktree isolation, and integration routines are stable, while advanced swarm scheduling features remain under active refinement.
+**v1.0.0-rc1** — release candidate, ready for tag after review of the F01→F06 integration chain (see `docs/RELEASE_NOTES_v1.0.0.md`). Final architecture is **Zero-MCP / CLI-first**:
+
+- `gestalt observe collect [--once]` — read-only Shadow Bus collectors for native agent logs (secrets redacted before the bus/Xavier)
+- `gestalt acp-tap --agent <name> -- <cmd>` — transparent ACP stdio tap
+- `gestalt review --author <family>` — cross-model pre-merge review gate (fail-closed, timeout)
+- `gestalt quota status` — per-provider token budgets, recorded on every run
+- `gestalt decide` / `gestalt insights list|approve|reject` — Xavier cognitive loop
+- `gestalt bus events --project <app>` and `GET /dashboard` — scoped observability (token-gated bus + WS via `GESTALT_BUS_TOKEN`)
+- `skills/gestalt/SKILL.md` — agent-facing command reference
+
+Not in 1.0: SurrealDB unified storage (superseded in practice by SQLite + Xavier; ledger status pending pipeline), `swal-agent-runner` WASM hookup, GitHub showcase sync.
+
 
 ## Security
 

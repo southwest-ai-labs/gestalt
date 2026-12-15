@@ -9,25 +9,18 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use url::Url;
 
-use crate::adapters::auth::google_oauth::{save_credentials, GeminiCliToken};
+use crate::adapters::auth::google_oauth::{
+    require_oauth_client_id, require_oauth_client_secret, save_credentials, GeminiCliToken,
+};
 
 pub struct GoogleAuthFlow {
     client: GoogleOAuthClient,
 }
 
-impl Default for GoogleAuthFlow {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl GoogleAuthFlow {
-    pub fn new() -> Self {
-        let client_id = std::env::var("GOOGLE_OAUTH_CLIENT_ID").unwrap_or_else(|_| {
-            "474415174526-j0j8j8j8j8j8j8j8j8j8j8j8j8j8j8j8.apps.googleusercontent.com".to_string()
-        });
-        let client_secret = std::env::var("GOOGLE_OAUTH_CLIENT_SECRET")
-            .unwrap_or_else(|_| "YOUR_OAUTH_SECRET".to_string());
+    pub fn new() -> anyhow::Result<Self> {
+        let client_id = require_oauth_client_id()?;
+        let client_secret = require_oauth_client_secret()?;
 
         let client = BasicClient::new(ClientId::new(client_id))
             .set_client_secret(ClientSecret::new(client_secret))
@@ -38,7 +31,7 @@ impl GoogleAuthFlow {
                 TokenUrl::new("https://oauth2.googleapis.com/token".to_string()).unwrap(),
             );
 
-        Self { client }
+        Ok(Self { client })
     }
 
     pub async fn login(&self) -> anyhow::Result<GeminiCliToken> {
