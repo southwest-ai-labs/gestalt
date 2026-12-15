@@ -372,17 +372,43 @@ pub fn find_overlaps_in_repo(
             let files_a = get_modified_files(repo_path, base_sha, branch_a)?;
             let files_b = get_modified_files(repo_path, base_sha, branch_b)?;
 
-            let result = detect_overlap(&files_a, &files_b);
-            if !result.disjoint {
+            let shared = hardened_shared_paths(id_a, &files_a, id_b, &files_b);
+            if !shared.is_empty() {
                 overlaps.push(OverlapInfo {
                     agent_a: id_a.clone(),
                     agent_b: id_b.clone(),
-                    files: result.shared_paths,
+                    files: shared,
                 });
             }
         }
     }
     Ok(overlaps)
+}
+
+/// FEAT-GT-008: exact overlaps after `\`/`/` normalisation plus directory-prefix
+/// containment (one agent writes `src/auth`, the other `src/auth/oauth.rs`).
+/// Returns sorted, de-duplicated normalised paths.
+pub fn hardened_shared_paths(
+    id_a: &str,
+    files_a: &[PathBuf],
+    id_b: &str,
+    files_b: &[PathBuf],
+) -> Vec<PathBuf> {
+    let as_strings = |fs: &[PathBuf]| -> Vec<String> {
+        fs.iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect()
+    };
+    let mut writes = std::collections::BTreeMap::new();
+    writes.insert(format!("a:{id_a}"), as_strings(files_a));
+    writes.insert(format!("b:{id_b}"), as_strings(files_b));
+    let mut paths: Vec<PathBuf> = crate::telemetry_contract::detect_write_set_conflicts(&writes)
+        .into_iter()
+        .map(|c| PathBuf::from(c.normalized_path))
+        .collect();
+    paths.sort();
+    paths.dedup();
+    paths
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -801,6 +827,21 @@ pub fn test_mergeability(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hardened_shared_paths_normalizes_and_detects_prefix() {
+        let a = vec![PathBuf::from(".\\src\\lib.rs"), PathBuf::from("src/auth")];
+        let b = vec![
+            PathBuf::from("src/lib.rs"),
+            PathBuf::from("src/auth/oauth.rs"),
+        ];
+        let shared = hardened_shared_paths("x", &a, "y", &b);
+        assert_eq!(
+            shared,
+            vec![PathBuf::from("src/auth"), PathBuf::from("src/lib.rs")]
+        );
+        assert!(hardened_shared_paths("x", &a, "y", &[PathBuf::from("docs/a.md")]).is_empty());
+    }
+
     use super::*;
     use std::fs;
 

@@ -8,3 +8,4 @@ pub mod observe_install;
 pub mod review_quota;
 pub mod shadow;
 pub mod status_tui;
+pub mod telemetry;

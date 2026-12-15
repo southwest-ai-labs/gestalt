@@ -16,7 +16,7 @@ pub fn insights_path(repo_root: &Path) -> PathBuf {
 }
 
 fn project_id() -> String {
-    std::env::var("GESTALT_PROJECT").unwrap_or_else(|_| "default".into())
+    gestalt_router::project_scope::current_project_label()
 }
 
 /// Posts one event to the bus; fail-open, returns whether it was accepted.

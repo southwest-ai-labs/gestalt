@@ -458,6 +458,14 @@ enum Commands {
         /// Timeout in seconds for each agent
         #[arg(long, default_value_t = 300)]
         timeout: u64,
+
+        /// Emit an ATLAS ADR-003 TelemetryRunRecord (compact JSON) when the run ends
+        #[arg(long)]
+        telemetry_json: bool,
+
+        /// Write the telemetry record to this file instead of stdout
+        #[arg(long, value_name = "PATH")]
+        telemetry_out: Option<PathBuf>,
     },
 
     /// Gestalt ↔ Xavier Cycle: memory search, index, and git-aware context
@@ -667,6 +675,27 @@ enum BusAction {
         /// Extra traceability metadata as JSON ({"llm": "...", "provider": "...", "requested_by": "..."})
         #[arg(long)]
         metadata: Option<String>,
+    },
+
+    /// List recent bus events from StateDb, scoped by project (app/<id>/instance/<inst>)
+    Events {
+        /// App id filter (matches `app/<id>/...` labels and legacy project names)
+        #[arg(long)]
+        project: Option<String>,
+        /// Instance id filter (namespaced labels only)
+        #[arg(long)]
+        instance: Option<String>,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        event_type: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+        /// StateDb path (default ~/.gestalt/state.db)
+        #[arg(long)]
+        db: Option<String>,
     },
 
     /// Subscribe to live bus events via WebSocket
@@ -1456,6 +1485,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             base_ref,
             max_parallel,
             timeout,
+            telemetry_json,
+            telemetry_out,
         } => {
             info!(
                 "Starting Gestalt Router run: task='{}', agents={}, max_parallel={}, timeout={}s",
@@ -1565,6 +1596,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // The router future owns the agent subprocesses and the worktrees;
             // dropping it on shutdown aborts the in-flight agents.
+            let telemetry_started = chrono::Utc::now();
             let run_guard = shutdown.register_task("router-run");
             let run_outcome = tokio::select! {
                 biased;
@@ -1588,6 +1620,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     drop(run_guard);
                 },
                 Some(Ok(report)) => {
+                    if telemetry_json || telemetry_out.is_some() {
+                        let rec =
+                            commands::telemetry::record_from_report(&report, telemetry_started);
+                        commands::telemetry::emit(&rec, telemetry_out.as_deref())?;
+                    }
                     println!();
                     println!("📊 Run Report:");
                     println!("   Run ID: {}", report.run_id);
@@ -2072,6 +2109,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             },
 
+            BusAction::Events {
+                project,
+                instance,
+                agent,
+                event_type,
+                limit,
+                json,
+                db,
+            } => {
+                commands::telemetry::bus_events(
+                    db.as_deref(),
+                    project.as_deref(),
+                    instance.as_deref(),
+                    agent.as_deref(),
+                    event_type.as_deref(),
+                    limit,
+                    json,
+                )?;
+            },
+
             BusAction::Subscribe {
                 url,
                 agent,
@@ -2459,7 +2516,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let mut q = gestalt_router::xavier_cognitive::InsightApprovalQueue::load_or_default(&qpath)
                             .unwrap_or_default();
                         let id = q.enqueue(
-                            &std::env::var("GESTALT_PROJECT").unwrap_or_else(|_| "default".into()),
+                            &gestalt_router::project_scope::current_project_label(),
                             "thinking",
                             &insight,
                         );

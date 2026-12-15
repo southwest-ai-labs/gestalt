@@ -25,10 +25,26 @@ fn bus_client() -> reqwest::Client {
         .unwrap_or_else(|_| reqwest::Client::new())
 }
 
+/// `redact_shadow_snippets` from `.gestalt/bus-security.toml` (cwd, cached; default on).
+fn redact_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        gestalt_router::bus_security::BusSecurityConfig::load_from_repo(&cwd)
+            .map(|c| c.redact_shadow_snippets)
+            .unwrap_or(true)
+    })
+}
+
 /// Posts one event to the bus; returns whether the bus accepted it.
 async fn post_event(client: &reqwest::Client, bus_url: &str, ev: &NormalizedShadowEvent) -> bool {
     let url = format!("{}/api/event", bus_url.trim_end_matches('/'));
-    match client.post(url).json(&ev.to_bus_event()).send().await {
+    let mut bus_ev = ev.to_bus_event();
+    if redact_enabled() {
+        // F05: strip keys/tokens from transcript excerpts before bus/Xavier.
+        bus_ev.summary = gestalt_router::bus_security::redact_sensitive_snippet(&bus_ev.summary);
+    }
+    match client.post(url).json(&bus_ev).send().await {
         Ok(resp) => resp.status().is_success(),
         Err(_) => false,
     }

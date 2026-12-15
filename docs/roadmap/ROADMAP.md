@@ -114,7 +114,7 @@ The engine: concurrent agent runs, file isolation, conflict control, merge.
 | FEAT-GT-005 | Isolated integration: `SerialMergeQueue`, `CleanSlateRetry`, `WriteSetValidator`, `AtomicCheckpointer` (git-aware rollback), `ProcessReaper` (cgroups SIGTERM) | `[DONE]` | `router.rs`, `integrate.rs`, `worktree.rs`, `checkpoint.rs`, `agent.rs` |
 | FEAT-GT-006 | Capability-based routing (`CapabilityMatch`) from `agent-registry.toml` | `[DONE]` | `agent-registry.toml` `[routing]` |
 | FEAT-GT-007 | Doctor / orphaned-run cleanup (`gestalt doctor`) | `[DONE]` | `gestalt-router/src/doctor.rs` |
-| FEAT-GT-008 | Real-time conflict detection hardening (issue G4: timed out) | `[PENDING]` | `GLOBAL_GOAL.md` known issues |
+| FEAT-GT-008 | Real-time conflict detection hardening (issue G4: timed out) | `[DONE]` | F05: `find_overlaps` uses `detect_write_set_conflicts` (`\\`/`/` normalisation + dir-prefix) |
 | FEAT-GT-009 | Broken test recovery (issue T1: `agent_tests`, `doctor_tests`, `router_tests` imports; T2: clippy in `gestalt-merge`/`synapse-agentic`; G3: ignored `test_try_lock_exclusive`) | `[DONE]` | PR #526 |
 | FEAT-GT-010 | LLM provider resilience layer: automatic failover (OpenRouter → local/Ollama → alt), structured error capture, clean `Timeout`/`Crashed` states | `[DONE]` | PR #527 |
 
@@ -132,8 +132,8 @@ The nervous system: one ingress for every agent event, durable + semantic.
 | FEAT-GT-016 | Replay cursor (`gestalt bus replay --after-seq`, `--dry-run`) | `[DONE]` | `gestalt_cli/src/main.rs` |
 | FEAT-GT-017 | Secret/token filter: skip or redact summaries containing `XAVIER_TOKEN`, `password`, key material before sink/WS | `[DONE]` | PR #520 |
 | FEAT-GT-018 | SRS + feature tracking sync: REQ-022/REQ-023 present (`docs/SRS/REQUIREMENTS.md`), `feat-event-bus`/`feat-xavier-thinking` present (`.gitcore/features.json`); keep both current as features land | `[PARTIAL]` | Exists; needs updates per phase |
-| FEAT-GT-019 | Multi-project scoping: `project` as first-class filter on `GET /api/events`, per-project namespaces in Xavier paths | `[IN WAVE-9]` | — |
-| FEAT-GT-020 | Bus auth (optional localhost token) — only if bus is exposed beyond localhost | `[PENDING]` | Design doc non-goal today |
+| FEAT-GT-019 | Multi-project scoping: `project` as first-class filter on `GET /api/events`, per-project namespaces in Xavier paths | `[DONE]` | F05: events labelled `app/<id>/instance/<inst>`; `gestalt bus events --project <app> [--instance]` |
+| FEAT-GT-020 | Bus auth (optional localhost token) — only if bus is exposed beyond localhost | `[DONE]` | F05: `.gestalt/bus-security.toml` + `GESTALT_BUS_TOKEN` (legacy `GESTALT_API_TOKEN`), Bearer or `x-gestalt-token` |
 
 ### Pillar C — Memory & Thinking (Xavier)
 
@@ -162,7 +162,7 @@ The eyes: live timeline, dashboards, debug-grade history, interop.
 | FEAT-GT-032 | Dashboard Thinking view: `/api/gestalt/thinking` (recent `kind=insight`) | `[PENDING]` | Design doc §4.5 |
 | FEAT-GT-033 | Flight-recorder timeline: reconstruct one run/conversation end-to-end by `run_id` (Honeycomb pattern) — `gestalt timeline show <run_id>` | `[DONE]` | PR #521 |
 | FEAT-GT-034 | OTel GenAI interop: map `BusEvent` → `metadata.otel` (span types `invoke_agent`/`execute_tool`/`chat`, `gen_ai.*` attrs, conversation ID = `run_id`) | `[DONE]` | PR #522 |
-| FEAT-GT-035 | WS auth (token) for `:3001` | `[IN WAVE-9]` | — |
+| FEAT-GT-035 | WS auth (token) for `:3001` | `[DONE]` | F05: WS upgrade gated by `GESTALT_BUS_TOKEN` (`?token=`, Bearer, `x-gestalt-token`) |
 
 ### Pillar E — Ecosystem Integration & Autonomous Observation
 
@@ -361,10 +361,10 @@ shared semantic memory + automatic synthesis** in one local system. That combina
 
 ## 11. Feature Index (status rollup)
 
-- **DONE (34):** FEAT-GT-001..007, FEAT-GT-009, FEAT-GT-010, FEAT-GT-011..017, FEAT-GT-021..028, FEAT-GT-029, FEAT-GT-030, FEAT-GT-033, FEAT-GT-034, FEAT-GT-036..038, FEAT-GT-039..041 (PR #520-#527)
+- **DONE (38):** FEAT-GT-001..007, FEAT-GT-008, FEAT-GT-009, FEAT-GT-010, FEAT-GT-011..017, FEAT-GT-019, FEAT-GT-020, FEAT-GT-021..028, FEAT-GT-029, FEAT-GT-030, FEAT-GT-033, FEAT-GT-034, FEAT-GT-035, FEAT-GT-036..038, FEAT-GT-039..041 (PR #520-#527)
 - **PARTIAL (1):** FEAT-GT-018
-- **IN WAVE-9 (5):** FEAT-GT-019, FEAT-GT-035, FEAT-GT-045, feat-belief-graph, feat-hybrid-search
-- **PENDING (8):** FEAT-GT-008, FEAT-GT-020 (bus auth non-goal), FEAT-GT-031, FEAT-GT-032, FEAT-GT-042, FEAT-GT-043, FEAT-GT-044, FEAT-GT-046
+- **IN WAVE-9 (3):** FEAT-GT-045, feat-belief-graph, feat-hybrid-search
+- **PENDING (6):** FEAT-GT-031, FEAT-GT-032, FEAT-GT-042, FEAT-GT-043, FEAT-GT-044, FEAT-GT-046
 
 (Total: 48 features = 30 DONE + 2 PARTIAL + 7 IN WAVE-9 + 9 PENDING.)
 

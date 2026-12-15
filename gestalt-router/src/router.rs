@@ -588,7 +588,7 @@ impl Router {
         self.emit_bus_event(
             BusEvent::new("gestalt", "run_started", format!("{} agents: {}", agent_ids.len(), spec.task))
                 .with_run_id(run_id.to_string())
-                .with_project(std::env::var("GESTALT_PROJECT").unwrap_or_else(|_| "default".into()))
+                .with_project(crate::project_scope::current_project_label())
                 .with_state("Running")
                 .with_metadata(serde_json::json!({
                     "agents": agent_ids,
@@ -1076,7 +1076,7 @@ impl Router {
         self.emit_bus_event(
             BusEvent::new("gestalt", "run_finished", summary.clone())
                 .with_run_id(run_id_str_for_bus.clone())
-                .with_project(std::env::var("GESTALT_PROJECT").unwrap_or_else(|_| "default".into()))
+                .with_project(crate::project_scope::current_project_label())
                 .with_state("Success")
                 .with_metadata(serde_json::json!({
                     "agents": agent_results.len(),
