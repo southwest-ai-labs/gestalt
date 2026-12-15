@@ -10,6 +10,7 @@ pub mod bus_security;
 pub mod checkpoint;
 pub mod consensus;
 pub mod cross_model_review;
+pub mod dashboard_api;
 pub mod doctor;
 pub mod event_bus;
 pub mod health;

@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Gestalt 1.0 — Shadow Bus & Thinking Dashboard</title>
+  <style>
+    :root { --bg: #0f1419; --card: #171e26; --border: #26313d; --text: #e6edf3; --muted: #8b949e; --accent: #3fb950; --warn: #d29922; --danger: #f85149; --blue: #58a6ff; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: var(--bg); color: var(--text); }
+    header { display: flex; justify-content: space-between; align-items: center; padding: 16px 24px; border-bottom: 1px solid var(--border); background: var(--card); }
+    header h1 { margin: 0; font-size: 18px; }
+    .controls { display: flex; gap: 8px; align-items: center; }
+    input, select, button { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; font-size: 13px; }
+    button { cursor: pointer; background: #212b36; }
+    button:hover { border-color: var(--blue); }
+    main { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; padding: 20px 24px; max-width: 1400px; margin: 0 auto; }
+    @media (max-width: 960px) { main { grid-template-columns: 1fr; } }
+    section { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+    h2 { margin: 0 0 12px; font-size: 15px; color: var(--blue); }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; }
+    .badge { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px; border: 1px solid var(--border); }
+    .ok { color: var(--accent); border-color: var(--accent); }
+    .pending { color: var(--warn); border-color: var(--warn); }
+    .blocked { color: var(--danger); border-color: var(--danger); }
+    .bar { height: 8px; background: var(--bg); border-radius: 4px; overflow: hidden; margin-top: 4px; }
+    .bar > div { height: 100%; background: var(--blue); }
+    .insight { padding: 10px; border: 1px solid var(--border); border-radius: 8px; margin-bottom: 10px; }
+    .muted { color: var(--muted); font-size: 12px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Gestalt 1.0 · Shadow Bus &amp; Xavier Thinking</h1>
+    <div class="controls">
+      <input id="token" type="password" placeholder="GESTALT_BUS_TOKEN (opcional)" />
+      <input id="project" type="text" placeholder="Proyecto (ej. gestalt)" />
+      <select id="source">
+        <option value="">Todas las fuentes</option>
+        <option value="claude_code">claude_code</option>
+        <option value="codex">codex</option>
+        <option value="opencode">opencode</option>
+        <option value="gemini_cli">gemini_cli</option>
+        <option value="antigravity">antigravity</option>
+      </select>
+      <button onclick="refreshAll()">Actualizar</button>
+    </div>
+  </header>
+  <main>
+    <section>
+      <h2>Eventos del Shadow Bus (<span id="ev-count">0</span>)</h2>
+      <table>
+        <thead><tr><th>Fuente</th><th>Proyecto</th><th>Evento</th><th>Resumen</th></tr></thead>
+        <tbody id="events-body"><tr><td colspan="4" class="muted">Cargando eventos...</td></tr></tbody>
+      </table>
+    </section>
+    <div style="display:flex;flex-direction:column;gap:16px;">
+      <section>
+        <h2>Cuotas de Proveedores</h2>
+        <div id="quota-box" class="muted">Cargando cuotas...</div>
+      </section>
+      <section>
+        <h2>Xavier Thinking Insights (<span id="ins-count">0</span>)</h2>
+        <div id="insights-box" class="muted">Cargando insights...</div>
+      </section>
+    </div>
+  </main>
+  <script>
+    // Every server value is untrusted (agent transcripts): escape before innerHTML.
+    function esc(v) {
+      return String(v ?? "").replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"})[c]);
+    }
+    function authHeaders() {
+      const t = document.getElementById('token').value.trim();
+      return t ? { 'Authorization': 'Bearer ' + t } : {};
+    }
+    async function fetchJson(url) {
+      const res = await fetch(url, { headers: authHeaders() });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      return res.json();
+    }
+    async function refreshAll() {
+      const p = encodeURIComponent(document.getElementById('project').value.trim());
+      const s = encodeURIComponent(document.getElementById('source').value.trim());
+      const qs = `?limit=50${p ? '&project=' + p : ''}${s ? '&source=' + s : ''}`;
+      try {
+        const ev = await fetchJson('/api/dashboard/events' + qs);
+        document.getElementById('ev-count').textContent = ev.total_matched ?? 0;
+        const tb = document.getElementById('events-body');
+        tb.innerHTML = (ev.events || []).map(e =>
+          `<tr><td><span class="badge">${esc(e.source)}</span></td><td>${esc(e.project_id)}</td><td>${esc(e.event_type)}</td><td>${esc((e.summary || '').slice(0, 160))}</td></tr>`
+        ).join('') || '<tr><td colspan="4" class="muted">Sin eventos registrados.</td></tr>';
+      } catch (err) {
+        document.getElementById('events-body').innerHTML = `<tr><td colspan="4" class="muted">Error: ${esc(err.message)}</td></tr>`;
+      }
+      try {
+        const q = await fetchJson('/api/dashboard/quota');
+        document.getElementById('quota-box').innerHTML = (q.providers || []).map(row =>
+          `<div style="margin-bottom:10px;"><div><strong>${esc(row.provider)}</strong> · ${Number(row.usage_pct).toFixed(1)}% (${Number(row.tokens_used)} tok)</div><div class="bar"><div style="width:${Math.min(100, Number(row.usage_pct) || 0)}%"></div></div></div>`
+        ).join('') || '<span class="muted">Sin presupuestos configurados.</span>';
+      } catch (err) {
+        document.getElementById('quota-box').textContent = 'Error: ' + err.message;
+      }
+      try {
+        const th = await fetchJson('/api/dashboard/thinking');
+        document.getElementById('ins-count').textContent = th.pending_count ?? 0;
+        document.getElementById('insights-box').innerHTML = (th.insights || []).map(i =>
+          `<div class="insight"><div><span class="badge ${i.status === 'approved' ? 'ok' : i.status === 'rejected' ? 'blocked' : 'pending'}">${esc(i.status)}</span> <strong>${esc(i.category)}</strong></div><p style="margin:6px 0 0;font-size:13px;">${esc(i.content)}</p><div class="muted">ID: ${esc(i.id)}</div></div>`
+        ).join('') || '<span class="muted">Sin insights pendientes.</span>';
+      } catch (err) {
+        document.getElementById('insights-box').textContent = 'Error: ' + err.message;
+      }
+    }
+    refreshAll();
+  </script>
+</body>
+</html>

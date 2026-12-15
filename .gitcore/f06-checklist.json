@@ -1,0 +1,32 @@
+{
+  "phase": "F06",
+  "title": "Observability Dashboards (FEAT-GT-031/032), Real WASM (FEAT-GT-045) & v1.0.0 Release Readiness (FEAT-GT-046)",
+  "created_at": "2026-12-15",
+  "items": [
+    {
+      "id": "F06-01",
+      "task": "Add dashboard_api.rs, dashboard/index.html, and expose HTTP routes on :8081",
+      "status": "done"
+    },
+    {
+      "id": "F06-02",
+      "task": "Wire gestalt-wasm build and retire MockGestaltEngine silent fallback",
+      "status": "done"
+    },
+    {
+      "id": "F06-03",
+      "task": "Reclassify feat-unified-storage as superseded and sync features.json + implementation-score.json",
+      "status": "blocked_needs_owner"
+    },
+    {
+      "id": "F06-04",
+      "task": "Update README.md (remove BETA/WIP) and write docs/RELEASE_NOTES_v1.0.0.md",
+      "status": "done"
+    },
+    {
+      "id": "F06-05",
+      "task": "Pass verify-f06 and generate final docs/handoffs/F06-HANDOFF.md",
+      "status": "done"
+    }
+  ]
+}
