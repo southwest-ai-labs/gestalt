@@ -1,12 +1,12 @@
 ## Security Vulnerability Report - Gestalt Swarm System
 
-### Status: FIXED on branch `fix/execute-shell-no-sh` (pending review/merge — not yet on `main`)
-### Severity: HIGH (revised; originally reported CRITICAL)
+### Status: MERGED in F01 (integrated on `main` via PR #731 / commit `d065eae`; verified on `feat/gestalt-F01-security-baseline`)
+### Severity: HIGH (revised; originally reported CRITICAL; allowlist fix merged, residual workspace-code risk remains)
 
 ### Summary
-`ExecuteShellTool` in `gestalt_core/src/application/agent/tools.rs` executed the supplied command via `sh -c` / `powershell -Command`. A later denylist of shell metacharacters (`;`, `|`, `$`, `>`, ...) was bypassable without any metacharacter: `cat ~/.ssh/id_rsa` passed validation verbatim (no `~`/outside-workspace path check) and read files outside the project. A subsequent iteration removed the shell but still ran arbitrary *programs* (any argv[0] except a short shell denylist), so `python3 -c ...`, `find -exec ...`, `git -c core.sshCommand=...`, `cargo install ...` and symlink escapes remained reachable. The current fix replaces the denylist with an allowlist (see Resolution below). Severity remains HIGH while the branch is unmerged and because the allowlisted `cargo`/`git` can still execute code that lives inside the workspace (see Residual risk).
+`ExecuteShellTool` in `gestalt_core/src/application/agent/tools.rs` executed the supplied command via `sh -c` / `powershell -Command`. A later denylist of shell metacharacters (`;`, `|`, `$`, `>`, ...) was bypassable without any metacharacter: `cat ~/.ssh/id_rsa` passed validation verbatim (no `~`/outside-workspace path check) and read files outside the project. A subsequent iteration removed the shell but still ran arbitrary *programs* (any argv[0] except a short shell denylist), so `python3 -c ...`, `find -exec ...`, `git -c core.sshCommand=...`, `cargo install ...` and symlink escapes remained reachable. The current fix replaces the denylist with an allowlist (see Resolution below). The fix is merged on `main` (PR #731, commit `d065eae`) and verified by F01; residual risk remains because the allowlisted `cargo`/`git` can still execute code that lives inside the workspace (see Residual risk).
 
-### Resolution (implemented in `fix/execute-shell-no-sh`)
+### Resolution (implemented in `fix/execute-shell-no-sh`, merged in F01 via PR #731 / `d065eae`)
 - The command is parsed into argv with `shlex` and launched directly with `Command::new(argv[0]).args(&argv[1..])` in the project working directory — no `sh -c`, no `powershell -Command`.
 - **Program allowlist (bare names only):** `cargo`, `git`, `ls`, `cat`, `rg`, `grep`, `head`, `tail`, `wc`, `echo`, `pwd`, `mkdir`, `cp`, `mv`, `touch`, `diff`, `sort`, `uniq`, plus `date`. Any argv[0] containing `/` or `\` is rejected (no `./tool`, no `/usr/bin/cat`). `date` is the one addition to the mandated list, justified because `proactive.rs` instructs the model to obtain the current time via `execute_shell` (the `date` command); `date -s`/`--set` (setting the system clock) is rejected.
 - **Explicitly rejected, with tests:** inline-code interpreters (`python`/`python3 -c`, `perl -e`, `node -e`, `ruby -e`, `deno eval`), `find` (its `-exec`/`-execdir`/`-ok` run arbitrary programs; `find` itself is not allowlisted), and the program launchers `xargs`, `env`, `nohup`, `timeout`, `sudo`. Shell interpreters (`sh`, `bash`, `zsh`, `dash`, `fish`, `cmd`, `powershell`, `pwsh`, ...) stay rejected.
@@ -77,10 +77,10 @@ fn validate_command(cmd: &str) -> anyhow::Result<()> {
 
 ### Additional Findings
 
-#### MEDIUM: Hardcoded OAuth Fallback Secrets
-**File:** `gestalt_core/src/adapters/auth/google_oauth.rs`
+#### MEDIUM: Hardcoded OAuth Fallback Secrets — FIXED in F01
+**Files:** `gestalt_core/src/adapters/auth/google_oauth.rs`, `gestalt_core/src/adapters/auth/google_pkce.rs`
 
-The code defaults to placeholder strings when OAuth credentials are not set:
+The pre-fix code defaulted to placeholder strings when OAuth credentials were not set and logged a warning that revealed default credentials were in use:
 ```rust
 fn get_oauth_client_id() -> String {
     std::env::var("GOOGLE_OAUTH_CLIENT_ID").unwrap_or_else(|_| {
@@ -90,21 +90,22 @@ fn get_oauth_client_id() -> String {
 }
 ```
 
-**Issue:** Warning message leaks the fact that default credentials are in use.
+**Resolution (F01):** `google_oauth.rs` no longer bundles placeholder client IDs/secrets or logs credential fallback warnings. `require_oauth_env` returns an explicit `Err` when `GOOGLE_OAUTH_CLIENT_ID` / `GOOGLE_OAUTH_CLIENT_SECRET` are missing, empty, or still placeholders; `refresh_access_token` propagates that error. `google_pkce.rs` (`GoogleAuthFlow::new`) now returns `anyhow::Result<Self>` and reuses the same env validation instead of its own hardcoded fallback. Unit tests cover missing, empty/placeholder, mock and explicit env values.
 
 #### MEDIUM: Incomplete Path Traversal Validation
 **File:** `gestalt_core/src/application/agent/tools.rs`
 
-Git path validation checks for `..` but doesn't handle all edge cases.
+Git path validation checks for `..` but doesn't handle all edge cases. Resolved by the F01/PR #731 path canonicalization in `validate_path_candidate` / `validate_argument_path` (symlink-aware containment inside the workspace).
 
 ---
 
 ### Files Affected
 - `gestalt_core/src/application/agent/tools.rs` - ExecuteShellTool command injection
 - `gestalt_core/src/adapters/auth/google_oauth.rs` - OAuth fallback secrets
+- `gestalt_core/src/adapters/auth/google_pkce.rs` - OAuth fallback secrets
 
 ### Recommendation
-**Do not deploy** `main` until `fix/execute-shell-no-sh` is merged. The denylist on `main` does not stop outside-workspace file reads (`cat ~/.ssh/id_rsa`) or interpreter invocation. The branch now allowlists programs and blocks the git/cargo/launcher escapes listed under Resolution; after it lands, re-audit the residual risk there (workspace-resident code executed by `cargo`/`git` hooks, and file mutation inside the workspace by design) before ever exposing the tool to untrusted callers.
+The `fix/execute-shell-no-sh` allowlist is now merged on `main` (PR #731 / `d065eae`) and verified in F01, and the OAuth placeholder fallback has been removed. Re-audit the residual risk (workspace-resident code executed by `cargo`/`git` hooks, and file mutation inside the workspace by design) before ever exposing `execute_shell` to untrusted callers.
 
 ---
 
