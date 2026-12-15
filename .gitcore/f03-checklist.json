@@ -1,0 +1,32 @@
+{
+  "phase": "F03",
+  "title": "CLI Cross-Model Review Gate & Quota-Aware Provider Router",
+  "created_at": "2026-12-15",
+  "items": [
+    {
+      "id": "F03-01",
+      "task": "Add cross_model_review.rs and quota_tracker.rs and expose in lib.rs",
+      "status": "done"
+    },
+    {
+      "id": "F03-02",
+      "task": "Wire optional pre-merge CrossModelReviewGate into integrate/router pipeline",
+      "status": "done"
+    },
+    {
+      "id": "F03-03",
+      "task": "Add `gestalt quota status` and `gestalt review` CLI subcommands",
+      "status": "done"
+    },
+    {
+      "id": "F03-04",
+      "task": "Update skills/gestalt/SKILL.md with compact review/quota commands",
+      "status": "done"
+    },
+    {
+      "id": "F03-05",
+      "task": "Pass verify-f03 and generate docs/handoffs/F03-HANDOFF.md",
+      "status": "done"
+    }
+  ]
+}
