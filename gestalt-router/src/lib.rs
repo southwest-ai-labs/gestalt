@@ -4,6 +4,7 @@
 #![allow(clippy::double_must_use)]
 #![allow(unsafe_code)]
 
+pub mod acp_tap;
 pub mod agent;
 pub mod checkpoint;
 pub mod consensus;
@@ -20,9 +21,11 @@ pub mod retry;
 pub mod router;
 pub mod run;
 pub mod run_state;
+pub mod shadow_collector;
 pub mod thinking;
 pub mod thinking_daemon;
 pub mod timeline;
 pub mod worktree;
+pub mod worktree_hooks;
 pub mod ws;
 pub mod xavier_sink;

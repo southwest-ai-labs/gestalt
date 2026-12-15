@@ -1,0 +1,16 @@
+# Hooks declarativos de worktree para Gestalt (`.gestalt/worktree.toml`)
+env_copy = [".env", ".env.local"]
+
+[[shared_caches]]
+source_rel = ".pnpm-store"
+target_rel = ".pnpm-store"
+
+[[bootstrap]]
+program = "git"
+args = ["status", "--short"]
+allow_failure = true
+
+[[teardown]]
+program = "git"
+args = ["diff", "--stat"]
+allow_failure = true

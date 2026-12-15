@@ -61,7 +61,8 @@ audit_notes.md
 # Estado del harness y agentes
 .hermes/
 .atl/
-.gestalt/
+.gestalt/*
+!.gestalt/*.example
 .jules/
 .xavier/
 **/.xavier/
@@ -89,3 +90,7 @@ HANDOFF*.md
 *.sqlite-shm
 *.profraw
 # <<< GITCORE PUBLIC REPO HARDENING <<<
+
+# Gestalt shadow collector local state
+.gestalt/bookmarks.json
+.gestalt/bookmarks.json.tmp
