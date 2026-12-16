@@ -174,7 +174,7 @@ Rust 2021 edition, Tokio async runtime, SQLite (`rusqlite`), Git `merge-tree`, C
 
 ## Status
 
-**v1.0.0-rc1** — release candidate, ready for tag after review of the F01→F06 integration chain (see `docs/RELEASE_NOTES_v1.0.0.md`). Final architecture is **Zero-MCP / CLI-first**:
+**v1.0.0** — first major release, integrating the F01→F06 chain (see `docs/RELEASE_NOTES_v1.0.0.md`). Final architecture is **Zero-MCP / CLI-first**:
 
 - `gestalt observe collect [--once]` — read-only Shadow Bus collectors for native agent logs (secrets redacted before the bus/Xavier)
 - `gestalt acp-tap --agent <name> -- <cmd>` — transparent ACP stdio tap
