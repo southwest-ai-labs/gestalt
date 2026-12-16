@@ -29,7 +29,7 @@ use axum::{
     Json, Router,
 };
 use gestalt_router::{
-    event_bus::{handle_event, BusEvent},
+    event_bus::{handle_event, handle_events_batch, BusEvent},
     health::{HealthCache, HealthReport, HealthStatus},
     xavier_sink::XavierEventSink,
 };
@@ -168,6 +168,7 @@ pub struct BusState {
 pub fn build_router(state: BusState) -> Router {
     Router::new()
         .route("/api/event", post(handle_event_http))
+        .route("/api/events/batch", post(handle_events_batch_http))
         .route(
             "/api/events",
             get(crate::api_routes::event_query::list_events_http),
@@ -226,6 +227,60 @@ pub async fn handle_event_http(
             })))
         },
     }
+}
+
+static BATCH_PERSIST_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const MAINTENANCE_EVERY_N_EVENTS: u64 = 1000;
+const DEFAULT_MAX_TIMELINE_ROWS: usize = 50_000;
+
+/// `POST /api/events/batch` — accept a batch of BusEvents and persist them in a single
+/// SQLite `BEGIN IMMEDIATE` transaction (F07), with periodic passive WAL checkpoint + retention.
+pub async fn handle_events_batch_http(
+    State(state): State<BusState>,
+    Json(events): Json<Vec<BusEvent>>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    let seqs = handle_events_batch(&state.db, &events, state.sink.as_deref())
+        .await
+        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    let mut accepted = 0usize;
+    let mut deduped = 0usize;
+    for (ev, seq) in events.iter().zip(seqs.iter()) {
+        if seq.is_some() {
+            accepted += 1;
+            let ev_ws = gestalt_router::ws::gestalt_ws::BusEvent {
+                agent: ev.agent.clone(),
+                event_type: ev.event_type.clone(),
+                run_id: ev.run_id.clone(),
+                project: ev.project.clone(),
+                state: ev.state.clone(),
+                summary: ev.summary.clone(),
+                metadata: ev.metadata.clone(),
+                ts: ev.ts.clone(),
+            };
+            gestalt_router::ws::gestalt_ws::publish_to_all_adapters(&ev_ws);
+        } else {
+            deduped += 1;
+        }
+    }
+
+    if accepted > 0 {
+        let prev = BATCH_PERSIST_COUNTER
+            .fetch_add(accepted as u64, std::sync::atomic::Ordering::Relaxed);
+        if (prev + accepted as u64) / MAINTENANCE_EVERY_N_EVENTS > prev / MAINTENANCE_EVERY_N_EVENTS
+        {
+            let _ = state
+                .db
+                .maintenance_checkpoint_and_prune(DEFAULT_MAX_TIMELINE_ROWS);
+        }
+    }
+
+    Ok(Json(serde_json::json!({
+        "status": "ok",
+        "accepted": accepted,
+        "deduped": deduped,
+        "seqs": seqs,
+    })))
 }
 
 // ── F06 dashboards (FEAT-GT-031/032). `/api/dashboard/*` sits behind

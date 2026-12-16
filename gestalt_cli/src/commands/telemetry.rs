@@ -95,8 +95,11 @@ pub fn bus_events(
         println!("{}", serde_json::to_string_pretty(&rows)?);
         return Ok(());
     }
+    let mut buf = String::new();
     for e in &rows {
-        println!(
+        use std::fmt::Write;
+        let _ = writeln!(
+            buf,
             "{:>6} {} {:<12} {:<18} {}",
             e.seq.unwrap_or_default(),
             e.created_at.format("%Y-%m-%d %H:%M:%S"),
@@ -105,7 +108,11 @@ pub fn bus_events(
             e.project.as_deref().unwrap_or("-"),
         );
     }
-    println!("{} event(s)", rows.len());
+    let _ = std::fmt::Write::write_fmt(&mut buf, format_args!("{} event(s)", rows.len()));
+    println!(
+        "{}",
+        gestalt_router::perf_tuning::compact_cli_output(&buf, 8_000)
+    );
     Ok(())
 }
 

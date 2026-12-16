@@ -1,0 +1,13 @@
+[Unit]
+Description=Gestalt Shadow Event Bus (HTTP :8081 + Dashboard)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/gestalt bus serve
+Restart=on-failure
+RestartSec=3
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=default.target
