@@ -1,6 +1,6 @@
-# Gestalt v1.0.0 — Release Notes (rc1)
+# Gestalt v1.0.0 — Release Notes
 
-Integration chain (branches stacked, none merged to `main` yet):
+Integration chain (merged to `main` via PR #740 at `e9296f5`):
 
 | Phase | Commit | Branch | Scope |
 |---|---|---|---|
@@ -9,7 +9,7 @@ Integration chain (branches stacked, none merged to `main` yet):
 | F03 | `8c2b46a` | `feat/gestalt-F03-cross-model-review-quota` | Cross-model review gate (fail-closed), QuotaTracker |
 | F04 | `381573e` | `feat/gestalt-F04-xavier-cognitive-loop` | Xavier cognitive loop (FEAT-GT-024/026/027/028); quota wired into dispatch; reviewer timeout; `review_blocked_branches` |
 | F05 | `bd9a876` | `feat/gestalt-F05-bus-auth-multiproject-telemetry` | Bus + WS token auth, snippet redaction, `app/<id>/instance/<inst>` scoping, ADR-003 `--telemetry-json`, hardened overlaps |
-| F06 | this release commit | `feat/gestalt-F06-dashboards-wasm-release` | `/dashboard` + `/api/dashboard/{events,thinking,quota}`, real `gestalt-wasm` build, v1.0.0-rc1 docs |
+| F06 | `62b2853` | `feat/gestalt-F06-dashboards-wasm-release` | `/dashboard` + `/api/dashboard/{events,thinking,quota}`, real `gestalt-wasm` build, v1.0.0 release readiness |
 
 ## Highlights
 - **Zero-MCP:** every capability is a CLI command (`observe`, `acp-tap`, `review`, `quota`, `decide`, `insights`, `bus events`) documented in `skills/gestalt/SKILL.md`.
