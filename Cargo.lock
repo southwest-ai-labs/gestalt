@@ -1167,14 +1167,14 @@ dependencies = [
 
 [[package]]
 name = "gestalt-merge"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "gestalt-proto"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "wasm-bindgen",
@@ -1182,7 +1182,7 @@ dependencies = [
 
 [[package]]
 name = "gestalt-router"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1208,7 +1208,7 @@ dependencies = [
 
 [[package]]
 name = "gestalt-search"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1224,7 +1224,7 @@ dependencies = [
 
 [[package]]
 name = "gestalt-state"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1243,7 +1243,7 @@ dependencies = [
 
 [[package]]
 name = "gestalt-wasm"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "gestalt-proto",
@@ -1262,7 +1262,7 @@ dependencies = [
 
 [[package]]
 name = "gestalt-ws"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "axum",
  "chrono",
@@ -1280,7 +1280,7 @@ dependencies = [
 
 [[package]]
 name = "gestalt_acp"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1305,7 +1305,7 @@ dependencies = [
 
 [[package]]
 name = "gestalt_cli"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "anstyle-parse",
  "anyhow",
@@ -1346,7 +1346,7 @@ dependencies = [
 
 [[package]]
 name = "gestalt_core"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1383,7 +1383,7 @@ dependencies = [
 
 [[package]]
 name = "gestalt_mcp"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3235,7 +3235,7 @@ dependencies = [
 
 [[package]]
 name = "synapse-agentic"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
