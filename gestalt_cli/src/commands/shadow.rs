@@ -36,17 +36,50 @@ fn redact_enabled() -> bool {
     })
 }
 
-/// Posts one event to the bus; returns whether the bus accepted it.
-async fn post_event(client: &reqwest::Client, bus_url: &str, ev: &NormalizedShadowEvent) -> bool {
-    let url = format!("{}/api/event", bus_url.trim_end_matches('/'));
+/// Converts a shadow event into a redacted BusEvent ready for HTTP ingress.
+fn prepare_bus_event(ev: &NormalizedShadowEvent) -> gestalt_router::event_bus::BusEvent {
     let mut bus_ev = ev.to_bus_event();
     if redact_enabled() {
         // F05: strip keys/tokens from transcript excerpts before bus/Xavier.
         bus_ev.summary = gestalt_router::bus_security::redact_sensitive_snippet(&bus_ev.summary);
     }
+    bus_ev
+}
+
+/// Posts one event to the bus; returns whether the bus accepted it.
+async fn post_event(client: &reqwest::Client, bus_url: &str, ev: &NormalizedShadowEvent) -> bool {
+    let url = format!("{}/api/event", bus_url.trim_end_matches('/'));
+    let bus_ev = prepare_bus_event(ev);
     match client.post(url).json(&bus_ev).send().await {
         Ok(resp) => resp.status().is_success(),
         Err(_) => false,
+    }
+}
+
+/// Posts a micro-batch of events to `POST /api/events/batch` (F07), falling back to
+/// individual `POST /api/event` calls if the server does not support batch ingress.
+async fn post_events_batch(
+    client: &reqwest::Client,
+    bus_url: &str,
+    batch: &[NormalizedShadowEvent],
+) -> usize {
+    if batch.is_empty() {
+        return 0;
+    }
+    let url = format!("{}/api/events/batch", bus_url.trim_end_matches('/'));
+    let payload: Vec<_> = batch.iter().map(prepare_bus_event).collect();
+    match client.post(url).json(&payload).send().await {
+        Ok(resp) if resp.status().is_success() => batch.len(),
+        Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
+            let mut ok = 0usize;
+            for ev in batch {
+                if post_event(client, bus_url, ev).await {
+                    ok += 1;
+                }
+            }
+            ok
+        },
+        _ => 0,
     }
 }
 
@@ -70,7 +103,10 @@ pub async fn run_collect(
     let bm_path = bookmarks_path(&repo_root);
     let mut bookmarks = OffsetBookmarks::load(&bm_path);
     let client = bus_client();
-    let interval = Duration::from_millis(config.poll_interval_ms.max(250));
+    let mut poller =
+        gestalt_router::perf_tuning::AdaptivePoller::new(config.poll_interval_ms.max(500), 10_000);
+    let mut batcher: gestalt_router::perf_tuning::BoundedEventBatcher<NormalizedShadowEvent> =
+        gestalt_router::perf_tuning::BoundedEventBatcher::new(32, 2048);
 
     loop {
         let cfg = config.clone();
@@ -87,9 +123,13 @@ pub async fn run_collect(
         }
         let mut delivered = 0usize;
         for ev in &events {
-            if post_event(&client, &config.bus_url, ev).await {
-                delivered += 1;
+            if let Some(batch) = batcher.push(ev.dedup_key.clone(), ev.clone()) {
+                delivered += post_events_batch(&client, &config.bus_url, &batch).await;
             }
+        }
+        let remainder = batcher.flush();
+        if !remainder.is_empty() {
+            delivered += post_events_batch(&client, &config.bus_url, &remainder).await;
         }
         // Bookmarks advance even if the bus is down (fail-open, no unbounded replay).
         if let Err(e) = bookmarks.save(&bm_path) {
@@ -107,9 +147,10 @@ pub async fn run_collect(
         if once {
             return Ok(());
         }
+        let next_ms = poller.next_interval_ms(events.len());
         tokio::select! {
             _ = &mut shutdown => return Ok(()),
-            _ = tokio::time::sleep(interval) => {},
+            _ = tokio::time::sleep(Duration::from_millis(next_ms)) => {},
         }
     }
 }

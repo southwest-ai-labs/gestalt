@@ -1,0 +1,13 @@
+[Unit]
+Description=Gestalt Shadow Log Collector (read-only incremental tail)
+After=gestalt-bus.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/gestalt observe
+Restart=on-failure
+RestartSec=5
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=default.target
