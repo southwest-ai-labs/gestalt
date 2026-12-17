@@ -20,6 +20,7 @@ pub mod lock_reaper;
 pub mod observe;
 pub mod otel;
 pub mod overlap;
+pub mod perf_tuning;
 pub mod project_scope;
 pub mod quota_tracker;
 pub mod retry;
