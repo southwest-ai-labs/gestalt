@@ -113,7 +113,7 @@ fn repo_dir_name_from_url(url: &str) -> Option<String> {
 fn existing_origin_url(repo_path: &Path) -> Option<String> {
     let repo = git2::Repository::open(repo_path).ok()?;
     let remote = repo.find_remote("origin").ok()?;
-    let url = remote.url()?.to_string();
+    let url = remote.url().ok()?.to_string();
     Some(url)
 }
 
