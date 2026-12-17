@@ -1,10 +1,10 @@
 $ErrorActionPreference = "Stop"
 Write-Host "=== [Gestalt v1.0+ F07] Despliegue Local (Windows) ==="
 
-cargo build --release --bin gestalt
+cargo build --release -p gestalt_cli --bin gestalt_cli
 $installDir = if ($env:GESTALT_INSTALL_DIR) { $env:GESTALT_INSTALL_DIR } else { Join-Path $env:USERPROFILE ".local\bin" }
 New-Item -ItemType Directory -Force -Path $installDir | Out-Null
-Copy-Item "target\release\gestalt.exe" (Join-Path $installDir "gestalt.exe") -Force
+Copy-Item "target\release\gestalt_cli.exe" (Join-Path $installDir "gestalt.exe") -Force
 Write-Host "[OK] Binario instalado en $installDir\gestalt.exe"
 
 New-Item -ItemType Directory -Force -Path ".gestalt" | Out-Null
@@ -20,6 +20,7 @@ foreach ($tpl in @("collectors.toml","worktree.toml","review.toml","quota.toml",
 $skillRoots = @(
     (Join-Path $env:USERPROFILE ".claude\skills"),
     (Join-Path $env:USERPROFILE ".codex\skills"),
+    (Join-Path $env:USERPROFILE ".config\opencode\skills"),
     (Join-Path $env:USERPROFILE ".gemini\skills")
 )
 foreach ($root in $skillRoots) {

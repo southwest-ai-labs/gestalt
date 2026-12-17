@@ -39,4 +39,4 @@ done
 
 # 4. Verificación rápida del binario instalado
 "$INSTALL_DIR/gestalt" --help >/dev/null
-echo "=== [Gestalt] Despliegue local listo. Siguiente paso: ejecutar 'gestalt bus serve' y 'gestalt observe' ==="
+echo "=== [Gestalt] Despliegue local listo. Siguiente paso: ejecutar 'gestalt bus serve' y 'gestalt observe collect' ==="
