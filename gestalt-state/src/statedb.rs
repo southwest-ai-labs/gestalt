@@ -29,6 +29,9 @@ pub struct StateDb {
     metrics: Arc<DbMetrics>,
 }
 
+/// Borrowed tuple representing one timeline row for [`StateDb::push_events_batch_with_dedup`].
+pub type BatchTimelineItem<'a> = (&'a str, Option<&'a str>, &'a str, &'a str, Option<&'a str>);
+
 /// Transaction-hardened variant of the SQLite StateDB.
 pub type TransactionalStateDb = StateDb;
 
@@ -52,9 +55,14 @@ impl StateDb {
         let conn = Connection::open(path)
             .with_context(|| format!("Failed to open SQLite DB at {}", path.display()))?;
 
-        // Enable WAL mode for concurrent read performance and set busy_timeout for concurrency
+        // Enable WAL mode and F07 tuning pragmas for single-writer batching & low write-amp
         conn.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;",
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16000;
+             PRAGMA foreign_keys = ON;",
         )
         .context("Failed to set PRAGMAs")?;
         conn.busy_timeout(std::time::Duration::from_millis(5000))
@@ -587,6 +595,90 @@ impl StateDb {
                 project: project.clone(),
             })
         })
+    }
+
+    /// Insert a batch of timeline events in a single `BEGIN IMMEDIATE` transaction,
+    /// skipping any event whose `dedup_hash` was already seen within `cutoff` (or earlier in the batch).
+    /// Returns `Some(seq)` for each inserted event and `None` for each deduplicated event.
+    pub fn push_events_batch_with_dedup(
+        &self,
+        items: &[BatchTimelineItem<'_>],
+        cutoff: DateTime<Utc>,
+    ) -> Result<Vec<Option<i64>>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("DB lock poisoned: {e}"))?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .context("Failed to begin IMMEDIATE batch transaction")?;
+
+        let cutoff_str = cutoff.to_rfc3339();
+        let now = Utc::now().to_rfc3339();
+        let mut results = Vec::with_capacity(items.len());
+        let mut batch_seen = std::collections::HashSet::new();
+
+        {
+            let mut dup_stmt = tx
+                .prepare_cached(
+                    "SELECT 1 FROM timeline WHERE dedup_hash = ?1 AND created_at >= ?2 LIMIT 1",
+                )
+                .context("Failed to prepare batch dedup query")?;
+            let mut ins_stmt = tx
+                .prepare_cached(
+                    "INSERT INTO timeline (run_id, agent_id, event_type, payload, created_at, dedup_hash, project)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                )
+                .context("Failed to prepare batch insert statement")?;
+
+            for &(run_id, agent_id, event_type, payload, dedup_hash) in items {
+                if let Some(hash) = dedup_hash {
+                    if !batch_seen.insert(hash) {
+                        results.push(None);
+                        continue;
+                    }
+                    let exists = dup_stmt
+                        .query_row(rusqlite::params![hash, &cutoff_str], |_| Ok(()))
+                        .is_ok();
+                    if exists {
+                        results.push(None);
+                        continue;
+                    }
+                }
+                let project = serde_json::from_str::<serde_json::Value>(payload)
+                    .ok()
+                    .and_then(|v| v.get("project").and_then(|p| p.as_str().map(String::from)));
+                ins_stmt
+                    .execute(rusqlite::params![
+                        run_id, agent_id, event_type, payload, &now, dedup_hash, project
+                    ])
+                    .context("Failed to insert batch timeline event")?;
+                results.push(Some(tx.last_insert_rowid()));
+            }
+        }
+
+        tx.commit().context("Failed to commit batch transaction")?;
+        self.metrics.write_count.fetch_add(1, Ordering::Relaxed);
+        Ok(results)
+    }
+
+    /// Run a passive WAL checkpoint and prune `timeline` to keep at most `max_rows` newest rows.
+    pub fn maintenance_checkpoint_and_prune(&self, max_rows: usize) -> Result<usize> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| anyhow::anyhow!("DB lock poisoned: {e}"))?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        let deleted = conn
+            .execute(
+                "DELETE FROM timeline WHERE rowid NOT IN (SELECT rowid FROM timeline ORDER BY rowid DESC LIMIT ?1)",
+                rusqlite::params![max_rows as i64],
+            )
+            .context("Failed to prune bounded timeline rows")?;
+        Ok(deleted)
     }
 
     /// Check if a timeline event with the given `dedup_hash` exists since a cutoff time.

@@ -100,10 +100,12 @@ pub struct NormalizedShadowEvent {
     pub dedup_key: String,
 }
 
-/// Tracks read byte offsets per file so tailing is incremental, idempotent, and read-only.
+/// Tracks read byte offsets and file fingerprints per file so tailing is incremental, idempotent, and read-only.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OffsetBookmarks {
     pub offsets: HashMap<String, u64>,
+    #[serde(default)]
+    pub fingerprints: HashMap<String, crate::perf_tuning::FileFingerprint>,
 }
 
 /// Deterministic 64-bit FNV-1a hex digest (zero external crypto dependency).
@@ -196,12 +198,31 @@ pub fn tail_file_incremental(
     let meta = fs::metadata(file_path)
         .map_err(|e| format!("Failed reading metadata for {}: {e}", file_path.display()))?;
     let file_len = meta.len();
+    let modified_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let current_fp = crate::perf_tuning::FileFingerprint {
+        len: file_len,
+        modified_secs,
+    };
+    if bookmarks
+        .fingerprints
+        .get(&key)
+        .is_some_and(|fp| fp.is_unchanged(current_fp))
+    {
+        return Ok(Vec::new());
+    }
+
     let mut offset = *bookmarks.offsets.get(&key).unwrap_or(&0);
     // Handle log rotation / truncation safely
     if file_len < offset {
         offset = 0;
     }
     if file_len == offset {
+        bookmarks.fingerprints.insert(key, current_fp);
         return Ok(Vec::new());
     }
 
@@ -229,11 +250,16 @@ pub fn tail_file_incremental(
         }
         new_offset += bytes as u64;
         if let Some(ev) = parse_agent_log_line(source, project_id, &key, &line) {
-            events.push(ev);
+            if crate::perf_tuning::SignalFilterConfig::default()
+                .should_keep(&ev.event_type, &ev.summary)
+            {
+                events.push(ev);
+            }
         }
     }
 
-    bookmarks.offsets.insert(key, new_offset);
+    bookmarks.offsets.insert(key.clone(), new_offset);
+    bookmarks.fingerprints.insert(key, current_fp);
     Ok(events)
 }
 

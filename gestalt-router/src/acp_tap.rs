@@ -42,6 +42,9 @@ pub fn inspect_acp_frame(
         .to_string();
 
     let summary = build_acp_summary(method, params);
+    if !crate::perf_tuning::SignalFilterConfig::default().should_keep(event_type, &summary) {
+        return None;
+    }
     let rpc_id = val
         .get("id")
         .map(|v| v.to_string())

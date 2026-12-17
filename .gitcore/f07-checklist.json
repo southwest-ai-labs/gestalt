@@ -1,0 +1,37 @@
+{
+  "phase": "F07",
+  "title": "Performance Tuning (Signal Filter, Batching, SQLite WAL, Adaptive Poller) & Local Deploy",
+  "created_at": "2026-12-16",
+  "items": [
+    {
+      "id": "F07-01",
+      "task": "Add perf_tuning.rs and expose in gestalt-router/src/lib.rs",
+      "status": "done"
+    },
+    {
+      "id": "F07-02",
+      "task": "Wire SignalFilterConfig in shadow_collector/acp_tap to drop streaming noise at edge",
+      "status": "done"
+    },
+    {
+      "id": "F07-03",
+      "task": "Add POST /api/events/batch with single SQLite transaction + BoundedEventBatcher in observe",
+      "status": "done"
+    },
+    {
+      "id": "F07-04",
+      "task": "Wire FileFingerprint O(1) skip + AdaptivePoller in observe & SqliteTuningPreset in StateDb",
+      "status": "done"
+    },
+    {
+      "id": "F07-05",
+      "task": "Wire compact_cli_output for agent-facing CLI subcommands",
+      "status": "done"
+    },
+    {
+      "id": "F07-06",
+      "task": "Pass verify-f07, run deploy-local, and write docs/handoffs/F07-HANDOFF.md",
+      "status": "done"
+    }
+  ]
+}

@@ -147,6 +147,61 @@ pub async fn handle_event(
     Ok(Some(seq))
 }
 
+/// Handle a batch of bus events in a single SQLite `BEGIN IMMEDIATE` transaction
+/// with deduplication, then forward newly persisted events to `sink` (best-effort).
+pub async fn handle_events_batch(
+    db: &Arc<StateDb>,
+    events: &[BusEvent],
+    sink: Option<&crate::xavier_sink::XavierEventSink>,
+) -> Result<Vec<Option<i64>>, String> {
+    if events.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cutoff = chrono::Utc::now() - chrono::Duration::seconds(DEDUP_WINDOW_SECS);
+    let prepared: Vec<(String, String, String)> = events
+        .iter()
+        .map(|ev| {
+            let payload = serde_json::to_string(ev).map_err(|e| e.to_string())?;
+            Ok((ev.timeline_run_id(), payload, ev.dedup_hash()))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
+    let items: Vec<_> = events
+        .iter()
+        .zip(prepared.iter())
+        .map(|(ev, (run_id, payload, hash))| {
+            (
+                run_id.as_str(),
+                Some(ev.agent.as_str()),
+                ev.event_type.as_str(),
+                payload.as_str(),
+                Some(hash.as_str()),
+            )
+        })
+        .collect();
+
+    let seqs = db
+        .push_events_batch_with_dedup(&items, cutoff)
+        .map_err(|e| format!("Failed to persist event batch in StateDb: {e}"))?;
+
+    if let Some(sink) = sink {
+        for (ev, seq) in events.iter().zip(seqs.iter()) {
+            if seq.is_some() {
+                if let Err(e) = sink.sink(ev).await {
+                    warn!(
+                        agent = %ev.agent,
+                        event_type = %ev.event_type,
+                        error = %e,
+                        "Xavier sink failed for batch event (event preserved in StateDb)"
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(seqs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

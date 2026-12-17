@@ -77,7 +77,7 @@ pub fn review(repo_root: &Path, author: &str, base: &str, dry_run: bool) -> anyh
             "author_family": author_family,
             "reviewer": reviewer,
             "prompt_chars": prompt.chars().count(),
-            "diff_stat": stat.trim_end(),
+            "diff_stat": gestalt_router::perf_tuning::compact_cli_output(stat.trim_end(), 4_000),
         });
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(true);
