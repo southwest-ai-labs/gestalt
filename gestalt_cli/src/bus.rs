@@ -265,8 +265,8 @@ pub async fn handle_events_batch_http(
     }
 
     if accepted > 0 {
-        let prev = BATCH_PERSIST_COUNTER
-            .fetch_add(accepted as u64, std::sync::atomic::Ordering::Relaxed);
+        let prev =
+            BATCH_PERSIST_COUNTER.fetch_add(accepted as u64, std::sync::atomic::Ordering::Relaxed);
         if (prev + accepted as u64) / MAINTENANCE_EVERY_N_EVENTS > prev / MAINTENANCE_EVERY_N_EVENTS
         {
             let _ = state

@@ -221,7 +221,10 @@ pub fn compact_cli_output(raw: &str, max_chars: usize) -> String {
     if total <= max_chars || max_chars < 64 {
         return raw.chars().take(max_chars).collect();
     }
-    let marker = format!("\n... [{} chars omitted for token budget] ...\n", total - max_chars);
+    let marker = format!(
+        "\n... [{} chars omitted for token budget] ...\n",
+        total - max_chars
+    );
     let budget = max_chars.saturating_sub(marker.chars().count());
     let head_len = (budget * 40) / 100;
     let tail_len = budget.saturating_sub(head_len);

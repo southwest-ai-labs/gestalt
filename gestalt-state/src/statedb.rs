@@ -653,13 +653,7 @@ impl StateDb {
                     .and_then(|v| v.get("project").and_then(|p| p.as_str().map(String::from)));
                 ins_stmt
                     .execute(rusqlite::params![
-                        run_id,
-                        agent_id,
-                        event_type,
-                        payload,
-                        &now,
-                        dedup_hash,
-                        project
+                        run_id, agent_id, event_type, payload, &now, dedup_hash, project
                     ])
                     .context("Failed to insert batch timeline event")?;
                 results.push(Some(tx.last_insert_rowid()));
