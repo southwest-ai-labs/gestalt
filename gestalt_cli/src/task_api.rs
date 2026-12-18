@@ -197,10 +197,23 @@ pub async fn serve_with_shutdown(
         tracing::warn!("XAVIER_TOKEN not set — bus running WITHOUT Xavier streaming");
     }
 
+    // Durable shadow store for F08 batch receipts and verified Xavier delivery
+    // (additive tables, fail-open: a store init failure never blocks the bus).
+    let shadow_store = match gestalt_state::ShadowStore::new((*db).clone()) {
+        Ok(store) => Some(store),
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "failed to initialize shadow store; durable batch receipts disabled"
+            );
+            None
+        },
+    };
+
     let bus_state = crate::bus::BusState {
         db: db.clone(),
         sink,
-        shadow_store: None,
+        shadow_store,
     };
 
     let cancel_token = CancellationToken::new();
