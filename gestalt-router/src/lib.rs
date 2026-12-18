@@ -28,6 +28,7 @@ pub mod router;
 pub mod run;
 pub mod run_state;
 pub mod shadow_collector;
+pub mod shadow;
 pub mod telemetry_contract;
 pub mod thinking;
 pub mod thinking_daemon;
