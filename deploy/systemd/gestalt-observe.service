@@ -1,10 +1,13 @@
 [Unit]
 Description=Gestalt Shadow Log Collector (read-only incremental tail)
 After=gestalt-bus.service
+Wants=gestalt-bus.service
 
+# Install with WorkingDirectory pointing at the repo root so
+# `.gestalt/collectors.toml` and `.gestalt/bookmarks.json` live there.
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/gestalt observe
+ExecStart=%h/.local/bin/gestalt observe collect
 Restart=on-failure
 RestartSec=5
 Environment=RUST_LOG=info
