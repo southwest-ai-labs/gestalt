@@ -27,6 +27,7 @@ pub mod retry;
 pub mod router;
 pub mod run;
 pub mod run_state;
+pub mod shadow;
 pub mod shadow_collector;
 pub mod telemetry_contract;
 pub mod thinking;

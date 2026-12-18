@@ -29,8 +29,8 @@ sha2 = { workspace = true }
 chrono = { workspace = true }
 regex = "1.12.3"
 toml = { workspace = true }
+rusqlite = { workspace = true }
 
 [dev-dependencies]
 tokio-tungstenite = { workspace = true }
 futures-util = { workspace = true }
-rusqlite = { workspace = true }
