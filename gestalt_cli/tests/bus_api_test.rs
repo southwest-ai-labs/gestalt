@@ -22,6 +22,7 @@ async fn it_should_query_events_with_filters_and_pagination() {
     let state = BusState {
         db: db.clone(),
         sink: None,
+        shadow_store: None,
     };
 
     // Seed events into StateDb
