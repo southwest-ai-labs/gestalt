@@ -67,7 +67,11 @@ capabilities = ["web"]
     let temp_db_path =
         std::env::temp_dir().join(format!("gestalt_test_task_api_{}.db", uuid::Uuid::new_v4()));
     let db = Arc::new(StateDb::open(&temp_db_path).unwrap());
-    let bus_state = bus::BusState { db, sink: None };
+    let bus_state = bus::BusState {
+        db,
+        sink: None,
+        shadow_store: None,
+    };
     let mut app = task_api::router().with_state(bus_state);
 
     // 4. Test MATCHING request: capabilities = ["code"]

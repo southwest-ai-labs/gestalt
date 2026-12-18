@@ -32,6 +32,7 @@ async fn it_should_orchestrate_full_multi_agent_mesh_pipeline() {
     let state = BusState {
         db: db.clone(),
         sink: None,
+        shadow_store: None,
     };
 
     // 2. Launch Axum router with event bus and task API
