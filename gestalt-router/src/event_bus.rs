@@ -148,11 +148,13 @@ pub async fn handle_event(
 }
 
 /// Handle a batch of bus events in a single SQLite `BEGIN IMMEDIATE` transaction
-/// with deduplication, then forward newly persisted events to `sink` (best-effort).
+/// with deduplication, then forward newly persisted events to `sink` (best-effort,
+/// detached from the HTTP response so slow Xavier embeddings cannot time out the
+/// emitter and cancel the handler mid-loop).
 pub async fn handle_events_batch(
     db: &Arc<StateDb>,
     events: &[BusEvent],
-    sink: Option<&crate::xavier_sink::XavierEventSink>,
+    sink: Option<Arc<crate::xavier_sink::XavierEventSink>>,
 ) -> Result<Vec<Option<i64>>, String> {
     if events.is_empty() {
         return Ok(Vec::new());
@@ -185,17 +187,25 @@ pub async fn handle_events_batch(
         .map_err(|e| format!("Failed to persist event batch in StateDb: {e}"))?;
 
     if let Some(sink) = sink {
-        for (ev, seq) in events.iter().zip(seqs.iter()) {
-            if seq.is_some() {
-                if let Err(e) = sink.sink(ev).await {
-                    warn!(
-                        agent = %ev.agent,
-                        event_type = %ev.event_type,
-                        error = %e,
-                        "Xavier sink failed for batch event (event preserved in StateDb)"
-                    );
+        let pending: Vec<BusEvent> = events
+            .iter()
+            .zip(seqs.iter())
+            .filter(|(_, seq)| seq.is_some())
+            .map(|(ev, _)| ev.clone())
+            .collect();
+        if !pending.is_empty() {
+            tokio::spawn(async move {
+                for ev in pending {
+                    if let Err(e) = sink.sink(&ev).await {
+                        warn!(
+                            agent = %ev.agent,
+                            event_type = %ev.event_type,
+                            error = %e,
+                            "Xavier sink failed for batch event (event preserved in StateDb)"
+                        );
+                    }
                 }
-            }
+            });
         }
     }
 

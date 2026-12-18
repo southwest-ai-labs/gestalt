@@ -18,11 +18,24 @@ use tokio::sync::mpsc;
 
 const BUS_POST_TIMEOUT: Duration = Duration::from_secs(2);
 
+fn bus_auth_token() -> Option<String> {
+    ["GESTALT_BUS_TOKEN", "GESTALT_API_TOKEN"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .map(|t| t.trim().to_string())
+        .find(|t| !t.is_empty())
+}
+
 fn bus_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(BUS_POST_TIMEOUT)
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    let mut builder = reqwest::Client::builder().timeout(BUS_POST_TIMEOUT);
+    if let Some(token) = bus_auth_token() {
+        if let Ok(value) = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")) {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert(reqwest::header::AUTHORIZATION, value);
+            builder = builder.default_headers(headers);
+        }
+    }
+    builder.build().unwrap_or_else(|_| reqwest::Client::new())
 }
 
 /// `redact_shadow_snippets` from `.gestalt/bus-security.toml` (cwd, cached; default on).
