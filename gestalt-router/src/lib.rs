@@ -37,4 +37,5 @@ pub mod worktree;
 pub mod worktree_hooks;
 pub mod ws;
 pub mod xavier_cognitive;
+pub mod xavier_delivery;
 pub mod xavier_sink;
