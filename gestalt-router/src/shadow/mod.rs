@@ -12,17 +12,21 @@
 //! through [`bus_security::redact_sensitive_snippet`].
 
 pub mod aggregate;
+pub mod correlator;
 pub mod opencode;
 pub mod privacy;
 pub mod sqlite_reader;
+pub mod t3;
 
 pub use aggregate::{window_start_ms, ActivityCounts};
+pub use correlator::{resolve_opencode_native_session_id, try_resolve_opencode_native_session_id};
 pub use opencode::{OpenCodeCursor, OpenCodeSource, PollLimits, PollPage};
 pub use privacy::{
     deterministic_event_id, pseudonymize_session_id, rfc3339_utc, sanitize_model, sanitize_outcome,
     truncate_chars, EventContext, MAX_EVENT_BYTES, MAX_METADATA_BYTES, MAX_SUMMARY_CHARS,
 };
 pub use sqlite_reader::{ShadowSourceError, SqliteReader};
+pub use t3::{T3Cursor, T3PollPage, T3Source};
 
 use serde::{Deserialize, Serialize};
 
