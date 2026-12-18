@@ -313,4 +313,50 @@ mod tests {
         let second = handle_event(&db, &ev, None).await.unwrap();
         assert!(second.is_none(), "duplicate push is deduplicated");
     }
+
+    #[tokio::test]
+    async fn handle_events_batch_returns_before_slow_sink_completes() {
+        // Sink endpoint accepts connections but never responds: if forwarding
+        // were awaited inline, the handler would block for the 30 s Xavier
+        // client timeout instead of returning after SQLite persistence.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let accept_task = tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                open.push(stream);
+            }
+        });
+
+        let db = Arc::new(
+            StateDb::open(std::env::temp_dir().join(format!(
+                "gestalt-batch-sink-test-{}.db",
+                uuid::Uuid::new_v4()
+            )))
+            .unwrap(),
+        );
+        let client = gestalt_core::application::agent::xavier::XavierClient::new(
+            endpoint,
+            "test-token".to_string(),
+        )
+        .unwrap();
+        let sink = Arc::new(crate::xavier_sink::XavierEventSink::new(client));
+        let events = vec![
+            BusEvent::new("test", "tool_executed", "slow sink batch event 1")
+                .with_run_id("slow-sink-test-1"),
+            BusEvent::new("test", "tool_executed", "slow sink batch event 2")
+                .with_run_id("slow-sink-test-2"),
+        ];
+
+        let seqs = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            handle_events_batch(&db, &events, Some(sink)),
+        )
+        .await
+        .expect("batch persistence must not wait for the Xavier sink")
+        .unwrap();
+        assert_eq!(seqs.len(), events.len());
+        assert!(seqs.iter().all(Option::is_some), "both events persisted");
+        accept_task.abort();
+    }
 }
