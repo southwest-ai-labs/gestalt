@@ -19,7 +19,7 @@ tracing = { workspace = true }
 thiserror = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
-tantivy = { version = "0.26", default-features = false, features = [
+tantivy = { version = "0.27", default-features = false, features = [
     "mmap",
     "lz4-compression",
 ] }
