@@ -131,6 +131,112 @@ pub fn redact_ws_event(event: WsEvent) -> WsEvent {
     }
 }
 
+/// Deterministic Xavier memory payload derived from one bus event.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreparedMemory {
+    /// Redacted memory content.
+    pub content: String,
+    /// Unique deterministic path (`<prefix>/<ts-slug>-<run_id>`).
+    pub path: String,
+    /// Xavier memory kind (always `execution` for bus events).
+    pub kind: String,
+    /// Redacted traceability metadata.
+    pub metadata: serde_json::Value,
+}
+
+/// High-level delivery state for one event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeliveryState {
+    /// `add` succeeded and `GET /v1/memories/{id}` confirmed exact content.
+    Verified,
+    /// `add` reported success but read-back could not confirm the memory.
+    Unverified,
+    /// Network/HTTP failure during `add` (retryable).
+    Failed,
+}
+
+/// Verification outcome of delivering one event to Xavier.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DeliveryOutcome {
+    /// `add` returned an id and `GET /v1/memories/{id}` returned the exact
+    /// expected content.
+    Verified {
+        remote_id: String,
+        remote_status: String,
+    },
+    /// `add` reported success but the memory could not be confirmed by GET
+    /// (not found, empty content, content mismatch, GET failure, or empty id).
+    /// `quota_suspected` is true when add claimed success but the memory was
+    /// absent/empty on read-back, which is what Xavier's auto-capture quota
+    /// looks like (false success on POST).
+    Unverified {
+        remote_id: Option<String>,
+        remote_status: Option<String>,
+        quota_suspected: bool,
+        reason: String,
+    },
+    /// Network or HTTP error during `add`; safe to retry.
+    Failed {
+        remote_id: Option<String>,
+        remote_status: Option<String>,
+        reason: String,
+    },
+}
+
+impl DeliveryOutcome {
+    /// Coarse delivery state.
+    pub fn state(&self) -> DeliveryState {
+        match self {
+            Self::Verified { .. } => DeliveryState::Verified,
+            Self::Unverified { .. } => DeliveryState::Unverified,
+            Self::Failed { .. } => DeliveryState::Failed,
+        }
+    }
+
+    /// Whether read-back confirmed the memory.
+    pub fn is_verified(&self) -> bool {
+        matches!(self, Self::Verified { .. })
+    }
+
+    /// Remote id reported by Xavier, when available.
+    pub fn remote_id(&self) -> Option<&str> {
+        match self {
+            Self::Verified { remote_id, .. } => Some(remote_id.as_str()),
+            Self::Unverified { remote_id, .. } | Self::Failed { remote_id, .. } => {
+                remote_id.as_deref()
+            },
+        }
+    }
+
+    /// Remote status reported by Xavier, when available.
+    pub fn remote_status(&self) -> Option<&str> {
+        match self {
+            Self::Verified { remote_status, .. } => Some(remote_status.as_str()),
+            Self::Unverified { remote_status, .. } | Self::Failed { remote_status, .. } => {
+                remote_status.as_deref()
+            },
+        }
+    }
+
+    /// Human-readable non-verified reason, when available.
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Verified { .. } => None,
+            Self::Unverified { reason, .. } | Self::Failed { reason, .. } => Some(reason.as_str()),
+        }
+    }
+
+    /// Whether the outcome looks like a quota false-success (add OK, read-back missing).
+    pub fn quota_suspected(&self) -> bool {
+        match self {
+            Self::Unverified {
+                quota_suspected, ..
+            } => *quota_suspected,
+            _ => false,
+        }
+    }
+}
+
 /// Forwards bus events to Xavier as `kind=execution` memories.
 #[derive(Debug, Clone)]
 pub struct XavierEventSink {
@@ -162,12 +268,13 @@ impl XavierEventSink {
         self
     }
 
-    /// Forward one bus event to Xavier as `kind=execution`.
+    /// Deterministically build the redacted memory payload for one event.
     ///
     /// Each event gets a UNIQUE memory path (`<prefix>/<ts>-<run_id>`), so every
     /// event is its own memory record with full traceability metadata — never
-    /// overwrites a previous event (Xavier upserts by path).
-    pub async fn sink(&self, ev: &BusEvent) -> Result<(), crate::run::RouterError> {
+    /// overwrites a previous event (Xavier upserts by path). Repeated calls for
+    /// the same event (e.g. retries) produce identical content/path/metadata.
+    pub fn build_memory(&self, ev: &BusEvent) -> PreparedMemory {
         let content = format!(
             "[{}] {} {} — {}",
             ev.event_type,
@@ -196,14 +303,131 @@ impl XavierEventSink {
         let run_slug = ev.run_id.as_deref().unwrap_or("anon");
         let path = format!("{}/{}-{}", self.path_prefix, ts_slug, run_slug);
 
+        PreparedMemory {
+            content: redacted_content,
+            path,
+            kind: "execution".to_string(),
+            metadata,
+        }
+    }
+
+    /// Forward one bus event to Xavier as `kind=execution`.
+    ///
+    /// Best-effort add without read-back verification (kept for backwards
+    /// compatibility); use [`Self::deliver_verified`] when proof of persistence
+    /// is required.
+    pub async fn sink(&self, ev: &BusEvent) -> Result<(), crate::run::RouterError> {
+        let memory = self.build_memory(ev);
         self.client
-            .add(&redacted_content, &path, "execution", metadata)
+            .add(&memory.content, &memory.path, &memory.kind, memory.metadata)
             .await
             .map_err(|e| {
                 crate::run::RouterError::timeline_error(format!("Xavier sink failed: {}", e))
             })?;
 
         Ok(())
+    }
+
+    /// Deliver one bus event and verify that Xavier actually persisted it.
+    ///
+    /// `POST /v1/memories` returning `{id,status}` is not trusted on its own:
+    /// after a successful add with a non-empty id, this calls
+    /// `GET /v1/memories/{id}` and only reports [`DeliveryOutcome::Verified`]
+    /// when the returned memory content matches the redacted expected content
+    /// exactly. Missing/empty/not-found read-backs are flagged with
+    /// `quota_suspected = true`; mismatches and GET failures are `Unverified`
+    /// with `quota_suspected = false`. Add errors are `Failed` (retryable).
+    pub async fn deliver_verified(&self, ev: &BusEvent) -> DeliveryOutcome {
+        let memory = self.build_memory(ev);
+
+        let added = match self
+            .client
+            .add(
+                &memory.content,
+                &memory.path,
+                &memory.kind,
+                memory.metadata.clone(),
+            )
+            .await
+        {
+            Ok(resp) => resp,
+            Err(e) => {
+                return DeliveryOutcome::Failed {
+                    remote_id: None,
+                    remote_status: None,
+                    reason: format!("add_failed: {e}"),
+                };
+            },
+        };
+
+        let remote_id = added.id.trim().to_string();
+        let add_status = added.status;
+        let add_status_opt = if add_status.is_empty() {
+            None
+        } else {
+            Some(add_status.clone())
+        };
+
+        if remote_id.is_empty() {
+            return DeliveryOutcome::Unverified {
+                remote_id: None,
+                remote_status: add_status_opt,
+                quota_suspected: false,
+                reason: "invalid_response: add returned empty id".to_string(),
+            };
+        }
+
+        match self.client.get_memory(&remote_id).await {
+            Ok(fetched) => {
+                let fetched_status = if fetched.status.is_empty() {
+                    add_status
+                } else {
+                    fetched.status.clone()
+                };
+                let fetched_status_opt = if fetched_status.is_empty() {
+                    None
+                } else {
+                    Some(fetched_status.clone())
+                };
+
+                if fetched.content() == Some(memory.content.as_str()) {
+                    return DeliveryOutcome::Verified {
+                        remote_id,
+                        remote_status: fetched_status,
+                    };
+                }
+
+                let content_present = fetched.content().is_some_and(|content| !content.is_empty());
+                let (quota_suspected, reason) = if content_present {
+                    (false, "memory content mismatch on read-back".to_string())
+                } else {
+                    (true, "empty memory content on read-back".to_string())
+                };
+
+                DeliveryOutcome::Unverified {
+                    remote_id: Some(remote_id),
+                    remote_status: fetched_status_opt.or(add_status_opt),
+                    quota_suspected,
+                    reason,
+                }
+            },
+            Err(e) => {
+                let message = e.to_string();
+                let lower = message.to_lowercase();
+                let not_found = lower.contains("404") || lower.contains("not found");
+                let (quota_suspected, reason) = if not_found {
+                    (true, format!("GET memory not found ({message})"))
+                } else {
+                    (false, format!("GET memory failed ({message})"))
+                };
+                DeliveryOutcome::Unverified {
+                    remote_id: Some(remote_id),
+                    remote_status: add_status_opt,
+                    quota_suspected,
+                    reason,
+                }
+            },
+        }
     }
 
     /// Health check against Xavier.

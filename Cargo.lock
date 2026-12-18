@@ -1178,6 +1178,7 @@ dependencies = [
 name = "gestalt-router"
 version = "1.0.0"
 dependencies = [
+ "anyhow",
  "async-trait",
  "chrono",
  "dirs",
