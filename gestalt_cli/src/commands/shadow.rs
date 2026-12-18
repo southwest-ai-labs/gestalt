@@ -189,12 +189,20 @@ pub fn print_status(repo_root: &Path) -> anyhow::Result<()> {
             })
         })
         .collect();
-    let status = serde_json::json!({
+    let mut status = serde_json::json!({
         "bus_url": config.bus_url,
         "project_id": config.project_id,
         "tracked_files": bookmarks.offsets.len(),
         "sources": sources,
     });
+    if config.sqlite.is_some() {
+        if let Some(obj) = status.as_object_mut() {
+            obj.insert(
+                "sqlite".to_string(),
+                crate::commands::shadow_sqlite::build_sqlite_status(&config),
+            );
+        }
+    }
     println!("{}", serde_json::to_string_pretty(&status)?);
     Ok(())
 }
