@@ -4,7 +4,7 @@
 - **Entorno:** Windows host + Debian WSL2 (usuario `belal`), repo en `/mnt/e/proyectosSWAL/apps/gestalt`
 - **Gestalt:** tag `v1.0.0`, `main` en `63d1aec` (F07 en PR #743 + dependencias PR #744 mergeado)
 - **Xavier:** `0.2.30` (HTTP en `:8006`, embeddings vía Ollama `:11434` con `nomic-embed-text`)
-- **PRs relacionadas:** #745 (fix del deploy kit), #746 (este plan), #748 (sink batch asíncrono + auth del colector); #744 ya mergeado. Todo cambio va en rama + PR, sin force-push.
+- **PRs relacionadas:** #744 (dependencias), #745 (fix del deploy kit), #746 (este plan), #748 (sink batch asíncrono + auth del colector) y #749 (tests de regresión); #744–#748 mergeados en `main`, #749 en revisión/merge. Todo cambio va en rama + PR, sin force-push.
 
 ## 1. Objetivo y criterios de aceptación
 
@@ -428,22 +428,23 @@ systemctl --user disable --now gestalt-observe.service gestalt-bus.service
 
 Revisión crítica del rollout tras la primera validación; ajustes aplicados y afinaciones recomendadas.
 
-**Ajustes ya aplicados**
+**Fase 2 aplicada (2026-12-18)**
 
-- PR #744 mergeado (`63d1aec`) en `main` con dependencias actualizadas; PRs #745 (deploy kit) y #746 (plan) en `CLEAN`.
-- PR #748: `POST /api/events/batch` persiste en SQLite y despacha el sink a Xavier en segundo plano; el colector envía `Authorization: Bearer` cuando hay token configurado.
-- Binario local actualizado y servicios reiniciados; verificado `gestalt doctor` Healthy y lote de 50 eventos (`delivered=50`, timeline +50, 50 peticiones a Xavier).
-- Fuente `opencode.log` desactivada para evitar cientos de `log_line` ruidosos; bookmarks sembrados al EOF.
+- PRs #744, #745, #746 y #748 mergeados en `main` (`9d7a2a8`); PR #749 añade tests de regresión del sink asíncrono y del header `Authorization: Bearer` del colector.
+- PR #748: `POST /api/events/batch` persiste en SQLite y despacha el sink a Xavier en segundo plano; el colector envía `Authorization: Bearer` cuando hay token configurado. Binario local actualizado y servicios reiniciados; `gestalt doctor` Healthy y lote de 50 eventos (`delivered=50`, timeline +50, 50 peticiones a Xavier).
+- **Seguridad local:** eliminado `C:\Users\belal\AppData\Local\Xavier\start-xavier.bat` (token en claro) y movido el `Startup\Xavier.lnk` roto a `C:\Users\belal\bin\startup-backup\Xavier.lnk.bak`. `launch-xavier-core.vbs` y `launch-gestalt-wsl.vbs` quedan como entradas válidas de Startup.
+- **Cuota Xavier:** ajustada a `XAVIER_BUS_QUOTA_PER_WINDOW=300` / `XAVIER_BUS_QUOTA_WINDOW_SECS=3600` (variable persistente de usuario + default en `start-xavier-daemon.ps1`); Xavier HTTP reiniciado y probe post-reinicio persistido y recuperable por búsqueda (`38096 → 38097`, `seq 171`).
+- Fuente `opencode.log` desactivada para evitar cientos de `log_line` ruidosos; bookmarks sembrados al EOF. Backup del binario previo en `~/.local/bin/gestalt.real.bak-f07`.
 
 **Feedback / afinaciones pendientes (por prioridad)**
 
-1. **Seguridad local (alta):** borrar `C:\Users\belal\AppData\Local\Xavier\start-xavier.bat` (token en claro) y rotar el token cuando no se necesite compatibilidad; retirar/reparar `Startup\Xavier.lnk` (apunta a un ejecutable inexistente).
-2. **Cuota de Xavier (alta):** Xavier limita la auto-captura del bus a 60 eventos/hora (`XAVIER_BUS_QUOTA_PER_WINDOW=60`, `XAVIER_BUS_QUOTA_WINDOW_SECS=3600`; `0` desactiva). Si se quiere más caudal o menos descartes, definir esos knobs en el entorno de Xavier y reiniciarlo, o consolidar eventos antes de enviarlos; mientras tanto, no reactivar `opencode.log`.
+1. **Rotación de token (alta, manual):** el `.bat` con el token en claro ya fue eliminado, pero si se quiere invalidar cualquier copia previa hay que generar un token nuevo, actualizar el entorno de usuario de Windows y `~/.config/gestalt/xavier.env`, y reiniciar Xavier/bus (revisando otros consumidores).
+2. **Cuota de Xavier (seguimiento):** valor actual 300 eventos/hora (`0` desactiva); vigilar `WARN gestalt bus auto-capture quota reached` y la memoria de Xavier; no reactivar `opencode.log` sin parser/consolidación.
 3. **Compatibilidad CLI Xavier (media):** Xavier 0.2.30 no tiene `remember` ni `recall --json`; el shim local funciona, pero convendría que `gestalt-router` detecte la versión/flags y tenga un camino nativo sin wrapper.
 4. **Parser SQLite (media):** OpenCode/T3 Code guardan sesiones en `opencode.db`; añadir un parser dedicado permitiría capturar su actividad real sin el ruido de `opencode.log`.
 5. **Latencia del sink (media):** el reenvío secuencial a Xavier tarda ~1-3 s por evento con el store actual; si crece el volumen, añadir concurrencia acotada o batching/embedding en lote del lado de Xavier.
-6. **Tests de regresión (media):** añadir test de integración que verifique que un lote con sink lento no bloquea ni cancela el handler, y test del header de auth del colector con `GESTALT_BUS_TOKEN`.
-7. **Persistencia (baja):** validar un reinicio real de Windows con los VBS de Startup; opcionalmente migrar a Tarea Programada y documentar cómo reparar `Xavier.lnk`.
+6. **Tests adicionales (baja):** además de PR #749, cubrir end-to-end el bus con `GESTALT_BUS_TOKEN` real y el replay de eventos retenidos.
+7. **Persistencia (baja):** validar un reinicio real de Windows con los VBS de Startup; opcionalmente migrar a Tarea Programada.
 8. **Documentación (baja):** `docs/STATE.md`/`docs/ROADMAP.md` siguen con drift (versión/F01-only/Orca); actualizar en PR aparte.
 
 ## Apéndice A — `~/.local/bin/xavier` (shim CLI para Xavier 0.2.30)
