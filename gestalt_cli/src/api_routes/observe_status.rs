@@ -296,14 +296,7 @@ fn extract_session_alias(meta: &Map<String, Value>) -> Option<&str> {
 }
 
 fn extract_event_id(meta: &Map<String, Value>) -> Option<String> {
-    let candidate = match meta.get("event_id") {
-        Some(Value::String(s)) => s,
-        Some(Value::Null) | None => match meta.get("dedup_key") {
-            Some(Value::String(s)) => s,
-            _ => return None,
-        },
-        Some(_) => return None,
-    };
+    let candidate = meta.get("event_id").and_then(Value::as_str)?;
     validate_shadow_event_id(candidate).map(str::to_string)
 }
 

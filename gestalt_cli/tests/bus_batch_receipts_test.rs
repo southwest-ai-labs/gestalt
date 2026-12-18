@@ -259,33 +259,39 @@ async fn distinct_sessions_same_summary_do_not_collide_and_invalid_event_id_is_s
 }
 
 #[tokio::test]
-async fn dedup_key_metadata_fallback_serves_as_event_id() {
+async fn dedup_key_metadata_does_not_trigger_shadow_receipts() {
     let db = Arc::new(StateDb::open(":memory:").unwrap());
     let store = ShadowStore::new((*db).clone()).unwrap();
     let app = app_with_store(&db, store.clone());
 
+    // Legacy collectors put metadata.dedup_key on events. It must NOT be
+    // treated as an F08 event_id: no durable receipts, legacy hash dedup only.
     let e1 = BusEvent::new("claude-code", "run_finished", "same summary")
         .with_ts("2026-08-05T10:00:00Z")
-        .with_metadata(json!({"dedup_key": "fallback-1"}));
+        .with_metadata(json!({"dedup_key": "shadow-fallback-1"}));
     let e2 = BusEvent::new("claude-code", "run_finished", "same summary")
         .with_ts("2026-08-05T10:00:00Z")
-        .with_metadata(json!({"dedup_key": "fallback-2"}));
+        .with_metadata(json!({"dedup_key": "shadow-fallback-2"}));
     let (_, body) = post_batch(app.clone(), &[e1, e2]).await;
-    assert_eq!(body["accepted"], 2);
-    assert_eq!(body["deduped"], 0);
-    let seq0 = body["seqs"][0].as_i64().unwrap();
-    assert!(store.get_receipt("fallback-1").unwrap().is_some());
-    assert!(store.get_receipt("fallback-2").unwrap().is_some());
+    assert_eq!(body["accepted"], 1);
+    assert_eq!(body["deduped"], 1);
+    assert_eq!(store.receipt_count().unwrap(), 0);
+    assert!(store.get_receipt("shadow-fallback-1").unwrap().is_none());
+    assert!(store.get_receipt("shadow-fallback-2").unwrap().is_none());
+    assert_eq!(body["receipts"][0]["accepted"], true);
+    assert_eq!(body["receipts"][1]["duplicate"], true);
+    assert_eq!(body["receipts"][1]["seq"], Value::Null);
 
     let replay = BusEvent::new("claude-code", "run_finished", "same summary")
         .with_ts("2026-08-05T10:00:00Z")
-        .with_metadata(json!({"dedup_key": "fallback-1"}));
+        .with_metadata(json!({"dedup_key": "shadow-fallback-1"}));
     let (_, dup) = post_batch(app, &[replay]).await;
     assert_eq!(dup["accepted"], 0);
     assert_eq!(dup["deduped"], 1);
     assert_eq!(dup["receipts"][0]["duplicate"], true);
-    assert_eq!(dup["receipts"][0]["seq"].as_i64(), Some(seq0));
-    assert_eq!(db.event_count().unwrap(), 2);
+    assert_eq!(dup["receipts"][0]["seq"], Value::Null);
+    assert_eq!(db.event_count().unwrap(), 1);
+    assert_eq!(store.receipt_count().unwrap(), 0);
 }
 
 #[tokio::test]
