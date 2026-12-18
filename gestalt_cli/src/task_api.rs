@@ -1,3 +1,8 @@
+// Included via `#[path]` from `task_api.rs` so integration tests that compile
+// this file directly also see the worker module.
+#[path = "xavier_delivery_worker.rs"]
+pub mod xavier_delivery_worker;
+
 use crate::bus::BusState;
 use axum::{
     extract::{Request, State},
@@ -219,6 +224,26 @@ pub async fn serve_with_shutdown(
     let cancel_token = CancellationToken::new();
     let token_clone = cancel_token.clone();
 
+    // Single durable recovery worker for pending/retry verified Xavier
+    // deliveries. It starts at server boot and claims existing rows
+    // immediately; with no sink, rows stay pending for a later run.
+    let worker_cancel = cancel_token.child_token();
+    let mut worker_handle: Option<tokio::task::JoinHandle<()>> = None;
+    if let (Some(store), Some(sink)) = (bus_state.shadow_store.clone(), bus_state.sink.clone()) {
+        let worker_db = db.clone();
+        let worker_token = worker_cancel.clone();
+        worker_handle = Some(tokio::spawn(async move {
+            xavier_delivery_worker::run_xavier_delivery_worker(
+                store,
+                sink,
+                worker_db,
+                worker_token,
+            )
+            .await;
+        }));
+        tracing::info!("Xavier delivery recovery worker started");
+    }
+
     // Wrap app in a cancellation middleware so in-flight requests abort if drain expires
     let app = crate::bus::build_router(bus_state.clone())
         .merge(router().with_state(bus_state))
@@ -275,6 +300,7 @@ pub async fn serve_with_shutdown(
                 }
                 _ = wait => {
                     drain_start = Some(std::time::Instant::now());
+                    worker_cancel.cancel();
                     let _ = shutdown_tx.send(());
                     // Axum is now draining in the background. Enforce drain_deadline.
                     match tokio::time::timeout(drain_deadline, &mut server_task).await {
@@ -305,10 +331,36 @@ pub async fn serve_with_shutdown(
                 None => drain_deadline,
             };
             finalize_active_task_runs(Some(remaining_budget)).await;
+            worker_cancel.cancel();
+            if let Some(mut handle) = worker_handle.take() {
+                let worker_budget = remaining_budget.min(Duration::from_secs(2));
+                if tokio::time::timeout(worker_budget, &mut handle)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(
+                        "Xavier delivery worker did not stop within {:?}; aborting",
+                        worker_budget
+                    );
+                    handle.abort();
+                    let _ = handle.await;
+                }
+            }
             select_res?;
         },
         None => {
-            axum::serve(listener, app).await?;
+            let serve_res = axum::serve(listener, app).await;
+            worker_cancel.cancel();
+            if let Some(mut handle) = worker_handle.take() {
+                if tokio::time::timeout(Duration::from_secs(2), &mut handle)
+                    .await
+                    .is_err()
+                {
+                    handle.abort();
+                    let _ = handle.await;
+                }
+            }
+            serve_res?;
         },
     }
 
