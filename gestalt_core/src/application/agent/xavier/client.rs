@@ -72,6 +72,75 @@ pub struct AddMemoryResponse {
     pub status: String,
 }
 
+/// Memory record nested under `GET /v1/memories/{id}` (Xavier 0.2.30 shape).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct XavierMemoryRecord {
+    #[serde(default)]
+    pub id: String,
+    /// Exact stored memory content.
+    #[serde(default, alias = "content")]
+    pub memory: String,
+    #[serde(default)]
+    pub user_id: Option<String>,
+    #[serde(default)]
+    pub metadata: serde_json::Value,
+    #[serde(default)]
+    pub embedding_status: String,
+}
+
+/// The `memory` field of a `GET /v1/memories/{id}` response.
+///
+/// Xavier 0.2.30 nests the record as `{ "memory": { "memory": "<content>" } }`.
+/// A plain content string (`{ "memory": "<content>" }`) is also accepted so
+/// simpler mocks and future API revisions keep working.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum XavierMemory {
+    Record(XavierMemoryRecord),
+    Content(String),
+}
+
+impl XavierMemory {
+    /// Exact stored memory content.
+    pub fn content(&self) -> &str {
+        match self {
+            Self::Record(record) => &record.memory,
+            Self::Content(content) => content,
+        }
+    }
+
+    /// Remote memory id, when the nested record includes a non-empty one.
+    pub fn id(&self) -> Option<&str> {
+        match self {
+            Self::Record(record) if !record.id.is_empty() => Some(&record.id),
+            _ => None,
+        }
+    }
+}
+
+/// Response from `GET /v1/memories/{id}`: `{ "memory": ..., "status": "ok" }`.
+///
+/// Unknown extra fields are ignored by serde.
+#[derive(Debug, Clone, Deserialize)]
+pub struct XavierMemoryResponse {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub memory: Option<XavierMemory>,
+}
+
+impl XavierMemoryResponse {
+    /// Exact stored memory content, when present.
+    pub fn content(&self) -> Option<&str> {
+        self.memory.as_ref().map(|memory| memory.content())
+    }
+
+    /// Remote memory id, when the response nests one.
+    pub fn id(&self) -> Option<&str> {
+        self.memory.as_ref().and_then(|memory| memory.id())
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct StatsResponse {
     pub total_pages: usize,
@@ -165,6 +234,38 @@ impl XavierClient {
         }
 
         Ok(resp.json().await?)
+    }
+
+    /// Fetch one memory by id (`GET /v1/memories/{id}`).
+    ///
+    /// Uses the same `X-Xavier-Token` header as the other endpoints, a
+    /// bounded request timeout, and returns a clear error on non-2xx HTTP
+    /// responses or invalid JSON. Never panics.
+    pub async fn get_memory(&self, id: &str) -> anyhow::Result<XavierMemoryResponse> {
+        let id = id.trim();
+        if id.is_empty() {
+            anyhow::bail!("Xavier get_memory failed: memory id must not be empty");
+        }
+
+        let url = format!("{}/v1/memories/{}", self.endpoint.trim_end_matches('/'), id);
+        let resp = self
+            .client
+            .get(&url)
+            .header("X-Xavier-Token", &self.token)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .map_err(|e| anyhow::anyhow!("Xavier get_memory request failed for id {id}: {e}"))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            anyhow::bail!("Xavier get_memory failed for id {id}: HTTP {status}");
+        }
+
+        let parsed = resp.json::<XavierMemoryResponse>().await.map_err(|e| {
+            anyhow::anyhow!("Xavier get_memory response parse failed for id {id}: {e}")
+        })?;
+        Ok(parsed)
     }
 
     /// Get stats
@@ -379,5 +480,102 @@ mod tests {
         assert!(json.contains("test query"));
         assert!(json.contains("5"));
         assert!(json.contains("hybrid"));
+    }
+
+    async fn spawn_single_json(status: u16, body: String) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let mut read_total = 0;
+                loop {
+                    match socket.read(&mut buf[read_total..]).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            read_total += n;
+                            if String::from_utf8_lossy(&buf[..read_total]).contains("\r\n\r\n") {
+                                break;
+                            }
+                            if read_total == buf.len() {
+                                break;
+                            }
+                        },
+                    }
+                }
+                let reason = match status {
+                    200 => "OK",
+                    404 => "Not Found",
+                    500 => "Internal Server Error",
+                    _ => "Unknown",
+                };
+                let wire = format!(
+                    "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    reason,
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(wire.as_bytes()).await;
+                let _ = socket.flush().await;
+            }
+        });
+        (format!("http://{}", addr), handle)
+    }
+
+    #[tokio::test]
+    async fn test_get_memory_parses_nested_response_and_ignores_extras() {
+        let body = r#"{"status":"ok","memory":{"id":"mem-9","memory":"hello\nworld","user_id":"gestalt/path","embedding_status":"indexed","metadata":{"a":1},"unknown":true},"extra":"ignored"}"#;
+        let (url, handle) = spawn_single_json(200, body.to_string()).await;
+        let client = XavierClient::new(url, "test-token".into()).unwrap();
+
+        let resp = client.get_memory("mem-9").await.unwrap();
+        assert_eq!(resp.status, "ok");
+        assert_eq!(resp.content(), Some("hello\nworld"));
+        assert_eq!(resp.id(), Some("mem-9"));
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_get_memory_parses_flat_string_memory() {
+        let body = r#"{"status":"ok","memory":"exact content","extra":1}"#;
+        let (url, handle) = spawn_single_json(200, body.to_string()).await;
+        let client = XavierClient::new(url, "test-token".into()).unwrap();
+
+        let resp = client.get_memory("mem-1").await.unwrap();
+        assert_eq!(resp.status, "ok");
+        assert_eq!(resp.content(), Some("exact content"));
+        assert_eq!(resp.id(), None);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_get_memory_non_2xx_returns_clear_error() {
+        for (status, expected) in [(404u16, "404"), (500u16, "500")] {
+            let body = r#"{"status":"error","message":"Memory not found"}"#;
+            let (url, handle) = spawn_single_json(status, body.to_string()).await;
+            let client = XavierClient::new(url, "test-token".into()).unwrap();
+
+            let err = client.get_memory("mem-404").await.unwrap_err().to_string();
+            assert!(err.contains("get_memory"), "unexpected error: {err}");
+            assert!(err.contains(expected), "unexpected error: {err}");
+            handle.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_get_memory_invalid_json_and_empty_id_are_errors() {
+        let (url, handle) = spawn_single_json(200, "not json".to_string()).await;
+        let client = XavierClient::new(url, "test-token".into()).unwrap();
+
+        let err = client.get_memory("mem-bad").await.unwrap_err().to_string();
+        assert!(err.contains("get_memory"), "unexpected error: {err}");
+
+        let empty_err = client.get_memory("  ").await.unwrap_err().to_string();
+        assert!(empty_err.contains("must not be empty"));
+        handle.abort();
     }
 }
