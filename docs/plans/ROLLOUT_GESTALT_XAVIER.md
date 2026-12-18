@@ -4,7 +4,7 @@
 - **Entorno:** Windows host + Debian WSL2 (usuario `belal`), repo en `/mnt/e/proyectosSWAL/apps/gestalt`
 - **Gestalt:** tag `v1.0.0`, `main` en `63d1aec` (F07 en PR #743 + dependencias PR #744 mergeado)
 - **Xavier:** `0.2.30` (HTTP en `:8006`, embeddings vía Ollama `:11434` con `nomic-embed-text`)
-- **PRs relacionadas:** #744 (dependencias), #745 (fix del deploy kit), #746 (este plan), #748 (sink batch asíncrono + auth del colector) y #749 (tests de regresión); #744–#748 mergeados en `main`, #749 en revisión/merge. Todo cambio va en rama + PR, sin force-push.
+- **PRs relacionadas:** #744–#750 (F07 deploy/plan/tests), #751–#757 (F08 captura SQLite T3/OpenCode, recibos durables, verificación Xavier, wiring bus/monitor y perfil Windows), #758–#762 (fixes de integración en vivo). Todo cambio va en rama + PR, sin force-push.
 
 ## 1. Objetivo y criterios de aceptación
 
@@ -446,6 +446,80 @@ Revisión crítica del rollout tras la primera validación; ajustes aplicados y 
 6. **Tests adicionales (baja):** además de PR #749, cubrir end-to-end el bus con `GESTALT_BUS_TOKEN` real y el replay de eventos retenidos.
 7. **Persistencia (baja):** validar un reinicio real de Windows con los VBS de Startup; opcionalmente migrar a Tarea Programada.
 8. **Documentación (baja):** `docs/STATE.md`/`docs/ROADMAP.md` siguen con drift (versión/F01-only/Orca); actualizar en PR aparte.
+
+## 14. Fase F08 — Captura T3 Code/OpenCode y monitor (2026-12-18)
+
+**Estado:** implementada, desplegada en local y verificada en vivo (colector Windows + bus WSL + Xavier).
+
+### Arquitectura y PRs
+
+| Capacidad | PR(s) | Implementación |
+|---|---|---|
+| Estado durable del colector | #751 | `gestalt-state/src/shadow_store.rs`: `ShadowStore` (sources, cursors, seen, aggregates, outbox, receipts, `xavier_deliveries`) sobre `StateDb`; límite cursor 1 MiB (#762). |
+| Fuente OpenCode + privacidad/agregación | #752 | `gestalt-router/src/shadow/{mod,opencode,privacy,aggregate,sqlite_reader}.rs`: SQLite `READ_ONLY` + WAL, bootstrap `active_only`, cursores keyset, resúmenes por plantilla sin prompts/argumentos/resultados, seudónimos HMAC, `event_id` determinista, `session_activity` consolidado. |
+| Proyecciones T3 + correlación | #755, #759 | `shadow/t3.rs` y `correlator.rs`: runs/threads/proveedor, `nativeThreadRef.nativeId`→OpenCode, timestamps TEXT ISO‑8601 UTC (`unixepoch`), exclusión de `provider=opencode` para no duplicar. |
+| Recibos durables de ingreso | #754 | `POST /api/events/batch` devuelve `receipts[]` y deduplica por `metadata.event_id` de forma durable (`shadow_receipts`); eventos legacy con `dedup_key` no se tratan como F08 (#761). |
+| Entrega verificada Xavier | #753, #756, #760 | `XavierClient::get_memory`, `deliver_event_verified` (POST + GET por id + comparación exacta; cuota sospechosa→retry), y un único `xavier_delivery_worker` que reclama pendientes al arrancar y periódicamente los rezagados/retry. |
+| Perfil Windows + deploy | #757 | `gestalt observe collect --profile windows-sqlite [--once] [--state-db PATH]`, `[sqlite]` en `collectors.toml`, ejemplo config, `scripts/install-shadow-windows.ps1` (tarea `GestaltShadowCollector` AtLogOn). |
+| Observabilidad | #756 | API protegida `GET /api/observe/status`, `/api/observe/sessions?active_within_secs=900`, `/api/observe/delivery/{event_id}`; tarjeta en dashboard; `gestalt observe --status` incluye sección `sqlite`. |
+| Fixes de integración en vivo | #758, #761, #762 | `task_api::serve_with_shutdown` inicializa `ShadowStore`; solo `metadata.event_id` identifica F08; cursores grandes (T3 ~17 KB) aceptados hasta 1 MiB. |
+
+### Despliegue local verificado
+
+1. **Binario Windows nativo** (el host no tiene `link.exe` MSVC; se usa el target GNU ya instalado en WSL):
+   ```bash
+   wsl -e bash -lc 'cd /mnt/e/proyectosSWAL/apps/gestalt && cargo build --release --target x86_64-pc-windows-gnu -p gestalt_cli --bin gestalt_cli'
+   ```
+   Instalado en `%LOCALAPPDATA%\gestalt\bin\gestalt.exe` (también válido copiar `target\release\gestalt_cli.exe` si se compila con Visual Studio Build Tools C++).
+2. **Config local** `.gestalt/collectors.toml` (ignorada por git): sección `[sqlite]` con `profile = "windows-sqlite"`, `bootstrap = "active_only"`, y sources:
+   - `opencode` / `opencode_v2` → `~/.local/share/opencode/opencode.db`
+   - `t3` / `t3_projection_v2` → `~/.t3/userdata/statev2.sqlite`
+   El ejemplo completo está en `.gestalt/collectors.toml.example`; las fuentes legacy (`[[sources]]`) siguen intactas.
+3. **Tarea programada de usuario:**
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File E:\proyectosSWAL\apps\gestalt\scripts\install-shadow-windows.ps1 `
+     -BinaryPath "$env:LOCALAPPDATA\gestalt\bin\gestalt.exe" -RepoRoot E:\proyectosSWAL\apps\gestalt
+   Start-ScheduledTask -TaskName GestaltShadowCollector
+   ```
+   Log: `%LOCALAPPDATA%\gestalt\logs\shadow-collector.log`; no guarda secretos en argumentos.
+4. **Bus WSL:** el wrapper `~/.local/bin/gestalt` carga `~/.config/gestalt/xavier.env` y resuelve `XAVIER_URL`; `gestalt-bus.service` y `gestalt-observe.service` activos. El worker de Xavier arranca en `task_api::serve_with_shutdown` cuando hay `sink` y `ShadowStore`.
+5. **Keepalive WSL:** ejecutar `C:\Users\belal\bin\start-gestalt-wsl.ps1` (o el VBS de Startup) antes de operar; sin `sleep infinity` la distro puede apagarse entre comandos y el bus se reinicia. El worker ahora recupera `xavier_deliveries` pendientes al arrancar.
+
+### Comandos de monitorización y verificación
+
+```powershell
+# Una pasada del colector (sin dejarlo en background)
+& "$env:LOCALAPPDATA\gestalt\bin\gestalt.exe" observe collect --profile windows-sqlite --once
+
+# Estado del bus + shadow/Xavier (protegido por bus-security; loopback permitido sin token)
+Invoke-RestMethod http://127.0.0.1:8081/api/observe/status | ConvertTo-Json -Depth 6
+Invoke-RestMethod 'http://127.0.0.1:8081/api/observe/sessions?active_within_secs=900' | ConvertTo-Json -Depth 6
+Invoke-RestMethod http://127.0.0.1:8081/api/observe/delivery/<event_id> | ConvertTo-Json -Depth 6
+```
+
+```bash
+# Estado local (cursor/outbox) y estado WSL
+cd /mnt/e/proyectosSWAL/apps/gestalt
+gestalt observe --status
+systemctl --user status gestalt-bus gestalt-observe --no-pager
+journalctl --user -u gestalt-bus -u gestalt-observe -f
+```
+
+### Instantánea verificada (2026-12-18)
+
+- `gestalt_cli.exe observe collect --profile windows-sqlite --once` → `sources=2 events=22 enqueued=22 delivered=22 pending=0 warnings=0`; posteriores ciclos automáticos sin warnings.
+- Store local Windows (`~/.gestalt/shadow-collector.db`): `shadow_sources=2` activas (`opencode:v1`, `t3:v1`), **cursores persistidos** (`opencode` ~1–3 KB, `t3` ~16.8 KB; fijado #762), `shadow_outbox` todo `acked` (opencode 91 + t3 22 = 113), `shadow_seen=113`.
+- Store central WSL (`~/.gestalt/state.db`): snapshot `timeline=577`, `shadow_receipts=116`, `xavier_deliveries`: **116 `verified`**, `pending=0`, `retry=0`.
+- `/api/observe/sessions?active_within_secs=900`: **5 sesiones activas** (`shadow-opencode`, `shadow-codex`, `shadow-antigravity`), todas con `xavier_states.verified>0`; la sesión Gestalt activa se recupera por alias `oc_a8dcba5dc9f5c739`.
+- `GET /v1/memories/{remote_id}` de Xavier confirmó contenido `[session_resumed] shadow-opencode …` y `status=ok`; la búsqueda híbrida puede tardar en indexar pero la verificación exacta es la fuente de verdad.
+- Fix en vivo #761: el colector legacy Codex/Claude emite `metadata.dedup_key`; antes se confundía con `event_id` F08 y enrutaba 134 eventos legacy al worker verificado. Ahora solo `metadata.event_id` identifica F08; los legacy mantienen sink y dedup históricos.
+- Fix en vivo #758: el servidor de producción (`task_api.rs`) construía `BusState` con `shadow_store: None`; ahora crea `ShadowStore` fail-open. #760 añadió el worker de recuperación (verificado: 13 pendientes pasaron a `verified` tras reiniciar el bus).
+
+### Operación y rollback F08
+
+- Para actualizar binario Windows: recompilar (ver arriba), detener la tarea (`Stop-ScheduledTask -TaskName GestaltShadowCollector`), matar `gestalt.exe` si quedó vivo, copiar el exe y `Start-ScheduledTask`.
+- La tarea `GestaltShadowCollector` solo se registra/arranca; `scripts/install-shadow-windows.ps1 -Uninstall` la elimina.
+- Rollback F08: deshabilitar `[sqlite]` en `.gestalt/collectors.toml` (o `Stop-ScheduledTask`+`Uninstall`), retirar `[sqlite]` si se desea; el bus y Xavier legacy siguen funcionando. Para borrar estado local Windows: detener colector y borrar `%USERPROFILE%\.gestalt\shadow-collector.db*`; el estado central mantiene timeline/history.
 
 ## Apéndice A — `~/.local/bin/xavier` (shim CLI para Xavier 0.2.30)
 
