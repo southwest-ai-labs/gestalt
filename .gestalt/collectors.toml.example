@@ -34,3 +34,44 @@ name = "antigravity"
 root_dir = "~/.antigravity/sessions"
 extensions = ["jsonl", "log"]
 enabled = true
+
+# Perfil SQLite nativo (F08-07): `gestalt observe collect --profile windows-sqlite`
+# Lee SOLO las bases SQLite de OpenCode/T3 en modo read-only y entrega al bus
+# mediante cursor durable + outbox local (~/.gestalt/shadow-collector.db).
+[sqlite]
+enabled = true
+profile = "windows-sqlite"
+bootstrap = "active_only"
+active_within_secs = 900
+overlap_secs = 120
+max_rows_per_poll = 500
+busy_timeout_ms = 150
+
+[sqlite.privacy]
+# Ningún flag captura contenido; el source SQLite solo lee estado/modelo.
+capture_content = false
+capture_titles = false
+capture_paths = false
+capture_tool_args = false
+capture_tool_results = false
+capture_errors = false
+capture_reasoning = false
+pseudonym_salt_env = "GESTALT_SHADOW_PSEUDONYM_SALT"
+
+[sqlite.delivery]
+batch_size = 32
+activity_window_secs = 60
+xavier_summary_interval_secs = 300
+xavier_budget_per_hour = 120
+
+[[sqlite.sources]]
+name = "opencode"
+adapter = "opencode_v2"
+path = "~/.local/share/opencode/opencode.db"
+enabled = true
+
+[[sqlite.sources]]
+name = "t3"
+adapter = "t3_projection_v2"
+path = "~/.t3/userdata/statev2.sqlite"
+enabled = true

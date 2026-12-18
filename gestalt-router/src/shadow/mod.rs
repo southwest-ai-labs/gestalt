@@ -255,6 +255,9 @@ pub struct ShadowEvent {
 
 impl ShadowEvent {
     /// Converts this event into a canonical bus event without inventing `run_id`.
+    ///
+    /// The deterministic `event_id` is always mirrored into
+    /// `metadata.event_id` so the bus can enforce durable idempotency.
     pub fn to_bus_event(&self) -> gestalt_ws::BusEvent {
         let mut ev = gestalt_ws::BusEvent::new(
             self.agent.clone(),
@@ -264,8 +267,49 @@ impl ShadowEvent {
         ev.run_id = None;
         ev.project = Some(self.project.clone());
         ev.state = Some(self.state.clone());
-        ev.metadata = self.metadata.clone();
+        let mut metadata = self.metadata.clone();
+        match &mut metadata {
+            serde_json::Value::Object(map) => {
+                map.insert(
+                    "event_id".to_string(),
+                    serde_json::Value::String(self.event_id.clone()),
+                );
+            },
+            _ => {
+                metadata = serde_json::json!({ "event_id": self.event_id.clone() });
+            },
+        }
+        ev.metadata = metadata;
         ev.ts = self.ts.clone();
         ev
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn to_bus_event_mirrors_event_id_into_metadata() {
+        let event = ShadowEvent {
+            event_id: "evt_test_123".to_string(),
+            agent: "shadow-opencode".to_string(),
+            event_type: "session_started".to_string(),
+            project: "default".to_string(),
+            state: "Running".to_string(),
+            summary: "session started".to_string(),
+            metadata: serde_json::json!({"schema_version": 2, "session_alias": "oc_abc"}),
+            ts: "2026-01-01T00:00:00.000Z".to_string(),
+        };
+        let bus = event.to_bus_event();
+        assert_eq!(
+            bus.metadata.get("event_id").and_then(|v| v.as_str()),
+            Some("evt_test_123")
+        );
+        assert_eq!(
+            bus.metadata.get("session_alias"),
+            Some(&serde_json::json!("oc_abc"))
+        );
+        assert_eq!(bus.run_id, None);
     }
 }
