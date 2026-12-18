@@ -23,6 +23,61 @@ pub const DEDUP_WINDOW_SECS: i64 = 300;
 /// Re-export the canonical `BusEvent` from `gestalt-ws`.
 pub use gestalt_ws::BusEvent;
 
+/// Maximum accepted length (bytes) of a durable shadow event identifier.
+pub const SHADOW_EVENT_ID_MAX_LEN: usize = 128;
+
+/// Extract the durable shadow event identifier from a bus event's metadata.
+///
+/// Reads `metadata["event_id"]`; falls back to `metadata["dedup_key"]` only
+/// when `event_id` is absent or `null`. The value must be a non-empty string
+/// of at most [`SHADOW_EVENT_ID_MAX_LEN`] bytes using only safe characters
+/// `[A-Za-z0-9._:-]`. Any other value returns `None`, which keeps the legacy
+/// timeline dedup behavior for that event.
+pub fn extract_shadow_event_id(ev: &BusEvent) -> Option<String> {
+    let map = ev.metadata.as_object()?;
+    let candidate = match map.get("event_id") {
+        Some(serde_json::Value::String(s)) => s,
+        Some(serde_json::Value::Null) | None => match map.get("dedup_key") {
+            Some(serde_json::Value::String(s)) => s,
+            _ => return None,
+        },
+        Some(_) => return None,
+    };
+    validate_shadow_event_id(candidate).map(str::to_string)
+}
+
+fn validate_shadow_event_id(value: &str) -> Option<&str> {
+    if value.is_empty() || value.len() > SHADOW_EVENT_ID_MAX_LEN {
+        return None;
+    }
+    if !value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+    {
+        return None;
+    }
+    Some(value)
+}
+
+/// Dedup hash used for batch persistence.
+///
+/// Events carrying a valid shadow `event_id` fold that id into the semantic
+/// hash so two collector atoms with identical summaries never collide, while
+/// legacy events keep the exact historical hash.
+fn batch_dedup_hash(ev: &BusEvent, shadow_event_id: Option<&str>) -> String {
+    match shadow_event_id {
+        Some(event_id) => {
+            use sha2::{Digest, Sha256};
+            let mut hasher = Sha256::new();
+            hasher.update(ev.dedup_hash().as_bytes());
+            hasher.update([0u8]);
+            hasher.update(event_id.as_bytes());
+            format!("{:x}", hasher.finalize())
+        }
+        None => ev.dedup_hash(),
+    }
+}
+
 /// Persist a bus event durably in the StateDb timeline.
 ///
 /// This is step 1 of the P0 flow — durable storage that survives a Xavier
@@ -164,7 +219,12 @@ pub async fn handle_events_batch(
         .iter()
         .map(|ev| {
             let payload = serde_json::to_string(ev).map_err(|e| e.to_string())?;
-            Ok((ev.timeline_run_id(), payload, ev.dedup_hash()))
+            let shadow_id = extract_shadow_event_id(ev);
+            Ok((
+                ev.timeline_run_id(),
+                payload,
+                batch_dedup_hash(ev, shadow_id.as_deref()),
+            ))
         })
         .collect::<Result<Vec<_>, String>>()?;
 
@@ -312,6 +372,79 @@ mod tests {
         // Identical push within the window is skipped.
         let second = handle_event(&db, &ev, None).await.unwrap();
         assert!(second.is_none(), "duplicate push is deduplicated");
+    }
+
+    #[test]
+    fn extract_shadow_event_id_prefers_event_id_and_validates() {
+        let ev = BusEvent::new("a", "run_finished", "s")
+            .with_metadata(serde_json::json!({"event_id": "evt-1", "dedup_key": "key-1"}));
+        assert_eq!(extract_shadow_event_id(&ev).as_deref(), Some("evt-1"));
+
+        // Fallback to dedup_key when event_id is absent/null.
+        let fallback = BusEvent::new("a", "run_finished", "s")
+            .with_metadata(serde_json::json!({"dedup_key": "key-1"}));
+        assert_eq!(extract_shadow_event_id(&fallback).as_deref(), Some("key-1"));
+        let null_fallback = BusEvent::new("a", "run_finished", "s")
+            .with_metadata(serde_json::json!({"event_id": null, "dedup_key": "key-2"}));
+        assert_eq!(
+            extract_shadow_event_id(&null_fallback).as_deref(),
+            Some("key-2")
+        );
+
+        // Allowed safe charset includes . _ : -
+        let safe = BusEvent::new("a", "run_finished", "s")
+            .with_metadata(serde_json::json!({"event_id": "Sess_1:a.b-c"}));
+        assert_eq!(
+            extract_shadow_event_id(&safe).as_deref(),
+            Some("Sess_1:a.b-c")
+        );
+
+        // Absent metadata / non-object metadata / invalid values.
+        assert_eq!(
+            extract_shadow_event_id(&BusEvent::new("a", "run_finished", "s")),
+            None
+        );
+        for bad in [
+            serde_json::json!({"event_id": ""}),
+            serde_json::json!({"event_id": "bad id"}),
+            serde_json::json!({"event_id": "bad/id"}),
+            serde_json::json!({"event_id": 42}),
+            serde_json::json!({"event_id": "a".repeat(SHADOW_EVENT_ID_MAX_LEN + 1)}),
+        ] {
+            let bad_ev = BusEvent::new("a", "run_finished", "s").with_metadata(bad.clone());
+            assert_eq!(
+                extract_shadow_event_id(&bad_ev),
+                None,
+                "should reject {bad}"
+            );
+        }
+        let max_len = BusEvent::new("a", "run_finished", "s")
+            .with_metadata(serde_json::json!({"event_id": "a".repeat(SHADOW_EVENT_ID_MAX_LEN)}));
+        assert!(extract_shadow_event_id(&max_len).is_some());
+    }
+
+    #[tokio::test]
+    async fn handle_events_batch_distinguishes_shadow_event_ids_with_same_summary() {
+        let db = Arc::new(
+            StateDb::open(std::env::temp_dir().join(format!(
+                "gestalt-batch-shadow-ids-{}.db",
+                uuid::Uuid::new_v4()
+            )))
+            .unwrap(),
+        );
+        let events = vec![
+            BusEvent::new("claude-code", "run_finished", "same summary")
+                .with_run_id("r1")
+                .with_metadata(serde_json::json!({"event_id": "evt-a"})),
+            BusEvent::new("claude-code", "run_finished", "same summary")
+                .with_run_id("r1")
+                .with_metadata(serde_json::json!({"event_id": "evt-b"})),
+        ];
+        let seqs = handle_events_batch(&db, &events, None).await.unwrap();
+        assert_eq!(seqs.len(), 2);
+        assert!(seqs.iter().all(Option::is_some));
+        assert_ne!(seqs[0], seqs[1]);
+        assert_eq!(db.event_count().unwrap(), 2);
     }
 
     #[tokio::test]

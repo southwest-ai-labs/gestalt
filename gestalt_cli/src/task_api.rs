@@ -200,6 +200,7 @@ pub async fn serve_with_shutdown(
     let bus_state = crate::bus::BusState {
         db: db.clone(),
         sink,
+        shadow_store: None,
     };
 
     let cancel_token = CancellationToken::new();

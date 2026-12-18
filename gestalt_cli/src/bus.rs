@@ -29,11 +29,11 @@ use axum::{
     Json, Router,
 };
 use gestalt_router::{
-    event_bus::{handle_event, handle_events_batch, BusEvent},
+    event_bus::{extract_shadow_event_id, handle_event, handle_events_batch, BusEvent},
     health::{HealthCache, HealthReport, HealthStatus},
     xavier_sink::XavierEventSink,
 };
-use gestalt_state::StateDb;
+use gestalt_state::{ShadowStore, StateDb};
 use serde::Deserialize;
 use std::sync::{Arc, OnceLock};
 use subtle::ConstantTimeEq;
@@ -132,7 +132,7 @@ pub async fn auth_middleware(mut req: Request, next: Next) -> axum::response::Re
         match bus_security().authorize(expected.as_deref(), presented.as_deref()) {
             AuthOutcome::Allowed => {
                 req.extensions_mut().insert(Authenticated);
-            },
+            }
             outcome => {
                 let message = if outcome == AuthOutcome::MisconfiguredMissingToken {
                     "Bus token required but not configured"
@@ -144,7 +144,7 @@ pub async fn auth_middleware(mut req: Request, next: Next) -> axum::response::Re
                     Json(serde_json::json!({"error": "Unauthorized", "message": message})),
                 )
                     .into_response();
-            },
+            }
         }
     }
 
@@ -162,6 +162,8 @@ fn provider_health_cache() -> &'static Arc<HealthCache> {
 pub struct BusState {
     pub db: Arc<StateDb>,
     pub sink: Option<Arc<XavierEventSink>>,
+    /// Durable shadow store backing idempotent batch receipts (F08-05).
+    pub shadow_store: Option<ShadowStore>,
 }
 
 /// Build the axum router for the event bus.
@@ -225,7 +227,7 @@ pub async fn handle_event_http(
                 "deduped": true,
                 "ts": ev.ts,
             })))
-        },
+        }
     }
 }
 
@@ -233,21 +235,228 @@ static BATCH_PERSIST_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::
 const MAINTENANCE_EVERY_N_EVENTS: u64 = 1000;
 const DEFAULT_MAX_TIMELINE_ROWS: usize = 50_000;
 
+/// Serializes batch receipt bookkeeping inside this process so a receipt
+/// check + timeline persist + receipt insert cannot interleave with another
+/// batch request handled by the same bus instance.
+static BATCH_RECEIPT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Per-event outcome returned by `POST /api/events/batch`.
+///
+/// - Newly persisted event: `{"accepted":true,"duplicate":false,"seq":N}`.
+/// - Idempotent replay / duplicate receipt: `{"accepted":false,"duplicate":true,"seq":N}`
+///   with `seqs[i]` also set to the existing timeline sequence (documented
+///   choice; no new timeline row is written and the event is not re-streamed).
+/// - Legacy hash-deduped event without durable receipt: `{"accepted":false,"duplicate":true,"seq":null}`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+struct BatchEventReceipt {
+    accepted: bool,
+    duplicate: bool,
+    seq: Option<i64>,
+}
+
+fn receipt_source(ev: &BusEvent) -> &str {
+    ev.metadata
+        .get("source")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let agent = ev.agent.trim();
+            if agent.is_empty() {
+                None
+            } else {
+                Some(agent)
+            }
+        })
+        .unwrap_or("bus")
+}
+
 /// `POST /api/events/batch` — accept a batch of BusEvents and persist them in a single
 /// SQLite `BEGIN IMMEDIATE` transaction (F07), with periodic passive WAL checkpoint + retention.
+///
+/// F08-05: when a durable [`ShadowStore`] is configured, events carrying a
+/// valid shadow `event_id` in metadata get durable receipts. Replays with an
+/// existing receipt never touch the timeline, even across restarts or after
+/// the 300s hash-dedup window. Legacy events keep the previous behavior.
 pub async fn handle_events_batch_http(
     State(state): State<BusState>,
     Json(events): Json<Vec<BusEvent>>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-    let seqs = handle_events_batch(&state.db, &events, state.sink.clone())
+    let _receipt_guard = BATCH_RECEIPT_LOCK.lock().await;
+
+    let event_count = events.len();
+    let event_ids: Vec<Option<String>> = events.iter().map(extract_shadow_event_id).collect();
+    let mut seqs: Vec<Option<i64>> = vec![None; event_count];
+    let mut receipts: Vec<Option<BatchEventReceipt>> = vec![None; event_count];
+    let mut pending_indices: Vec<usize> = Vec::with_capacity(event_count);
+
+    // Pre-check durable receipts: already-accepted ids skip timeline persistence.
+    for (i, _ev) in events.iter().enumerate() {
+        let shadow_id = event_ids[i].as_deref();
+        if let (Some(store), Some(event_id)) = (state.shadow_store.as_ref(), shadow_id) {
+            match store.get_receipt(event_id) {
+                Ok(Some(existing)) => {
+                    seqs[i] = Some(existing.timeline_seq);
+                    receipts[i] = Some(BatchEventReceipt {
+                        accepted: false,
+                        duplicate: true,
+                        seq: Some(existing.timeline_seq),
+                    });
+                    continue;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    warn!(
+                        event_id = %event_id,
+                        error = %e,
+                        "failed to read durable bus receipt; falling back to timeline dedup"
+                    );
+                }
+            }
+        }
+        pending_indices.push(i);
+    }
+
+    let pending_events: Vec<BusEvent> =
+        pending_indices.iter().map(|&i| events[i].clone()).collect();
+    let persisted = handle_events_batch(&state.db, &pending_events, state.sink.clone())
         .await
         .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
+    for (&i, seq) in pending_indices.iter().zip(persisted) {
+        seqs[i] = seq;
+    }
+
+    // Record receipts for pending events and derive per-position outcomes.
+    for (i, ev) in events.iter().enumerate() {
+        if receipts[i].is_some() {
+            continue;
+        }
+        let shadow_id = event_ids[i].as_deref();
+        match (state.shadow_store.as_ref(), shadow_id) {
+            (Some(store), Some(event_id)) => {
+                if let Some(seq) = seqs[i] {
+                    match store.insert_receipt(
+                        event_id,
+                        receipt_source(ev),
+                        seq,
+                        chrono::Utc::now(),
+                    ) {
+                        Ok(true) => {
+                            receipts[i] = Some(BatchEventReceipt {
+                                accepted: true,
+                                duplicate: false,
+                                seq: Some(seq),
+                            });
+                        }
+                        Ok(false) => {
+                            // Receipt appeared concurrently; prefer the durable
+                            // receipt's sequence and report a duplicate.
+                            match store.get_receipt(event_id) {
+                                Ok(Some(existing)) => {
+                                    seqs[i] = Some(existing.timeline_seq);
+                                    receipts[i] = Some(BatchEventReceipt {
+                                        accepted: false,
+                                        duplicate: true,
+                                        seq: Some(existing.timeline_seq),
+                                    });
+                                }
+                                Ok(None) => {
+                                    receipts[i] = Some(BatchEventReceipt {
+                                        accepted: true,
+                                        duplicate: false,
+                                        seq: Some(seq),
+                                    });
+                                }
+                                Err(e) => {
+                                    warn!(
+                                        event_id = %event_id,
+                                        error = %e,
+                                        "failed to re-read durable bus receipt after conflict"
+                                    );
+                                    receipts[i] = Some(BatchEventReceipt {
+                                        accepted: true,
+                                        duplicate: false,
+                                        seq: Some(seq),
+                                    });
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            warn!(
+                                event_id = %event_id,
+                                error = %e,
+                                "failed to persist durable bus receipt; event remains in timeline"
+                            );
+                            receipts[i] = Some(BatchEventReceipt {
+                                accepted: true,
+                                duplicate: false,
+                                seq: Some(seq),
+                            });
+                        }
+                    }
+                } else {
+                    // Internal hash dedup yielded no seq; if a receipt exists
+                    // after the transaction, reuse its timeline sequence.
+                    match store.get_receipt(event_id) {
+                        Ok(Some(existing)) => {
+                            seqs[i] = Some(existing.timeline_seq);
+                            receipts[i] = Some(BatchEventReceipt {
+                                accepted: false,
+                                duplicate: true,
+                                seq: Some(existing.timeline_seq),
+                            });
+                        }
+                        Ok(None) => {
+                            receipts[i] = Some(BatchEventReceipt {
+                                accepted: false,
+                                duplicate: true,
+                                seq: None,
+                            });
+                        }
+                        Err(e) => {
+                            warn!(
+                                event_id = %event_id,
+                                error = %e,
+                                "failed to check durable bus receipt after internal dedup"
+                            );
+                            receipts[i] = Some(BatchEventReceipt {
+                                accepted: false,
+                                duplicate: true,
+                                seq: None,
+                            });
+                        }
+                    }
+                }
+            }
+            _ => {
+                let seq = seqs[i];
+                receipts[i] = Some(BatchEventReceipt {
+                    accepted: seq.is_some(),
+                    duplicate: seq.is_none(),
+                    seq,
+                });
+            }
+        }
+    }
+
+    let receipts: Vec<BatchEventReceipt> = receipts
+        .into_iter()
+        .map(|r| {
+            r.unwrap_or(BatchEventReceipt {
+                accepted: false,
+                duplicate: true,
+                seq: None,
+            })
+        })
+        .collect();
+
     let mut accepted = 0usize;
     let mut deduped = 0usize;
-    for (ev, seq) in events.iter().zip(seqs.iter()) {
-        if seq.is_some() {
+    for (i, receipt) in receipts.iter().enumerate() {
+        if receipt.accepted {
             accepted += 1;
+            let ev = &events[i];
             let ev_ws = gestalt_router::ws::gestalt_ws::BusEvent {
                 agent: ev.agent.clone(),
                 event_type: ev.event_type.clone(),
@@ -280,6 +489,7 @@ pub async fn handle_events_batch_http(
         "accepted": accepted,
         "deduped": deduped,
         "seqs": seqs,
+        "receipts": receipts,
     })))
 }
 
@@ -430,6 +640,18 @@ pub async fn serve(
 
     let db = Arc::new(StateDb::open(&state_db_path)?);
 
+    // Durable shadow store for F08 batch receipts (additive tables, fail-open).
+    let shadow_store = match ShadowStore::new((*db).clone()) {
+        Ok(store) => Some(store),
+        Err(e) => {
+            warn!(
+                error = %e,
+                "failed to initialize shadow store; durable batch receipts disabled"
+            );
+            None
+        }
+    };
+
     // Xavier sink only when a token is configured (never panic).
     let sink = std::env::var("XAVIER_TOKEN")
         .ok()
@@ -446,7 +668,11 @@ pub async fn serve(
         warn!("XAVIER_TOKEN not set — bus running WITHOUT Xavier streaming");
     }
 
-    let app = build_router(BusState { db, sink });
+    let app = build_router(BusState {
+        db,
+        sink,
+        shadow_store,
+    });
     let addr = format!("{}:{}", host, port);
 
     info!("Gestalt Event Bus listening on http://{addr}");
