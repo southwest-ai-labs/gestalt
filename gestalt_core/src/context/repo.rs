@@ -76,7 +76,7 @@ fn get_current_branch(repo: &Repository) -> Option<String> {
     match repo.head() {
         Ok(head) => {
             if head.is_branch() {
-                head.shorthand().map(|s| s.to_string())
+                head.shorthand().ok().map(|s| s.to_string())
             } else {
                 head.target()
                     .map(|oid| format!("(detached at {})", &oid.to_string()[..7]))
@@ -87,6 +87,8 @@ fn get_current_branch(repo: &Repository) -> Option<String> {
             // We can try to get the symbolic reference HEAD points to.
             repo.find_reference("HEAD").ok().and_then(|refs| {
                 refs.symbolic_target()
+                    .ok()
+                    .flatten()
                     .map(|s| s.strip_prefix("refs/heads/").unwrap_or(s).to_string())
             })
         },
