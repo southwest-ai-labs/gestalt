@@ -21,7 +21,11 @@ use tower_service::Service;
 async fn test_admin_status_endpoint() {
     let tmp_db = tempfile::NamedTempFile::new().unwrap();
     let db = Arc::new(StateDb::open(tmp_db.path()).unwrap());
-    let state = bus::BusState { db, sink: None };
+    let state = bus::BusState {
+        db,
+        sink: None,
+        shadow_store: None,
+    };
 
     let mut app = task_api::router().with_state(state);
 

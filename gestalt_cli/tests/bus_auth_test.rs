@@ -34,7 +34,11 @@ async fn test_api_event_unauthorized_when_token_set() {
     );
 
     let db = Arc::new(StateDb::open(":memory:").unwrap());
-    let app = build_router(BusState { db, sink: None });
+    let app = build_router(BusState {
+        db,
+        sink: None,
+        shadow_store: None,
+    });
 
     let body = serde_json::json!({
         "agent": "test-agent",
@@ -62,7 +66,11 @@ async fn test_api_event_authorized_with_valid_bearer_token() {
     std::env::set_var("GESTALT_API_TOKEN", token);
 
     let db = Arc::new(StateDb::open(":memory:").unwrap());
-    let app = build_router(BusState { db, sink: None });
+    let app = build_router(BusState {
+        db,
+        sink: None,
+        shadow_store: None,
+    });
 
     let body = serde_json::json!({
         "agent": "test-agent",
@@ -93,7 +101,11 @@ async fn test_healthz_endpoint_remains_unauthenticated() {
     );
 
     let db = Arc::new(StateDb::open(":memory:").unwrap());
-    let app = build_router(BusState { db, sink: None });
+    let app = build_router(BusState {
+        db,
+        sink: None,
+        shadow_store: None,
+    });
 
     let req = Request::builder()
         .method("GET")
@@ -114,7 +126,11 @@ async fn test_payload_limit_mitigates_exhaustion() {
     std::env::set_var("GESTALT_API_TOKEN", token);
 
     let db = Arc::new(StateDb::open(":memory:").unwrap());
-    let app = build_router(BusState { db, sink: None });
+    let app = build_router(BusState {
+        db,
+        sink: None,
+        shadow_store: None,
+    });
 
     // Payload strictly exceeding 2 MiB (2 * 1024 * 1024 + 10 bytes)
     let oversized = vec![b'a'; (2 * 1024 * 1024) + 10];
