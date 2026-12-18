@@ -1,10 +1,10 @@
 # Plan de Puesta en Marcha — Gestalt v1.0.0 (F07) + Xavier 0.2.30
 
-- **Estado:** verificado en local (2026-12-17)
+- **Estado:** verificado en local (2026-12-18)
 - **Entorno:** Windows host + Debian WSL2 (usuario `belal`), repo en `/mnt/e/proyectosSWAL/apps/gestalt`
-- **Gestalt:** tag `v1.0.0`, `main` en `16820f2` (F07 mergeado en PR #743)
+- **Gestalt:** tag `v1.0.0`, `main` en `63d1aec` (F07 en PR #743 + dependencias PR #744 mergeado)
 - **Xavier:** `0.2.30` (HTTP en `:8006`, embeddings vía Ollama `:11434` con `nomic-embed-text`)
-- **PRs relacionadas:** #745 (fix del deploy kit), #744 (dependencias, abierto). Todo cambio va en rama + PR, sin force-push.
+- **PRs relacionadas:** #745 (fix del deploy kit), #746 (este plan), #748 (sink batch asíncrono + auth del colector); #744 ya mergeado. Todo cambio va en rama + PR, sin force-push.
 
 ## 1. Objetivo y criterios de aceptación
 
@@ -238,7 +238,7 @@ PY
 
 Comprobar fuentes: `cd /mnt/e/proyectosSWAL/apps/gestalt && gestalt observe --status`.
 
-**Autenticación del bus:** el `gestalt observe collect` actual no envía cabecera de token. No definir `GESTALT_BUS_TOKEN` mientras el bus siga en loopback con `bus-security.toml` permisivo; si se define, el colector recibe `401`, avanza bookmarks y pierde eventos. Mantener `127.0.0.1` y sin token temporalmente, o parchear el colector antes de habilitarlo.
+**Autenticación del bus:** el build base no enviaba cabecera de token; PR #748 añade `Authorization: Bearer` al colector leyendo `GESTALT_BUS_TOKEN` (o el legacy `GESTALT_API_TOKEN`). En local se mantiene el bus en `127.0.0.1` sin token (`bus-security.toml` permite loopback). Para endurecer: definir el mismo `GESTALT_BUS_TOKEN` (>=32 chars) en el entorno del bus y del colector (p. ej. en `xavier.env`, que ambos wrappers cargan), reiniciar ambos servicios y verificar dashboard/CLI. No hacerlo con builds previos a #748: el colector recibiría `401`, avanzaría bookmarks y perdería eventos. Si se configura un `token_env_var` personalizado en `bus-security.toml`, el colector solo lee los nombres estándar.
 
 ## 7. Fase 4 — Servicios systemd de usuario
 
@@ -349,7 +349,7 @@ curl -s -H "X-Xavier-Token: $XAVIER_TOKEN" -H 'Content-Type: application/json' \
   "http://$GW:8006/v1/memories/search" | python3 -c 'import sys,json; d=json.load(sys.stdin); print("count", d.get("count"))'
 ```
 
-**Instantánea verificada (2026-12-17):** ambos servicios `active`; `gestalt doctor` → `Healthy`; `/healthz` ok; dashboard `200`; `timeline=120` (2 eventos smoke + 118 `log_line` de OpenCode persistidos antes de desactivar la fuente ruidosa); Xavier pasó de 38065 a 38075 memorias; los 2 eventos smoke fueron recuperados por búsqueda en Xavier; `Bus → Xavier sink connected (Xavier :8006)` en el journal.
+**Instantánea verificada (2026-12-18):** ambos servicios `active`; `gestalt doctor` → `Healthy`; `/healthz` ok; dashboard `200`; `timeline=170` tras el lote de prueba de 50 eventos (`delivered=50` en <1 s, +50 filas); los 50 POST llegaron a Xavier según su log (`Add memory request` = 50), pero Xavier aplicó su cuota de auto-captura (`per_window=60`/hora) y persistió 19 (38075 → 38094), descartando 31 con `WARN gestalt bus auto-capture quota reached`. Pruebas previas: 2 eventos smoke recuperados por búsqueda en Xavier y `Bus → Xavier sink connected (Xavier :8006)` en el journal. El lote de 50 valida PR #748 (sink asíncrono) y también muestra que la cuota de Xavier es el siguiente límite a tunear si se necesita más caudal.
 
 ## 9. Fase 6 — Arranque persistente (Windows + WSL)
 
@@ -416,12 +416,35 @@ systemctl --user disable --now gestalt-observe.service gestalt-bus.service
 | Xavier en `0.0.0.0:8006` | Exposición potencial a LAN | Requiere token; restringir firewall a la interfaz WSL; preferir loopback si no se usa WSL |
 | `/health` de Xavier con `host:cpu` | Estado global `unhealthy` transitorio | Validar `embedding.status` y `llm.status`; no afecta datos |
 | CLI Xavier 0.2.30 sin `remember`/`recall --json` | Comandos F04 (`gestalt decide`/Thinking Loop) fallan sin shim | Wrapper local traduce; seguimiento: compatibilidad nativa en `gestalt-router` |
-| Colector sin cabecera de auth | Si se define `GESTALT_BUS_TOKEN`, recibe 401 y avanza bookmarks perdiendo eventos | No definir token con bus en loopback; parchear colector antes de exponer/autenticar |
-| Batch HTTP (timeout cliente 2 s) acoplado al sink Xavier síncrono | En lotes grandes el cliente marca `delivered=0`; el bus persiste todo pero solo alcanza a reenviar parte a Xavier (observado con 118 `log_line` de OpenCode) | Desactivar fuentes ruidosas; no sembrar bookmarks al inicio para backfill masivo; seguimiento: desacoplar sink del handler o encolar/replay |
+| Colector sin cabecera de auth (build base) | Si se define `GESTALT_BUS_TOKEN`, recibe 401 y avanza bookmarks perdiendo eventos | Resuelto en PR #748: el colector lee `GESTALT_BUS_TOKEN`/`GESTALT_API_TOKEN` y envía `Authorization: Bearer`; no definir token con builds previos |
+| Batch HTTP (timeout cliente 2 s) acoplado al sink Xavier síncrono | En lotes grandes el cliente marca `delivered=0`; el bus persiste todo pero solo alcanza a reenviar parte a Xavier (observado con 118 `log_line` de OpenCode) | Resuelto en PR #748: el sink se despacha en tarea separada; verificado con lote de 50 (`delivered=50` en <1 s, 50 peticiones a Xavier). El reenvío sigue siendo secuencial (~1-3 s/evento según carga) |
+| Cuota de auto-captura de Xavier (`per_window=60`, `window_secs=3600`) | Xavier descarta eventos del bus por encima de 60/hora (`WARN gestalt bus auto-capture quota reached`) aunque el bus los envió | Mantener fuentes ruidosas desactivadas; si se necesita más caudal, definir `XAVIER_BUS_QUOTA_PER_WINDOW` / `XAVIER_BUS_QUOTA_WINDOW_SECS` en el entorno de Xavier (0 desactiva) o usar ingesta consolidada; el bus conserva los eventos en StateDb para replay |
 | OpenCode/T3 Code usan SQLite (`opencode.db`) | No hay parser de sesiones para ellos; `opencode.log` es ruido | Fuente `opencode` desactivada por defecto; futuro parser SQLite |
 | Config local `.gestalt/*.toml` y `bookmarks.json` ignorados por git | Se pierden al limpiar el checkout | Backup local; documentado en este plan |
 | `Xavier.lnk` de Startup roto y `.bat` con secreto | Autostart confuso / fuga de token | `launch-xavier-core.vbs` ya funciona con el script creado; reparar/quitar `Xavier.lnk`; borrar `.bat` y rotar token |
 | `docs/STATE.md`/`ROADMAP.md` con drift | Confusión de estado | Fuera de alcance de este rollout; actualizar en PR aparte |
+
+## 13. Feedback post-rollout (2026-12-18)
+
+Revisión crítica del rollout tras la primera validación; ajustes aplicados y afinaciones recomendadas.
+
+**Ajustes ya aplicados**
+
+- PR #744 mergeado (`63d1aec`) en `main` con dependencias actualizadas; PRs #745 (deploy kit) y #746 (plan) en `CLEAN`.
+- PR #748: `POST /api/events/batch` persiste en SQLite y despacha el sink a Xavier en segundo plano; el colector envía `Authorization: Bearer` cuando hay token configurado.
+- Binario local actualizado y servicios reiniciados; verificado `gestalt doctor` Healthy y lote de 50 eventos (`delivered=50`, timeline +50, 50 peticiones a Xavier).
+- Fuente `opencode.log` desactivada para evitar cientos de `log_line` ruidosos; bookmarks sembrados al EOF.
+
+**Feedback / afinaciones pendientes (por prioridad)**
+
+1. **Seguridad local (alta):** borrar `C:\Users\belal\AppData\Local\Xavier\start-xavier.bat` (token en claro) y rotar el token cuando no se necesite compatibilidad; retirar/reparar `Startup\Xavier.lnk` (apunta a un ejecutable inexistente).
+2. **Cuota de Xavier (alta):** Xavier limita la auto-captura del bus a 60 eventos/hora (`XAVIER_BUS_QUOTA_PER_WINDOW=60`, `XAVIER_BUS_QUOTA_WINDOW_SECS=3600`; `0` desactiva). Si se quiere más caudal o menos descartes, definir esos knobs en el entorno de Xavier y reiniciarlo, o consolidar eventos antes de enviarlos; mientras tanto, no reactivar `opencode.log`.
+3. **Compatibilidad CLI Xavier (media):** Xavier 0.2.30 no tiene `remember` ni `recall --json`; el shim local funciona, pero convendría que `gestalt-router` detecte la versión/flags y tenga un camino nativo sin wrapper.
+4. **Parser SQLite (media):** OpenCode/T3 Code guardan sesiones en `opencode.db`; añadir un parser dedicado permitiría capturar su actividad real sin el ruido de `opencode.log`.
+5. **Latencia del sink (media):** el reenvío secuencial a Xavier tarda ~1-3 s por evento con el store actual; si crece el volumen, añadir concurrencia acotada o batching/embedding en lote del lado de Xavier.
+6. **Tests de regresión (media):** añadir test de integración que verifique que un lote con sink lento no bloquea ni cancela el handler, y test del header de auth del colector con `GESTALT_BUS_TOKEN`.
+7. **Persistencia (baja):** validar un reinicio real de Windows con los VBS de Startup; opcionalmente migrar a Tarea Programada y documentar cómo reparar `Xavier.lnk`.
+8. **Documentación (baja):** `docs/STATE.md`/`docs/ROADMAP.md` siguen con drift (versión/F01-only/Orca); actualizar en PR aparte.
 
 ## Apéndice A — `~/.local/bin/xavier` (shim CLI para Xavier 0.2.30)
 
