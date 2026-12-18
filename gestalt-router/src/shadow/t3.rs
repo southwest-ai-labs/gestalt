@@ -64,32 +64,104 @@ const SEED_CHUNK: usize = 1000;
 const ACTIVE_RUN_STATUS_SQL: &str =
     "('running', 'queued', 'in_progress', 'pending', 'starting', 'streaming', 'waiting', 'requested')";
 
-const THREAD_COLUMNS: &str =
-    "thread_id, default_provider, active_provider_thread_id, COALESCE(created_at, 0), \
-     COALESCE(updated_at, 0), archived_at, deleted_at";
-const PROVIDER_THREAD_COLUMNS: &str =
-    "provider_thread_id, thread_id, provider, status, COALESCE(updated_at, 0)";
-const PROVIDER_SESSION_COLUMNS: &str =
-    "provider_session_id, thread_id, provider, status, model, COALESCE(updated_at, 0)";
-const RUN_COLUMNS: &str = "run_id, thread_id, provider, provider_thread_id, status, \
-     COALESCE(requested_at, 0), completed_at";
-const RUN_WM_SQL: &str = "COALESCE(completed_at, requested_at, 0)";
-const MESSAGE_SELECT: &str = "SELECT m.message_id, m.thread_id, m.run_id, m.role, \
-     CASE WHEN lower(CAST(COALESCE(m.streaming, 0) AS TEXT)) IN ('1', 'true', 't', 'yes') \
-          THEN 1 ELSE 0 END, \
-     COALESCE(m.created_at, 0), COALESCE(m.updated_at, 0), \
-     COALESCE(r.provider, t.default_provider, '') \
-     FROM orchestration_v2_projection_messages m \
-     LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = m.run_id \
-     LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = m.thread_id";
-const TURN_ITEM_SELECT: &str = "SELECT ti.turn_item_id, ti.thread_id, ti.run_id, \
-     COALESCE(ti.\"type\", ''), COALESCE(ti.status, ''), COALESCE(ti.updated_at, 0), \
-     COALESCE(pt.provider, r.provider, t.default_provider, '') \
-     FROM orchestration_v2_projection_turn_items ti \
-     LEFT JOIN orchestration_v2_projection_provider_threads pt \
-       ON pt.provider_thread_id = ti.provider_thread_id AND pt.thread_id = ti.thread_id \
-     LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = ti.run_id \
-     LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = ti.thread_id";
+/// SQL expression converting a timestamp column to epoch milliseconds.
+///
+/// The real T3 projection schema stores timestamps as ISO-8601 UTC text with
+/// millisecond precision (for example `2026-12-18T15:34:52.232Z`). Legacy
+/// fixtures and older databases may use integer epoch milliseconds (or the
+/// textual form of an integer). NULL, empty and malformed values yield NULL so
+/// callers can treat them as absent without raising a SQLite type error.
+fn ts_ms_opt_sql(col: &str) -> String {
+    format!(
+        "(CASE \
+           WHEN {col} IS NULL THEN NULL \
+           WHEN typeof({col}) = 'integer' THEN {col} \
+           WHEN typeof({col}) = 'real' THEN CAST({col} AS INTEGER) \
+           WHEN typeof({col}) = 'text' THEN \
+             CASE \
+               WHEN trim({col}) = '' THEN NULL \
+               WHEN trim({col}) GLOB '[0-9]*' AND trim({col}) NOT GLOB '*[^0-9]*' \
+                 THEN CAST(trim({col}) AS INTEGER) \
+               ELSE CAST(round(unixepoch(trim({col}), 'subsec') * 1000.0) AS INTEGER) \
+             END \
+           ELSE NULL \
+         END)"
+    )
+}
+
+/// Non-null variant of [`ts_ms_opt_sql`]: NULL/empty/malformed become 0.
+fn ts_ms_sql(col: &str) -> String {
+    format!("COALESCE({}, 0)", ts_ms_opt_sql(col))
+}
+
+fn thread_columns() -> String {
+    format!(
+        "thread_id, default_provider, active_provider_thread_id, {}, {}, {}, {}",
+        ts_ms_sql("created_at"),
+        ts_ms_sql("updated_at"),
+        ts_ms_opt_sql("archived_at"),
+        ts_ms_opt_sql("deleted_at"),
+    )
+}
+
+fn provider_thread_columns() -> String {
+    format!(
+        "provider_thread_id, thread_id, provider, status, {}",
+        ts_ms_sql("updated_at"),
+    )
+}
+
+fn provider_session_columns() -> String {
+    format!(
+        "provider_session_id, thread_id, provider, status, model, {}",
+        ts_ms_sql("updated_at"),
+    )
+}
+
+fn run_columns() -> String {
+    format!(
+        "run_id, thread_id, provider, provider_thread_id, status, {}, {}",
+        ts_ms_sql("requested_at"),
+        ts_ms_opt_sql("completed_at"),
+    )
+}
+
+fn run_wm_sql() -> String {
+    format!(
+        "COALESCE({}, {}, 0)",
+        ts_ms_opt_sql("completed_at"),
+        ts_ms_opt_sql("requested_at"),
+    )
+}
+
+fn message_select() -> String {
+    format!(
+        "SELECT m.message_id, m.thread_id, m.run_id, m.role, \
+         CASE WHEN lower(CAST(COALESCE(m.streaming, 0) AS TEXT)) IN ('1', 'true', 't', 'yes') \
+              THEN 1 ELSE 0 END, \
+         {}, {}, \
+         COALESCE(r.provider, t.default_provider, '') \
+         FROM orchestration_v2_projection_messages m \
+         LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = m.run_id \
+         LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = m.thread_id",
+        ts_ms_sql("m.created_at"),
+        ts_ms_sql("m.updated_at"),
+    )
+}
+
+fn turn_item_select() -> String {
+    format!(
+        "SELECT ti.turn_item_id, ti.thread_id, ti.run_id, \
+         COALESCE(ti.\"type\", ''), COALESCE(ti.status, ''), {}, \
+         COALESCE(pt.provider, r.provider, t.default_provider, '') \
+         FROM orchestration_v2_projection_turn_items ti \
+         LEFT JOIN orchestration_v2_projection_provider_threads pt \
+           ON pt.provider_thread_id = ti.provider_thread_id AND pt.thread_id = ti.thread_id \
+         LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = ti.run_id \
+         LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = ti.thread_id",
+        ts_ms_sql("ti.updated_at"),
+    )
+}
 
 fn default_t3_cursor_schema() -> u32 {
     T3_CURSOR_SCHEMA_VERSION
@@ -2138,10 +2210,11 @@ fn model_for_thread(
             return Ok(track.model.clone());
         }
     }
+    let ts = ts_ms_sql("updated_at");
     let sql = format!(
         "SELECT model FROM {PROVIDER_SESSIONS_TABLE} \
          WHERE thread_id = ?1 \
-         ORDER BY COALESCE(updated_at, 0) DESC, provider_session_id DESC LIMIT 1"
+         ORDER BY {ts} DESC, provider_session_id DESC LIMIT 1"
     );
     let row: Option<Option<String>> = tx
         .query_row(&sql, [thread_id], |r| r.get(0))
@@ -2792,9 +2865,10 @@ fn row_to_turn_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<TurnItemRow> {
 }
 
 fn latest_thread_cursor(conn: &Connection) -> Result<KeyCursor, ShadowSourceError> {
+    let ts = ts_ms_sql("updated_at");
     let sql = format!(
-        "SELECT COALESCE(updated_at, 0), thread_id FROM {THREADS_TABLE} \
-         ORDER BY COALESCE(updated_at, 0) DESC, thread_id DESC LIMIT 1"
+        "SELECT {ts}, thread_id FROM {THREADS_TABLE} \
+         ORDER BY {ts} DESC, thread_id DESC LIMIT 1"
     );
     let row: Option<(i64, String)> = conn
         .query_row(&sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -2806,9 +2880,10 @@ fn latest_thread_cursor(conn: &Connection) -> Result<KeyCursor, ShadowSourceErro
 }
 
 fn latest_provider_thread_cursor(conn: &Connection) -> Result<KeyCursor, ShadowSourceError> {
+    let ts = ts_ms_sql("updated_at");
     let sql = format!(
-        "SELECT COALESCE(updated_at, 0), provider_thread_id FROM {PROVIDER_THREADS_TABLE} \
-         ORDER BY COALESCE(updated_at, 0) DESC, provider_thread_id DESC LIMIT 1"
+        "SELECT {ts}, provider_thread_id FROM {PROVIDER_THREADS_TABLE} \
+         ORDER BY {ts} DESC, provider_thread_id DESC LIMIT 1"
     );
     let row: Option<(i64, String)> = conn
         .query_row(&sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -2820,9 +2895,10 @@ fn latest_provider_thread_cursor(conn: &Connection) -> Result<KeyCursor, ShadowS
 }
 
 fn latest_provider_session_cursor(conn: &Connection) -> Result<KeyCursor, ShadowSourceError> {
+    let ts = ts_ms_sql("updated_at");
     let sql = format!(
-        "SELECT COALESCE(updated_at, 0), provider_session_id FROM {PROVIDER_SESSIONS_TABLE} \
-         ORDER BY COALESCE(updated_at, 0) DESC, provider_session_id DESC LIMIT 1"
+        "SELECT {ts}, provider_session_id FROM {PROVIDER_SESSIONS_TABLE} \
+         ORDER BY {ts} DESC, provider_session_id DESC LIMIT 1"
     );
     let row: Option<(i64, String)> = conn
         .query_row(&sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -2834,9 +2910,10 @@ fn latest_provider_session_cursor(conn: &Connection) -> Result<KeyCursor, Shadow
 }
 
 fn latest_run_cursor(conn: &Connection) -> Result<KeyCursor, ShadowSourceError> {
+    let wm = run_wm_sql();
     let sql = format!(
-        "SELECT {RUN_WM_SQL}, run_id FROM {RUNS_TABLE} \
-         ORDER BY {RUN_WM_SQL} DESC, run_id DESC LIMIT 1"
+        "SELECT {wm}, run_id FROM {RUNS_TABLE} \
+         ORDER BY {wm} DESC, run_id DESC LIMIT 1"
     );
     let row: Option<(i64, String)> = conn
         .query_row(&sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -2848,9 +2925,10 @@ fn latest_run_cursor(conn: &Connection) -> Result<KeyCursor, ShadowSourceError> 
 }
 
 fn latest_message_cursor(conn: &Connection) -> Result<KeyCursor, ShadowSourceError> {
+    let ts = ts_ms_sql("updated_at");
     let sql = format!(
-        "SELECT COALESCE(updated_at, 0), message_id FROM {MESSAGES_TABLE} \
-         ORDER BY COALESCE(updated_at, 0) DESC, message_id DESC LIMIT 1"
+        "SELECT {ts}, message_id FROM {MESSAGES_TABLE} \
+         ORDER BY {ts} DESC, message_id DESC LIMIT 1"
     );
     let row: Option<(i64, String)> = conn
         .query_row(&sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -2862,9 +2940,10 @@ fn latest_message_cursor(conn: &Connection) -> Result<KeyCursor, ShadowSourceErr
 }
 
 fn latest_turn_item_cursor(conn: &Connection) -> Result<KeyCursor, ShadowSourceError> {
+    let ts = ts_ms_sql("updated_at");
     let sql = format!(
-        "SELECT COALESCE(updated_at, 0), turn_item_id FROM {TURN_ITEMS_TABLE} \
-         ORDER BY COALESCE(updated_at, 0) DESC, turn_item_id DESC LIMIT 1"
+        "SELECT {ts}, turn_item_id FROM {TURN_ITEMS_TABLE} \
+         ORDER BY {ts} DESC, turn_item_id DESC LIMIT 1"
     );
     let row: Option<(i64, String)> = conn
         .query_row(&sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -2881,12 +2960,16 @@ fn query_active_threads(
     cutoff_ms: i64,
     limit: usize,
 ) -> Result<Vec<ThreadRow>, ShadowSourceError> {
+    let columns = thread_columns();
+    let updated = ts_ms_sql("t.updated_at");
+    let archived = ts_ms_sql("t.archived_at");
+    let deleted = ts_ms_sql("t.deleted_at");
     let sql = format!(
-        "SELECT {THREAD_COLUMNS} FROM {THREADS_TABLE} t \
+        "SELECT {columns} FROM {THREADS_TABLE} t \
          WHERE t.thread_id > ?1 \
-           AND COALESCE(t.archived_at, 0) = 0 AND COALESCE(t.deleted_at, 0) = 0 \
+           AND {archived} = 0 AND {deleted} = 0 \
            AND ( \
-             COALESCE(t.updated_at, 0) >= ?2 \
+             {updated} >= ?2 \
              OR EXISTS ( \
                SELECT 1 FROM {RUNS_TABLE} r \
                WHERE r.thread_id = t.thread_id \
@@ -2912,11 +2995,13 @@ fn query_threads_forward(
     cursor: &KeyCursor,
     limit: usize,
 ) -> Result<Vec<ThreadRow>, ShadowSourceError> {
+    let columns = thread_columns();
+    let ts = ts_ms_sql("updated_at");
     let sql = format!(
-        "SELECT {THREAD_COLUMNS} FROM {THREADS_TABLE} \
-         WHERE (COALESCE(updated_at, 0) > ?1 \
-                OR (COALESCE(updated_at, 0) = ?1 AND thread_id > ?2)) \
-         ORDER BY COALESCE(updated_at, 0) ASC, thread_id ASC LIMIT ?3"
+        "SELECT {columns} FROM {THREADS_TABLE} \
+         WHERE ({ts} > ?1 \
+                OR ({ts} = ?1 AND thread_id > ?2)) \
+         ORDER BY {ts} ASC, thread_id ASC LIMIT ?3"
     );
     collect_rows(
         conn,
@@ -2937,12 +3022,14 @@ fn query_threads_in_range(
     after: Option<&KeyCursor>,
     limit: usize,
 ) -> Result<Vec<ThreadRow>, ShadowSourceError> {
+    let columns = thread_columns();
+    let ts = ts_ms_sql("updated_at");
     let sql = format!(
-        "SELECT {THREAD_COLUMNS} FROM {THREADS_TABLE} \
-         WHERE COALESCE(updated_at, 0) >= ?1 AND COALESCE(updated_at, 0) <= ?2 \
-           AND (COALESCE(updated_at, 0) > ?3 \
-                OR (COALESCE(updated_at, 0) = ?3 AND thread_id > ?4)) \
-         ORDER BY COALESCE(updated_at, 0) ASC, thread_id ASC LIMIT ?5"
+        "SELECT {columns} FROM {THREADS_TABLE} \
+         WHERE {ts} >= ?1 AND {ts} <= ?2 \
+           AND ({ts} > ?3 \
+                OR ({ts} = ?3 AND thread_id > ?4)) \
+         ORDER BY {ts} ASC, thread_id ASC LIMIT ?5"
     );
     let (after_ms, after_id) = after
         .map(|c| (c.wm_ms, c.last_id.as_str()))
@@ -2965,17 +3052,19 @@ fn query_thread_by_id(
     conn: &Connection,
     thread_id: &str,
 ) -> Result<Option<ThreadRow>, ShadowSourceError> {
-    let sql = format!("SELECT {THREAD_COLUMNS} FROM {THREADS_TABLE} WHERE thread_id = ?1 LIMIT 1");
+    let columns = thread_columns();
+    let sql = format!("SELECT {columns} FROM {THREADS_TABLE} WHERE thread_id = ?1 LIMIT 1");
     conn.query_row(&sql, [thread_id], row_to_thread)
         .optional()
         .map_err(map_sqlite_error)
 }
 
 fn exists_thread_after(conn: &Connection, cursor: &KeyCursor) -> Result<bool, ShadowSourceError> {
+    let ts = ts_ms_sql("updated_at");
     let sql = format!(
         "SELECT 1 FROM {THREADS_TABLE} \
-         WHERE (COALESCE(updated_at, 0) > ?1 \
-                OR (COALESCE(updated_at, 0) = ?1 AND thread_id > ?2)) LIMIT 1"
+         WHERE ({ts} > ?1 \
+                OR ({ts} = ?1 AND thread_id > ?2)) LIMIT 1"
     );
     let found: Option<i64> = conn
         .query_row(&sql, rusqlite::params![cursor.wm_ms, cursor.last_id], |r| {
@@ -2991,11 +3080,13 @@ fn query_provider_threads_forward(
     cursor: &KeyCursor,
     limit: usize,
 ) -> Result<Vec<ProviderThreadRow>, ShadowSourceError> {
+    let columns = provider_thread_columns();
+    let ts = ts_ms_sql("updated_at");
     let sql = format!(
-        "SELECT {PROVIDER_THREAD_COLUMNS} FROM {PROVIDER_THREADS_TABLE} \
-         WHERE (COALESCE(updated_at, 0) > ?1 \
-                OR (COALESCE(updated_at, 0) = ?1 AND provider_thread_id > ?2)) \
-         ORDER BY COALESCE(updated_at, 0) ASC, provider_thread_id ASC LIMIT ?3"
+        "SELECT {columns} FROM {PROVIDER_THREADS_TABLE} \
+         WHERE ({ts} > ?1 \
+                OR ({ts} = ?1 AND provider_thread_id > ?2)) \
+         ORDER BY {ts} ASC, provider_thread_id ASC LIMIT ?3"
     );
     collect_rows(
         conn,
@@ -3016,12 +3107,14 @@ fn query_provider_threads_in_range(
     after: Option<&KeyCursor>,
     limit: usize,
 ) -> Result<Vec<ProviderThreadRow>, ShadowSourceError> {
+    let columns = provider_thread_columns();
+    let ts = ts_ms_sql("updated_at");
     let sql = format!(
-        "SELECT {PROVIDER_THREAD_COLUMNS} FROM {PROVIDER_THREADS_TABLE} \
-         WHERE COALESCE(updated_at, 0) >= ?1 AND COALESCE(updated_at, 0) <= ?2 \
-           AND (COALESCE(updated_at, 0) > ?3 \
-                OR (COALESCE(updated_at, 0) = ?3 AND provider_thread_id > ?4)) \
-         ORDER BY COALESCE(updated_at, 0) ASC, provider_thread_id ASC LIMIT ?5"
+        "SELECT {columns} FROM {PROVIDER_THREADS_TABLE} \
+         WHERE {ts} >= ?1 AND {ts} <= ?2 \
+           AND ({ts} > ?3 \
+                OR ({ts} = ?3 AND provider_thread_id > ?4)) \
+         ORDER BY {ts} ASC, provider_thread_id ASC LIMIT ?5"
     );
     let (after_ms, after_id) = after
         .map(|c| (c.wm_ms, c.last_id.as_str()))
@@ -3044,10 +3137,11 @@ fn exists_provider_thread_after(
     conn: &Connection,
     cursor: &KeyCursor,
 ) -> Result<bool, ShadowSourceError> {
+    let ts = ts_ms_sql("updated_at");
     let sql = format!(
         "SELECT 1 FROM {PROVIDER_THREADS_TABLE} \
-         WHERE (COALESCE(updated_at, 0) > ?1 \
-                OR (COALESCE(updated_at, 0) = ?1 AND provider_thread_id > ?2)) LIMIT 1"
+         WHERE ({ts} > ?1 \
+                OR ({ts} = ?1 AND provider_thread_id > ?2)) LIMIT 1"
     );
     let found: Option<i64> = conn
         .query_row(&sql, rusqlite::params![cursor.wm_ms, cursor.last_id], |r| {
@@ -3063,11 +3157,13 @@ fn query_provider_sessions_forward(
     cursor: &KeyCursor,
     limit: usize,
 ) -> Result<Vec<ProviderSessionRow>, ShadowSourceError> {
+    let columns = provider_session_columns();
+    let ts = ts_ms_sql("updated_at");
     let sql = format!(
-        "SELECT {PROVIDER_SESSION_COLUMNS} FROM {PROVIDER_SESSIONS_TABLE} \
-         WHERE (COALESCE(updated_at, 0) > ?1 \
-                OR (COALESCE(updated_at, 0) = ?1 AND provider_session_id > ?2)) \
-         ORDER BY COALESCE(updated_at, 0) ASC, provider_session_id ASC LIMIT ?3"
+        "SELECT {columns} FROM {PROVIDER_SESSIONS_TABLE} \
+         WHERE ({ts} > ?1 \
+                OR ({ts} = ?1 AND provider_session_id > ?2)) \
+         ORDER BY {ts} ASC, provider_session_id ASC LIMIT ?3"
     );
     collect_rows(
         conn,
@@ -3088,12 +3184,14 @@ fn query_provider_sessions_in_range(
     after: Option<&KeyCursor>,
     limit: usize,
 ) -> Result<Vec<ProviderSessionRow>, ShadowSourceError> {
+    let columns = provider_session_columns();
+    let ts = ts_ms_sql("updated_at");
     let sql = format!(
-        "SELECT {PROVIDER_SESSION_COLUMNS} FROM {PROVIDER_SESSIONS_TABLE} \
-         WHERE COALESCE(updated_at, 0) >= ?1 AND COALESCE(updated_at, 0) <= ?2 \
-           AND (COALESCE(updated_at, 0) > ?3 \
-                OR (COALESCE(updated_at, 0) = ?3 AND provider_session_id > ?4)) \
-         ORDER BY COALESCE(updated_at, 0) ASC, provider_session_id ASC LIMIT ?5"
+        "SELECT {columns} FROM {PROVIDER_SESSIONS_TABLE} \
+         WHERE {ts} >= ?1 AND {ts} <= ?2 \
+           AND ({ts} > ?3 \
+                OR ({ts} = ?3 AND provider_session_id > ?4)) \
+         ORDER BY {ts} ASC, provider_session_id ASC LIMIT ?5"
     );
     let (after_ms, after_id) = after
         .map(|c| (c.wm_ms, c.last_id.as_str()))
@@ -3116,10 +3214,11 @@ fn exists_provider_session_after(
     conn: &Connection,
     cursor: &KeyCursor,
 ) -> Result<bool, ShadowSourceError> {
+    let ts = ts_ms_sql("updated_at");
     let sql = format!(
         "SELECT 1 FROM {PROVIDER_SESSIONS_TABLE} \
-         WHERE (COALESCE(updated_at, 0) > ?1 \
-                OR (COALESCE(updated_at, 0) = ?1 AND provider_session_id > ?2)) LIMIT 1"
+         WHERE ({ts} > ?1 \
+                OR ({ts} = ?1 AND provider_session_id > ?2)) LIMIT 1"
     );
     let found: Option<i64> = conn
         .query_row(&sql, rusqlite::params![cursor.wm_ms, cursor.last_id], |r| {
@@ -3136,12 +3235,15 @@ fn query_active_runs(
     cutoff_ms: i64,
     limit: usize,
 ) -> Result<Vec<RunRow>, ShadowSourceError> {
+    let columns = run_columns();
+    let completed = ts_ms_opt_sql("completed_at");
+    let requested = ts_ms_sql("requested_at");
     let sql = format!(
-        "SELECT {RUN_COLUMNS} FROM {RUNS_TABLE} \
+        "SELECT {columns} FROM {RUNS_TABLE} \
          WHERE run_id > ?1 \
            AND ( \
              lower(COALESCE(status, '')) IN {ACTIVE_RUN_STATUS_SQL} \
-             OR (completed_at IS NULL AND COALESCE(requested_at, 0) >= ?2) \
+             OR ({completed} IS NULL AND {requested} >= ?2) \
            ) \
          ORDER BY run_id ASC LIMIT ?3"
     );
@@ -3162,11 +3264,13 @@ fn query_runs_forward(
     cursor: &KeyCursor,
     limit: usize,
 ) -> Result<Vec<RunRow>, ShadowSourceError> {
+    let columns = run_columns();
+    let wm = run_wm_sql();
     let sql = format!(
-        "SELECT {RUN_COLUMNS} FROM {RUNS_TABLE} \
-         WHERE ({RUN_WM_SQL} > ?1 \
-                OR ({RUN_WM_SQL} = ?1 AND run_id > ?2)) \
-         ORDER BY {RUN_WM_SQL} ASC, run_id ASC LIMIT ?3"
+        "SELECT {columns} FROM {RUNS_TABLE} \
+         WHERE ({wm} > ?1 \
+                OR ({wm} = ?1 AND run_id > ?2)) \
+         ORDER BY {wm} ASC, run_id ASC LIMIT ?3"
     );
     collect_rows(
         conn,
@@ -3187,12 +3291,14 @@ fn query_runs_in_range(
     after: Option<&KeyCursor>,
     limit: usize,
 ) -> Result<Vec<RunRow>, ShadowSourceError> {
+    let columns = run_columns();
+    let wm = run_wm_sql();
     let sql = format!(
-        "SELECT {RUN_COLUMNS} FROM {RUNS_TABLE} \
-         WHERE {RUN_WM_SQL} >= ?1 AND {RUN_WM_SQL} <= ?2 \
-           AND ({RUN_WM_SQL} > ?3 \
-                OR ({RUN_WM_SQL} = ?3 AND run_id > ?4)) \
-         ORDER BY {RUN_WM_SQL} ASC, run_id ASC LIMIT ?5"
+        "SELECT {columns} FROM {RUNS_TABLE} \
+         WHERE {wm} >= ?1 AND {wm} <= ?2 \
+           AND ({wm} > ?3 \
+                OR ({wm} = ?3 AND run_id > ?4)) \
+         ORDER BY {wm} ASC, run_id ASC LIMIT ?5"
     );
     let (after_ms, after_id) = after
         .map(|c| (c.wm_ms, c.last_id.as_str()))
@@ -3212,17 +3318,19 @@ fn query_runs_in_range(
 }
 
 fn query_run_by_id(conn: &Connection, run_id: &str) -> Result<Option<RunRow>, ShadowSourceError> {
-    let sql = format!("SELECT {RUN_COLUMNS} FROM {RUNS_TABLE} WHERE run_id = ?1 LIMIT 1");
+    let columns = run_columns();
+    let sql = format!("SELECT {columns} FROM {RUNS_TABLE} WHERE run_id = ?1 LIMIT 1");
     conn.query_row(&sql, [run_id], row_to_run)
         .optional()
         .map_err(map_sqlite_error)
 }
 
 fn exists_run_after(conn: &Connection, cursor: &KeyCursor) -> Result<bool, ShadowSourceError> {
+    let wm = run_wm_sql();
     let sql = format!(
         "SELECT 1 FROM {RUNS_TABLE} \
-         WHERE ({RUN_WM_SQL} > ?1 \
-                OR ({RUN_WM_SQL} = ?1 AND run_id > ?2)) LIMIT 1"
+         WHERE ({wm} > ?1 \
+                OR ({wm} = ?1 AND run_id > ?2)) LIMIT 1"
     );
     let found: Option<i64> = conn
         .query_row(&sql, rusqlite::params![cursor.wm_ms, cursor.last_id], |r| {
@@ -3238,11 +3346,13 @@ fn query_messages_forward(
     cursor: &KeyCursor,
     limit: usize,
 ) -> Result<Vec<MessageRow>, ShadowSourceError> {
+    let select = message_select();
+    let ts = ts_ms_sql("m.updated_at");
     let sql = format!(
-        "{MESSAGE_SELECT} \
-         WHERE (COALESCE(m.updated_at, 0) > ?1 \
-                OR (COALESCE(m.updated_at, 0) = ?1 AND m.message_id > ?2)) \
-         ORDER BY COALESCE(m.updated_at, 0) ASC, m.message_id ASC LIMIT ?3"
+        "{select} \
+         WHERE ({ts} > ?1 \
+                OR ({ts} = ?1 AND m.message_id > ?2)) \
+         ORDER BY {ts} ASC, m.message_id ASC LIMIT ?3"
     );
     collect_rows(
         conn,
@@ -3263,12 +3373,14 @@ fn query_messages_in_range(
     after: Option<&KeyCursor>,
     limit: usize,
 ) -> Result<Vec<MessageRow>, ShadowSourceError> {
+    let select = message_select();
+    let ts = ts_ms_sql("m.updated_at");
     let sql = format!(
-        "{MESSAGE_SELECT} \
-         WHERE COALESCE(m.updated_at, 0) >= ?1 AND COALESCE(m.updated_at, 0) <= ?2 \
-           AND (COALESCE(m.updated_at, 0) > ?3 \
-                OR (COALESCE(m.updated_at, 0) = ?3 AND m.message_id > ?4)) \
-         ORDER BY COALESCE(m.updated_at, 0) ASC, m.message_id ASC LIMIT ?5"
+        "{select} \
+         WHERE {ts} >= ?1 AND {ts} <= ?2 \
+           AND ({ts} > ?3 \
+                OR ({ts} = ?3 AND m.message_id > ?4)) \
+         ORDER BY {ts} ASC, m.message_id ASC LIMIT ?5"
     );
     let (after_ms, after_id) = after
         .map(|c| (c.wm_ms, c.last_id.as_str()))
@@ -3291,17 +3403,19 @@ fn query_message_by_id(
     conn: &Connection,
     message_id: &str,
 ) -> Result<Option<MessageRow>, ShadowSourceError> {
-    let sql = format!("{MESSAGE_SELECT} WHERE m.message_id = ?1 LIMIT 1");
+    let select = message_select();
+    let sql = format!("{select} WHERE m.message_id = ?1 LIMIT 1");
     conn.query_row(&sql, [message_id], row_to_message)
         .optional()
         .map_err(map_sqlite_error)
 }
 
 fn exists_message_after(conn: &Connection, cursor: &KeyCursor) -> Result<bool, ShadowSourceError> {
+    let ts = ts_ms_sql("m.updated_at");
     let sql = format!(
         "SELECT 1 FROM {MESSAGES_TABLE} m \
-         WHERE (COALESCE(m.updated_at, 0) > ?1 \
-                OR (COALESCE(m.updated_at, 0) = ?1 AND m.message_id > ?2)) LIMIT 1"
+         WHERE ({ts} > ?1 \
+                OR ({ts} = ?1 AND m.message_id > ?2)) LIMIT 1"
     );
     let found: Option<i64> = conn
         .query_row(&sql, rusqlite::params![cursor.wm_ms, cursor.last_id], |r| {
@@ -3316,8 +3430,9 @@ fn query_open_streaming_messages(
     conn: &Connection,
     limit: usize,
 ) -> Result<Vec<MessageRow>, ShadowSourceError> {
+    let select = message_select();
     let sql = format!(
-        "{MESSAGE_SELECT} \
+        "{select} \
          WHERE lower(CAST(COALESCE(m.streaming, 0) AS TEXT)) IN ('1', 'true', 't', 'yes') \
          ORDER BY m.message_id ASC LIMIT ?1"
     );
@@ -3334,11 +3449,13 @@ fn query_turn_items_forward(
     cursor: &KeyCursor,
     limit: usize,
 ) -> Result<Vec<TurnItemRow>, ShadowSourceError> {
+    let select = turn_item_select();
+    let ts = ts_ms_sql("ti.updated_at");
     let sql = format!(
-        "{TURN_ITEM_SELECT} \
-         WHERE (COALESCE(ti.updated_at, 0) > ?1 \
-                OR (COALESCE(ti.updated_at, 0) = ?1 AND ti.turn_item_id > ?2)) \
-         ORDER BY COALESCE(ti.updated_at, 0) ASC, ti.turn_item_id ASC LIMIT ?3"
+        "{select} \
+         WHERE ({ts} > ?1 \
+                OR ({ts} = ?1 AND ti.turn_item_id > ?2)) \
+         ORDER BY {ts} ASC, ti.turn_item_id ASC LIMIT ?3"
     );
     collect_rows(
         conn,
@@ -3359,12 +3476,14 @@ fn query_turn_items_in_range(
     after: Option<&KeyCursor>,
     limit: usize,
 ) -> Result<Vec<TurnItemRow>, ShadowSourceError> {
+    let select = turn_item_select();
+    let ts = ts_ms_sql("ti.updated_at");
     let sql = format!(
-        "{TURN_ITEM_SELECT} \
-         WHERE COALESCE(ti.updated_at, 0) >= ?1 AND COALESCE(ti.updated_at, 0) <= ?2 \
-           AND (COALESCE(ti.updated_at, 0) > ?3 \
-                OR (COALESCE(ti.updated_at, 0) = ?3 AND ti.turn_item_id > ?4)) \
-         ORDER BY COALESCE(ti.updated_at, 0) ASC, ti.turn_item_id ASC LIMIT ?5"
+        "{select} \
+         WHERE {ts} >= ?1 AND {ts} <= ?2 \
+           AND ({ts} > ?3 \
+                OR ({ts} = ?3 AND ti.turn_item_id > ?4)) \
+         ORDER BY {ts} ASC, ti.turn_item_id ASC LIMIT ?5"
     );
     let (after_ms, after_id) = after
         .map(|c| (c.wm_ms, c.last_id.as_str()))
@@ -3387,7 +3506,8 @@ fn query_turn_item_by_id(
     conn: &Connection,
     turn_item_id: &str,
 ) -> Result<Option<TurnItemRow>, ShadowSourceError> {
-    let sql = format!("{TURN_ITEM_SELECT} WHERE ti.turn_item_id = ?1 LIMIT 1");
+    let select = turn_item_select();
+    let sql = format!("{select} WHERE ti.turn_item_id = ?1 LIMIT 1");
     conn.query_row(&sql, [turn_item_id], row_to_turn_item)
         .optional()
         .map_err(map_sqlite_error)
@@ -3397,10 +3517,11 @@ fn exists_turn_item_after(
     conn: &Connection,
     cursor: &KeyCursor,
 ) -> Result<bool, ShadowSourceError> {
+    let ts = ts_ms_sql("ti.updated_at");
     let sql = format!(
         "SELECT 1 FROM {TURN_ITEMS_TABLE} ti \
-         WHERE (COALESCE(ti.updated_at, 0) > ?1 \
-                OR (COALESCE(ti.updated_at, 0) = ?1 AND ti.turn_item_id > ?2)) LIMIT 1"
+         WHERE ({ts} > ?1 \
+                OR ({ts} = ?1 AND ti.turn_item_id > ?2)) LIMIT 1"
     );
     let found: Option<i64> = conn
         .query_row(&sql, rusqlite::params![cursor.wm_ms, cursor.last_id], |r| {
@@ -3415,8 +3536,9 @@ fn query_open_tool_items(
     conn: &Connection,
     limit: usize,
 ) -> Result<Vec<TurnItemRow>, ShadowSourceError> {
+    let select = turn_item_select();
     let sql = format!(
-        "{TURN_ITEM_SELECT} \
+        "{select} \
          WHERE lower(COALESCE(ti.status, '')) IN \
            ('pending', 'running', 'in_progress', 'streaming', 'queued', 'starting', 'waiting', 'requested') \
          ORDER BY ti.turn_item_id ASC LIMIT ?1"
@@ -3447,10 +3569,10 @@ mod tests {
             title TEXT,
             default_provider TEXT,
             active_provider_thread_id TEXT,
-            created_at INTEGER,
-            updated_at INTEGER,
-            archived_at INTEGER,
-            deleted_at INTEGER,
+            created_at TEXT,
+            updated_at TEXT,
+            archived_at TEXT,
+            deleted_at TEXT,
             payload_json TEXT NOT NULL DEFAULT '{}'
         );
         CREATE TABLE orchestration_v2_projection_provider_threads (
@@ -3462,7 +3584,7 @@ mod tests {
             status TEXT,
             first_run_ordinal INTEGER,
             last_run_ordinal INTEGER,
-            updated_at INTEGER,
+            updated_at TEXT,
             payload_json TEXT NOT NULL DEFAULT '{}',
             driver TEXT,
             provider_instance_id TEXT
@@ -3473,7 +3595,7 @@ mod tests {
             provider TEXT,
             status TEXT,
             model TEXT,
-            updated_at INTEGER,
+            updated_at TEXT,
             payload_json TEXT NOT NULL DEFAULT '{}',
             driver TEXT,
             provider_instance_id TEXT
@@ -3485,8 +3607,8 @@ mod tests {
             provider TEXT,
             provider_thread_id TEXT,
             status TEXT,
-            requested_at INTEGER,
-            completed_at INTEGER,
+            requested_at TEXT,
+            completed_at TEXT,
             payload_json TEXT NOT NULL DEFAULT '{}',
             provider_instance_id TEXT
         );
@@ -3510,8 +3632,8 @@ mod tests {
             node_id TEXT,
             role TEXT,
             streaming INTEGER NOT NULL DEFAULT 0,
-            created_at INTEGER,
-            updated_at INTEGER,
+            created_at TEXT,
+            updated_at TEXT,
             payload_json TEXT NOT NULL DEFAULT '{}',
             search_text TEXT
         );
@@ -3526,24 +3648,40 @@ mod tests {
             ordinal INTEGER NOT NULL DEFAULT 0,
             type TEXT,
             status TEXT,
-            updated_at INTEGER,
+            updated_at TEXT,
             payload_json TEXT NOT NULL DEFAULT '{}'
         );
         CREATE TABLE orchestration_v2_projection_metadata (
             projection_name TEXT PRIMARY KEY,
             schema_version INTEGER NOT NULL,
             last_sequence INTEGER,
-            updated_at INTEGER
+            updated_at TEXT
         );
     ";
+
+    fn iso_ms(ms: i64) -> String {
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
+            .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+            .expect("valid epoch ms")
+    }
 
     struct TestDb {
         path: PathBuf,
         conn: Option<Connection>,
+        iso_timestamps: bool,
     }
 
     impl TestDb {
         fn new() -> Self {
+            Self::with_schema(SCHEMA.to_string(), true)
+        }
+
+        #[allow(dead_code)]
+        fn new_legacy_integer() -> Self {
+            Self::with_schema(SCHEMA.replace("_at TEXT", "_at INTEGER"), false)
+        }
+
+        fn with_schema(schema: String, iso_timestamps: bool) -> Self {
             let id = NEXT_DB.fetch_add(1, Ordering::SeqCst);
             let path = std::env::temp_dir().join(format!(
                 "gestalt_shadow_t3_test_{}_{}.db",
@@ -3554,17 +3692,23 @@ mod tests {
             let _ = std::fs::remove_file(path.with_extension("db-wal"));
             let _ = std::fs::remove_file(path.with_extension("db-shm"));
             let conn = Connection::open(&path).expect("open temp db");
-            conn.execute_batch(SCHEMA).expect("create schema");
+            conn.execute_batch(&schema).expect("create schema");
+            let meta_ts = if iso_timestamps {
+                rusqlite::types::Value::Text(iso_ms(0))
+            } else {
+                rusqlite::types::Value::Integer(0)
+            };
             conn.execute(
                 "INSERT INTO orchestration_v2_projection_metadata \
                  (projection_name, schema_version, last_sequence, updated_at) \
-                 VALUES ('orchestration_v2_projection_threads', 1, 1, 0)",
-                [],
+                 VALUES ('orchestration_v2_projection_threads', 1, 1, ?1)",
+                rusqlite::params![meta_ts],
             )
             .expect("insert metadata");
             Self {
                 path,
                 conn: Some(conn),
+                iso_timestamps,
             }
         }
 
@@ -3574,6 +3718,21 @@ mod tests {
                 .execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
                 .expect("enable wal");
             db
+        }
+
+        fn ts(&self, ms: i64) -> rusqlite::types::Value {
+            if self.iso_timestamps {
+                rusqlite::types::Value::Text(iso_ms(ms))
+            } else {
+                rusqlite::types::Value::Integer(ms)
+            }
+        }
+
+        fn opt_ts(&self, ms: Option<i64>) -> rusqlite::types::Value {
+            match ms {
+                Some(ms) => self.ts(ms),
+                None => rusqlite::types::Value::Null,
+            }
         }
 
         fn path(&self) -> &Path {
@@ -3606,7 +3765,14 @@ mod tests {
                     "INSERT INTO orchestration_v2_projection_threads \
                      (thread_id, title, default_provider, created_at, updated_at, archived_at, deleted_at) \
                      VALUES (?1, 'title-secret', ?2, ?3, ?4, ?5, ?6)",
-                    rusqlite::params![id, provider, created, updated, archived, deleted],
+                    rusqlite::params![
+                        id,
+                        provider,
+                        self.ts(created),
+                        self.ts(updated),
+                        self.opt_ts(archived),
+                        self.opt_ts(deleted)
+                    ],
                 )
                 .expect("insert thread");
         }
@@ -3622,7 +3788,12 @@ mod tests {
                 .execute(
                     "UPDATE orchestration_v2_projection_threads \
                      SET archived_at = ?2, deleted_at = ?3, updated_at = ?4 WHERE thread_id = ?1",
-                    rusqlite::params![id, archived, deleted, updated],
+                    rusqlite::params![
+                        id,
+                        self.opt_ts(archived),
+                        self.opt_ts(deleted),
+                        self.ts(updated)
+                    ],
                 )
                 .expect("update thread");
         }
@@ -3642,7 +3813,14 @@ mod tests {
                     "INSERT INTO orchestration_v2_projection_provider_threads \
                      (provider_thread_id, thread_id, provider, provider_session_id, status, updated_at, payload_json) \
                      VALUES (?1, ?2, ?3, ?1, ?4, ?5, ?6)",
-                    rusqlite::params![id, thread_id, provider, status, updated, payload],
+                    rusqlite::params![
+                        id,
+                        thread_id,
+                        provider,
+                        status,
+                        self.ts(updated),
+                        payload
+                    ],
                 )
                 .expect("insert provider thread");
         }
@@ -3660,7 +3838,7 @@ mod tests {
                     "INSERT INTO orchestration_v2_projection_provider_sessions \
                      (provider_session_id, thread_id, provider, status, model, updated_at) \
                      VALUES (?1, ?2, ?3, 'running', ?4, ?5)",
-                    rusqlite::params![id, thread_id, provider, model, updated],
+                    rusqlite::params![id, thread_id, provider, model, self.ts(updated)],
                 )
                 .expect("insert provider session");
         }
@@ -3687,8 +3865,8 @@ mod tests {
                         provider,
                         provider_thread_id,
                         status,
-                        requested,
-                        completed
+                        self.ts(requested),
+                        self.opt_ts(completed)
                     ],
                 )
                 .expect("insert run");
@@ -3699,7 +3877,7 @@ mod tests {
                 .execute(
                     "UPDATE orchestration_v2_projection_runs \
                      SET status = ?2, completed_at = ?3 WHERE run_id = ?1",
-                    rusqlite::params![id, status, completed],
+                    rusqlite::params![id, status, self.opt_ts(completed)],
                 )
                 .expect("update run");
         }
@@ -3755,8 +3933,8 @@ mod tests {
                         run_id,
                         role,
                         i64::from(streaming),
-                        created,
-                        updated
+                        self.ts(created),
+                        self.ts(updated)
                     ],
                 )
                 .expect("insert message");
@@ -3795,7 +3973,7 @@ mod tests {
                         provider_thread_id,
                         item_type,
                         status,
-                        updated
+                        self.ts(updated)
                     ],
                 )
                 .expect("insert turn item");
@@ -3806,7 +3984,7 @@ mod tests {
                 .execute(
                     "UPDATE orchestration_v2_projection_turn_items \
                      SET status = ?2, updated_at = ?3 WHERE turn_item_id = ?1",
-                    rusqlite::params![id, status, updated],
+                    rusqlite::params![id, status, self.ts(updated)],
                 )
                 .expect("update turn item");
         }
@@ -3968,7 +4146,7 @@ mod tests {
                     "INSERT INTO orchestration_v2_projection_messages \
                      (message_id, thread_id, run_id, role, streaming, created_at, updated_at) \
                      VALUES (?1, 'thread-wal', NULL, 'user', 0, ?2, ?2)",
-                    rusqlite::params![format!("msg-wal-{i}"), ts],
+                    rusqlite::params![format!("msg-wal-{i}"), iso_ms(ts)],
                 )
                 .expect("writer insert");
                 std::thread::sleep(std::time::Duration::from_millis(5));
@@ -4689,5 +4867,407 @@ mod tests {
             .filter_map(|event| meta_str(event, "run_alias"))
             .collect();
         assert_eq!(run_aliases.len(), 5);
+    }
+
+    #[test]
+    fn iso_text_timestamps_bootstrap_poll_cursors_and_event_ts() {
+        let db = TestDb::new();
+        let config = test_config();
+        db.insert_thread(
+            "thread-iso",
+            Some("antigravity"),
+            T + 1_000,
+            T + 1_250,
+            None,
+            None,
+        );
+        db.insert_provider_thread(
+            "pt-iso",
+            "thread-iso",
+            "antigravity",
+            "running",
+            T + 1_250,
+            "{}",
+        );
+        db.insert_provider_session(
+            "ps-iso",
+            "thread-iso",
+            "antigravity",
+            Some("claude-sonnet-4-5"),
+            T + 1_250,
+        );
+        db.insert_run(
+            "run-iso",
+            "thread-iso",
+            "antigravity",
+            None,
+            "running",
+            T + 1_200,
+            None,
+        );
+        db.insert_message(
+            "msg-iso",
+            "thread-iso",
+            Some("run-iso"),
+            "user",
+            false,
+            T + 1_150,
+            T + 1_200,
+        );
+        db.insert_turn_item(
+            "ti-iso",
+            "thread-iso",
+            Some("run-iso"),
+            None,
+            "tool_call",
+            "completed",
+            T + 1_175,
+        );
+
+        let stored: String = db
+            .conn()
+            .query_row(
+                "SELECT updated_at FROM orchestration_v2_projection_threads \
+                 WHERE thread_id = 'thread-iso'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read stored thread timestamp");
+        assert_eq!(stored, iso_ms(T + 1_250));
+        assert!(stored.ends_with('Z'));
+        assert!(stored.contains('.'));
+
+        let mut source = source_for(&db, &config);
+        let page = source
+            .poll(&T3Cursor::default(), &PollLimits::new(100), T + 10_000)
+            .expect("bootstrap poll must accept ISO-8601 TEXT timestamps");
+        assert!(page.cursor.initialized);
+        assert!(!page.has_more);
+        assert_eq!(page.cursor.threads_scan.wm_ms, T + 1_250);
+        assert_eq!(page.cursor.provider_threads_scan.wm_ms, T + 1_250);
+        assert_eq!(page.cursor.provider_sessions_scan.wm_ms, T + 1_250);
+        assert_eq!(page.cursor.runs_scan.wm_ms, T + 1_200);
+        assert_eq!(page.cursor.messages_scan.wm_ms, T + 1_200);
+        assert_eq!(page.cursor.turn_items_scan.wm_ms, T + 1_175);
+
+        let resumed = page
+            .events
+            .iter()
+            .find(|event| event.event_type == "session_resumed")
+            .expect("bootstrap session_resumed event");
+        assert_eq!(resumed.ts, iso_ms(T + 1_250));
+        chrono::DateTime::parse_from_rfc3339(&resumed.ts).expect("rfc3339 session_resumed ts");
+        let started = page
+            .events
+            .iter()
+            .find(|event| event.event_type == "run_started")
+            .expect("bootstrap run_started event");
+        assert_eq!(started.ts, iso_ms(T + 1_200));
+        chrono::DateTime::parse_from_rfc3339(&started.ts).expect("rfc3339 run_started ts");
+
+        db.insert_message(
+            "msg-iso-2",
+            "thread-iso",
+            Some("run-iso"),
+            "assistant",
+            false,
+            T + 2_123,
+            T + 2_456,
+        );
+        let page = source
+            .poll(&page.cursor, &PollLimits::new(100), T + 10_100)
+            .expect("incremental poll with ISO-8601 TEXT timestamps");
+        assert_eq!(page.cursor.messages_scan.wm_ms, T + 2_456);
+        let activity = page
+            .events
+            .iter()
+            .find(|event| event.event_type == "session_activity")
+            .expect("incremental session_activity event");
+        assert_eq!(activity.ts, iso_ms(T + 2_123));
+        chrono::DateTime::parse_from_rfc3339(&activity.ts).expect("rfc3339 activity ts");
+    }
+
+    #[test]
+    fn null_and_malformed_iso_timestamps_do_not_error() {
+        let db = TestDb::new();
+        let config = test_config();
+        {
+            let conn = db.conn();
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads \
+                 (thread_id, default_provider, created_at, updated_at, archived_at, deleted_at) \
+                 VALUES ('thread-malformed', 'antigravity', '', 'not-a-timestamp', 'garbage', NULL)",
+                [],
+            )
+            .expect("insert malformed thread");
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_threads \
+                 (thread_id, default_provider, created_at, updated_at, archived_at, deleted_at) \
+                 VALUES ('thread-null', 'antigravity', NULL, NULL, NULL, NULL)",
+                [],
+            )
+            .expect("insert null thread");
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_provider_threads \
+                 (provider_thread_id, thread_id, provider, status, updated_at) \
+                 VALUES ('pt-bad', 'thread-malformed', 'antigravity', 'completed', 'bogus')",
+                [],
+            )
+            .expect("insert malformed provider thread");
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_provider_sessions \
+                 (provider_session_id, thread_id, provider, status, model, updated_at) \
+                 VALUES ('ps-bad', 'thread-malformed', 'antigravity', 'running', 'gpt-5', '')",
+                [],
+            )
+            .expect("insert malformed provider session");
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_runs \
+                 (run_id, thread_id, provider, status, requested_at, completed_at) \
+                 VALUES ('run-bad', 'thread-malformed', 'antigravity', 'running', '', NULL)",
+                [],
+            )
+            .expect("insert malformed run");
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_messages \
+                 (message_id, thread_id, role, streaming, created_at, updated_at) \
+                 VALUES ('msg-bad', 'thread-malformed', 'user', 0, 'malformed', '')",
+                [],
+            )
+            .expect("insert malformed message");
+            conn.execute(
+                "INSERT INTO orchestration_v2_projection_turn_items \
+                 (turn_item_id, thread_id, type, status, updated_at) \
+                 VALUES ('ti-bad', 'thread-malformed', 'tool_call', 'completed', 'nope')",
+                [],
+            )
+            .expect("insert malformed turn item");
+
+            let threads = query_threads_forward(conn, &KeyCursor::default(), 100)
+                .expect("threads forward with malformed timestamps");
+            assert_eq!(threads.len(), 2);
+            for row in &threads {
+                assert_eq!(row.created_at, 0);
+                assert_eq!(row.updated_at, 0);
+                assert_eq!(row.archived_at, None);
+                assert_eq!(row.deleted_at, None);
+            }
+
+            let provider_threads = query_provider_threads_forward(conn, &KeyCursor::default(), 100)
+                .expect("provider threads forward with malformed timestamps");
+            assert_eq!(provider_threads.len(), 1);
+            assert_eq!(provider_threads[0].updated_at, 0);
+
+            let provider_sessions =
+                query_provider_sessions_forward(conn, &KeyCursor::default(), 100)
+                    .expect("provider sessions forward with malformed timestamps");
+            assert_eq!(provider_sessions.len(), 1);
+            assert_eq!(provider_sessions[0].updated_at, 0);
+
+            let runs = query_runs_forward(conn, &KeyCursor::default(), 100)
+                .expect("runs forward with malformed timestamps");
+            assert_eq!(runs.len(), 1);
+            assert_eq!(runs[0].requested_at, 0);
+            assert_eq!(runs[0].completed_at, None);
+            assert_eq!(runs[0].wm_ms(), 0);
+
+            let messages = query_messages_forward(conn, &KeyCursor::default(), 100)
+                .expect("messages forward with malformed timestamps");
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].created_at, 0);
+            assert_eq!(messages[0].updated_at, 0);
+
+            let turn_items = query_turn_items_forward(conn, &KeyCursor::default(), 100)
+                .expect("turn items forward with malformed timestamps");
+            assert_eq!(turn_items.len(), 1);
+            assert_eq!(turn_items[0].updated_at, 0);
+
+            assert_eq!(latest_thread_cursor(conn).expect("latest threads").wm_ms, 0);
+            assert_eq!(
+                latest_provider_thread_cursor(conn).expect("latest provider threads"),
+                KeyCursor {
+                    wm_ms: 0,
+                    last_id: "pt-bad".to_string()
+                }
+            );
+            assert_eq!(latest_run_cursor(conn).expect("latest runs").wm_ms, 0);
+            assert_eq!(
+                latest_message_cursor(conn).expect("latest messages").wm_ms,
+                0
+            );
+            assert_eq!(
+                latest_turn_item_cursor(conn)
+                    .expect("latest turn items")
+                    .wm_ms,
+                0
+            );
+        }
+
+        let mut source = source_for(&db, &config);
+        let page = source
+            .poll(&T3Cursor::default(), &PollLimits::new(100), T)
+            .expect("poll with NULL/malformed timestamps");
+        assert!(page.cursor.initialized);
+        assert_eq!(count_type(&page.events, "session_archived"), 0);
+        assert_eq!(count_type(&page.events, "session_resumed"), 1);
+        assert_eq!(count_type(&page.events, "run_started"), 1);
+        for event in &page.events {
+            assert_eq!(event.ts, "1970-01-01T00:00:00.000Z");
+            chrono::DateTime::parse_from_rfc3339(&event.ts).expect("rfc3339 zero ts");
+        }
+    }
+
+    #[test]
+    fn legacy_integer_epoch_ms_timestamps_are_supported() {
+        let db = TestDb::new_legacy_integer();
+        let config = test_config();
+        db.insert_thread(
+            "thread-int",
+            Some("antigravity"),
+            T + 100,
+            T + 250,
+            None,
+            None,
+        );
+        db.insert_run(
+            "run-int",
+            "thread-int",
+            "antigravity",
+            None,
+            "running",
+            T + 200,
+            None,
+        );
+        db.insert_message(
+            "msg-int",
+            "thread-int",
+            Some("run-int"),
+            "user",
+            false,
+            T + 150,
+            T + 200,
+        );
+
+        let stored_type: String = db
+            .conn()
+            .query_row(
+                "SELECT typeof(updated_at) FROM orchestration_v2_projection_threads \
+                 WHERE thread_id = 'thread-int'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read legacy stored type");
+        assert_eq!(stored_type, "integer");
+
+        let mut source = source_for(&db, &config);
+        let page = source
+            .poll(&T3Cursor::default(), &PollLimits::new(100), T + 10_000)
+            .expect("bootstrap poll must accept legacy integer epoch-ms timestamps");
+        assert!(page.cursor.initialized);
+        assert_eq!(page.cursor.threads_scan.wm_ms, T + 250);
+        assert_eq!(page.cursor.runs_scan.wm_ms, T + 200);
+        assert_eq!(page.cursor.messages_scan.wm_ms, T + 200);
+        let resumed = page
+            .events
+            .iter()
+            .find(|event| event.event_type == "session_resumed")
+            .expect("legacy bootstrap session_resumed");
+        assert_eq!(resumed.ts, iso_ms(T + 250));
+
+        db.insert_message(
+            "msg-int-2",
+            "thread-int",
+            Some("run-int"),
+            "assistant",
+            false,
+            T + 333,
+            T + 456,
+        );
+        let page = source
+            .poll(&page.cursor, &PollLimits::new(100), T + 10_100)
+            .expect("incremental poll with legacy integer epoch-ms timestamps");
+        assert_eq!(page.cursor.messages_scan.wm_ms, T + 456);
+        let activity = page
+            .events
+            .iter()
+            .find(|event| event.event_type == "session_activity")
+            .expect("legacy incremental session_activity");
+        assert_eq!(activity.ts, iso_ms(T + 333));
+    }
+
+    #[test]
+    fn iso_text_streaming_updates_and_run_lifecycle() {
+        let db = TestDb::new();
+        let config = test_config();
+        let mut source = source_for(&db, &config);
+        let mut cursor = bootstrap_empty(&mut source, T);
+
+        db.insert_thread("thread-life", Some("antigravity"), T + 1, T + 1, None, None);
+        db.insert_provider_session(
+            "ps-life",
+            "thread-life",
+            "antigravity",
+            Some("claude-sonnet-4-5"),
+            T + 2,
+        );
+        db.insert_run(
+            "run-life",
+            "thread-life",
+            "antigravity",
+            None,
+            "running",
+            T + 10,
+            None,
+        );
+        let page = source
+            .poll(&cursor, &PollLimits::new(100), T + 1_000)
+            .expect("poll run start with ISO text timestamps");
+        cursor = page.cursor;
+        assert_eq!(count_type(&page.events, "run_started"), 1);
+        let started = page
+            .events
+            .iter()
+            .find(|event| event.event_type == "run_started")
+            .expect("run_started event");
+        assert_eq!(started.ts, iso_ms(T + 10));
+
+        db.insert_message(
+            "msg-life",
+            "thread-life",
+            Some("run-life"),
+            "assistant",
+            true,
+            T + 20,
+            T + 20,
+        );
+        let page = source
+            .poll(&cursor, &PollLimits::new(100), T + 2_000)
+            .expect("poll streaming message with ISO text timestamps");
+        cursor = page.cursor;
+        assert_eq!(count_type(&page.events, "session_activity"), 0);
+        assert!(cursor.open_messages.contains_key("msg-life"));
+        assert_eq!(cursor.messages_scan.wm_ms, T + 20);
+
+        db.set_message_streaming("msg-life", false);
+        db.update_run("run-life", "completed", Some(T + 40));
+        let page = source
+            .poll(&cursor, &PollLimits::new(100), T + 3_000)
+            .expect("poll finalized streaming message and completed run");
+        cursor = page.cursor;
+        assert_eq!(count_type(&page.events, "run_finished"), 1);
+        let finished = page
+            .events
+            .iter()
+            .find(|event| event.event_type == "run_finished")
+            .expect("run_finished event");
+        assert_eq!(finished.ts, iso_ms(T + 40));
+        assert_eq!(cursor.runs_scan.wm_ms, T + 40);
+        assert!(cursor.open_messages.is_empty());
+        let activity = page
+            .events
+            .iter()
+            .find(|event| event.event_type == "session_activity")
+            .expect("finalized activity event");
+        assert_eq!(activity.ts, iso_ms(T + 20));
     }
 }
