@@ -40,6 +40,10 @@ pub struct ShadowCollectorConfig {
     pub poll_interval_ms: u64,
     #[serde(default)]
     pub sources: Vec<AgentLogSource>,
+    /// Optional `[sqlite]` profile section (F08-07, `windows-sqlite`).
+    /// Legacy configs without `[sqlite]` keep loading unchanged.
+    #[serde(default)]
+    pub sqlite: Option<crate::shadow::SqliteShadowConfig>,
 }
 
 impl Default for ShadowCollectorConfig {
@@ -48,6 +52,7 @@ impl Default for ShadowCollectorConfig {
             bus_url: "http://127.0.0.1:8081".to_string(),
             project_id: "default".to_string(),
             poll_interval_ms: 2500,
+            sqlite: None,
             sources: vec![
                 AgentLogSource {
                     name: "claude_code".to_string(),

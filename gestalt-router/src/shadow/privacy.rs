@@ -211,9 +211,19 @@ pub fn build_event(
     let redacted = redact_sensitive_snippet(summary_template);
     let summary = truncate_chars(&redacted, MAX_SUMMARY_CHARS);
 
-    let base_metadata = |minimal: bool| -> Value {
+    let event_id = deterministic_event_id(
+        EVENT_SCHEMA_VERSION,
+        &project,
+        ctx.generation,
+        &alias,
+        &safe_event_type,
+        logical_key,
+    );
+
+    let base_metadata = |minimal: bool, event_id: &str| -> Value {
         let mut obj = Map::new();
         obj.insert("schema_version".into(), Value::from(EVENT_SCHEMA_VERSION));
+        obj.insert("event_id".into(), Value::from(event_id.to_string()));
         if !minimal {
             obj.insert("transport".into(), Value::from("sqlite"));
             obj.insert("kind".into(), Value::from("execution"));
@@ -228,24 +238,15 @@ pub fn build_event(
         Value::Object(obj)
     };
 
-    let mut metadata = base_metadata(false);
+    let mut metadata = base_metadata(false, &event_id);
     if serialized_len(&metadata)? > MAX_METADATA_BYTES {
-        metadata = base_metadata(true);
+        metadata = base_metadata(true, &event_id);
     }
     if serialized_len(&metadata)? > MAX_METADATA_BYTES {
         return Err(ShadowSourceError::Privacy(
             "metadata exceeds size limit after fallback".to_string(),
         ));
     }
-
-    let event_id = deterministic_event_id(
-        EVENT_SCHEMA_VERSION,
-        &project,
-        ctx.generation,
-        &alias,
-        &safe_event_type,
-        logical_key,
-    );
 
     let event = ShadowEvent {
         event_id,
@@ -260,7 +261,7 @@ pub fn build_event(
 
     if serialized_len_event(&event)? > MAX_EVENT_BYTES {
         // Retry once with a minimal metadata object and a short alias-only summary.
-        let minimal = base_metadata(true);
+        let minimal = base_metadata(true, &event.event_id);
         let fallback_summary = truncate_chars(
             &redact_sensitive_snippet(&format!("session {alias} {event_type} model={safe_model}")),
             MAX_SUMMARY_CHARS,
