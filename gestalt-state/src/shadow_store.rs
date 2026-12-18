@@ -28,6 +28,13 @@ use crate::statedb::StateDb;
 /// Maximum accepted size (in bytes) for an opaque JSON payload.
 pub const SHADOW_MAX_PAYLOAD_BYTES: usize = 16 * 1024;
 
+/// Maximum accepted size (in bytes) for a serialized source cursor.
+///
+/// Cursors are internal collector state (dedup maps, tracked sessions, scan
+/// watermarks) and legitimately grow much larger than event/aggregate payloads
+/// (e.g. T3 projections with dozens of tracked threads/messages).
+pub const SHADOW_MAX_CURSOR_BYTES: usize = 1024 * 1024;
+
 /// Default retention for seen markers, receipts and delivered rows.
 pub const SHADOW_DEFAULT_RETENTION_DAYS: i64 = 30;
 
@@ -436,7 +443,7 @@ impl ShadowStore {
         require_non_empty("source", source)?;
         require_non_empty("entity", entity)?;
         require_non_empty("partition", partition)?;
-        validate_json_payload("cursor_json", cursor_json)?;
+        validate_json_payload_with_limit("cursor_json", cursor_json, SHADOW_MAX_CURSOR_BYTES)?;
 
         self.db.execute_transaction(|tx| {
             tx.execute(
@@ -1222,11 +1229,15 @@ fn require_non_empty(field: &str, value: &str) -> Result<()> {
 }
 
 fn validate_json_payload(field: &str, payload: &str) -> Result<()> {
-    if payload.len() > SHADOW_MAX_PAYLOAD_BYTES {
+    validate_json_payload_with_limit(field, payload, SHADOW_MAX_PAYLOAD_BYTES)
+}
+
+fn validate_json_payload_with_limit(field: &str, payload: &str, max_bytes: usize) -> Result<()> {
+    if payload.len() > max_bytes {
         bail!(
             "{field} exceeds maximum size ({} > {} bytes)",
             payload.len(),
-            SHADOW_MAX_PAYLOAD_BYTES
+            max_bytes
         );
     }
     serde_json::from_str::<Value>(payload).with_context(|| format!("{field} is not valid JSON"))?;
@@ -1467,6 +1478,26 @@ mod tests {
 
         assert!(store
             .upsert_cursor("claude-code", "bad", "default", "not-json", ts(4))
+            .is_err());
+
+        // Cursors may exceed the generic event/aggregate payload cap (T3
+        // projections track many threads) up to SHADOW_MAX_CURSOR_BYTES.
+        let large_cursor = format!("{{\"data\":\"{}\"}}", "x".repeat(SHADOW_MAX_PAYLOAD_BYTES));
+        store
+            .upsert_cursor("t3", "t3", "v1", &large_cursor, ts(5))
+            .expect("large cursor accepted");
+        assert_eq!(
+            store
+                .get_cursor("t3", "t3", "v1")
+                .expect("get large cursor")
+                .expect("large cursor exists")
+                .cursor_json
+                .len(),
+            large_cursor.len()
+        );
+        let too_large_cursor = format!("{{\"data\":\"{}\"}}", "x".repeat(SHADOW_MAX_CURSOR_BYTES));
+        assert!(store
+            .upsert_cursor("t3", "too-large", "v1", &too_large_cursor, ts(6))
             .is_err());
     }
 
