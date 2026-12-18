@@ -777,6 +777,14 @@ pub enum ObserveAction {
         /// Override bus_url from .gestalt/collectors.toml
         #[arg(long)]
         bus_url: Option<String>,
+
+        /// Collector profile: "legacy" (log tail) or "windows-sqlite" (SQLite + outbox)
+        #[arg(long, default_value = "legacy")]
+        profile: String,
+
+        /// Override local ShadowStore state DB path (windows-sqlite profile)
+        #[arg(long)]
+        state_db: Option<PathBuf>,
     },
 }
 
@@ -2614,16 +2622,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Some(ObserveAction::Collect {
                     once: collect_once,
                     bus_url,
+                    profile,
+                    state_db,
                 }) => {
                     let repo_root = std::env::current_dir()?;
                     let guard = shutdown.register_task("shadow-collector");
-                    commands::shadow::run_collect(
-                        repo_root,
-                        collect_once,
-                        bus_url,
-                        shutdown.wait_for_shutdown(),
-                    )
-                    .await?;
+                    match profile.as_str() {
+                        "legacy" => {
+                            commands::shadow::run_collect(
+                                repo_root,
+                                collect_once,
+                                bus_url,
+                                shutdown.wait_for_shutdown(),
+                            )
+                            .await?;
+                        },
+                        commands::shadow_sqlite::PROFILE_WINDOWS_SQLITE => {
+                            commands::shadow_sqlite::run_sqlite_collect(
+                                repo_root,
+                                collect_once,
+                                bus_url,
+                                state_db,
+                                shutdown.wait_for_shutdown(),
+                            )
+                            .await?;
+                        },
+                        other => {
+                            return Err(format!(
+                                "unsupported --profile '{other}' (supported: legacy, windows-sqlite)"
+                            )
+                            .into());
+                        },
+                    }
                     guard.finish();
                     return Ok(());
                 },
