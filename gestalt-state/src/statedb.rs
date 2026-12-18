@@ -1,7 +1,7 @@
 use crate::schema::{AgentRecord, FileLock, RunRecord, TimelineEvent};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -930,6 +930,37 @@ impl StateDb {
         }
 
         Ok(events)
+    }
+
+    /// Fetch a single timeline event by its sequence number, if present.
+    pub fn get_timeline_event_by_seq(&self, seq: i64) -> Result<Option<TimelineEvent>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT seq, run_id, agent_id, event_type, payload, created_at, dedup_hash, project
+                 FROM timeline WHERE seq = ?1",
+            )
+            .context("Failed to prepare get_timeline_event_by_seq query")?;
+        let event = stmt
+            .query_row(rusqlite::params![seq], |row| {
+                let seq: i64 = row.get(0)?;
+                let created_at_str: String = row.get(5)?;
+                Ok(TimelineEvent {
+                    seq: Some(seq),
+                    run_id: row.get(1)?,
+                    agent_id: row.get(2)?,
+                    event_type: row.get(3)?,
+                    payload: row.get(4)?,
+                    created_at: created_at_str
+                        .parse::<DateTime<Utc>>()
+                        .unwrap_or_else(|_| Utc::now()),
+                    dedup_hash: row.get(6)?,
+                    project: row.get(7)?,
+                })
+            })
+            .optional()
+            .context("Failed to read timeline event by seq")?;
+        Ok(event)
     }
 }
 

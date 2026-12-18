@@ -4,6 +4,8 @@
 pub mod api_routes;
 #[path = "../src/bus.rs"]
 pub mod bus;
+#[path = "../src/xavier_delivery_worker.rs"]
+pub mod xavier_delivery_worker;
 
 use axum::{
     body::Body,
@@ -23,6 +25,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tower::ServiceExt;
+use xavier_delivery_worker::process_due_deliveries;
 
 #[derive(Debug, Clone)]
 struct CapturedRequest {
@@ -271,7 +274,8 @@ async fn f08_batch_verified_delivery_marks_verified_with_mock_xavier() {
     let (listener, url) = bind_mock().await;
     let captured = Arc::new(Mutex::new(Vec::new()));
     let handle = spawn_mock(listener, captured.clone(), 200);
-    let app = app_with(&db, Some(store.clone()), Some(sink_for(&url)));
+    let sink = sink_for(&url);
+    let app = app_with(&db, Some(store.clone()), Some(sink.clone()));
 
     let event = f08_event("shadow-opencode", "verified delivery", "evt-verified-1");
     let (status, body) = post_batch(app, &[event]).await;
@@ -279,7 +283,29 @@ async fn f08_batch_verified_delivery_marks_verified_with_mock_xavier() {
     assert_eq!(body["accepted"], 1);
     assert_eq!(body["receipts"][0]["accepted"], true);
 
-    let row = wait_for_delivery_state(&store, "evt-verified-1", "verified").await;
+    let pending = store
+        .get_xavier_delivery("evt-verified-1")
+        .expect("read delivery")
+        .expect("delivery row");
+    assert_eq!(pending.state, "pending");
+    assert_eq!(captured_count(&captured), 0, "handler must not send F08");
+
+    let report = process_due_deliveries(
+        &store,
+        &sink,
+        &db,
+        chrono::Utc::now() + chrono::Duration::seconds(1),
+        16,
+    )
+    .await
+    .expect("process due deliveries");
+    assert_eq!(report.processed, 1);
+    assert_eq!(report.verified, 1);
+
+    let row = store
+        .get_xavier_delivery("evt-verified-1")
+        .expect("read delivery")
+        .expect("delivery row");
     assert_eq!(row.remote_id.as_deref(), Some("mem-1"));
     assert!(row.verified_at.is_some());
     assert_eq!(row.last_error, None);
@@ -302,14 +328,31 @@ async fn f08_batch_get_404_leaves_retry_not_verified() {
     let (listener, url) = bind_mock().await;
     let captured = Arc::new(Mutex::new(Vec::new()));
     let handle = spawn_mock(listener, captured.clone(), 404);
-    let app = app_with(&db, Some(store.clone()), Some(sink_for(&url)));
+    let sink = sink_for(&url);
+    let app = app_with(&db, Some(store.clone()), Some(sink.clone()));
 
     let event = f08_event("shadow-opencode", "quota suspected", "evt-retry-1");
     let (status, body) = post_batch(app, &[event]).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["accepted"], 1);
 
-    let row = wait_for_delivery_state(&store, "evt-retry-1", "retry").await;
+    let report = process_due_deliveries(
+        &store,
+        &sink,
+        &db,
+        chrono::Utc::now() + chrono::Duration::seconds(1),
+        16,
+    )
+    .await
+    .expect("process due deliveries");
+    assert_eq!(report.processed, 1);
+    assert_eq!(report.unverified, 1);
+
+    let row = store
+        .get_xavier_delivery("evt-retry-1")
+        .expect("read delivery")
+        .expect("delivery row");
+    assert_eq!(row.state, "retry");
     assert_eq!(row.verified_at, None);
     assert_eq!(row.attempts, 1);
     assert!(row
@@ -372,7 +415,8 @@ async fn mixed_batch_sends_f08_once_and_legacy_once() {
     let (listener, url) = bind_mock().await;
     let captured = Arc::new(Mutex::new(Vec::new()));
     let handle = spawn_mock(listener, captured.clone(), 200);
-    let app = app_with(&db, Some(store.clone()), Some(sink_for(&url)));
+    let sink = sink_for(&url);
+    let app = app_with(&db, Some(store.clone()), Some(sink.clone()));
 
     let events = vec![
         f08_event("shadow-opencode", "mixed f08", "evt-mixed-f08"),
@@ -384,7 +428,32 @@ async fn mixed_batch_sends_f08_once_and_legacy_once() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["accepted"], 2);
 
-    let _ = wait_for_delivery_state(&store, "evt-mixed-f08", "verified").await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while captured_count(&captured) < 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "legacy sink was never called"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        captured_count(&captured),
+        1,
+        "F08 batch event must wait for the recovery worker"
+    );
+    let report = process_due_deliveries(
+        &store,
+        &sink,
+        &db,
+        chrono::Utc::now() + chrono::Duration::seconds(1),
+        16,
+    )
+    .await
+    .expect("process due deliveries");
+    assert_eq!(report.processed, 1);
+    assert_eq!(report.verified, 1);
+
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while captured_count(&captured) < 3 {
         assert!(
@@ -414,22 +483,44 @@ async fn replay_f08_does_not_resend_or_reenqueue_delivery() {
     let captured = Arc::new(Mutex::new(Vec::new()));
     let handle = spawn_mock(listener, captured.clone(), 200);
     let event = f08_event("shadow-opencode", "replay me", "evt-replay-1");
+    let sink = sink_for(&url);
 
-    let app = app_with(&db, Some(store.clone()), Some(sink_for(&url)));
+    let app = app_with(&db, Some(store.clone()), Some(sink.clone()));
     let (status, first) = post_batch(app, std::slice::from_ref(&event)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(first["accepted"], 1);
-    let _ = wait_for_delivery_state(&store, "evt-replay-1", "verified").await;
+    let report = process_due_deliveries(
+        &store,
+        &sink,
+        &db,
+        chrono::Utc::now() + chrono::Duration::seconds(1),
+        16,
+    )
+    .await
+    .expect("process due deliveries");
+    assert_eq!(report.processed, 1);
+    assert_eq!(report.verified, 1);
     let baseline = captured_count(&captured);
     assert_eq!(baseline, 2);
 
-    let app_replay = app_with(&db, Some(store.clone()), Some(sink_for(&url)));
+    let app_replay = app_with(&db, Some(store.clone()), Some(sink.clone()));
     let (status, second) = post_batch(app_replay, &[event]).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(second["accepted"], 0);
     assert_eq!(second["deduped"], 1);
     assert_eq!(second["receipts"][0]["duplicate"], true);
     assert_eq!(second["receipts"][0]["accepted"], false);
+
+    let replay_report = process_due_deliveries(
+        &store,
+        &sink,
+        &db,
+        chrono::Utc::now() + chrono::Duration::seconds(2),
+        16,
+    )
+    .await
+    .expect("process due deliveries after replay");
+    assert_eq!(replay_report.processed, 0);
 
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(
