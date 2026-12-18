@@ -28,20 +28,17 @@ pub const SHADOW_EVENT_ID_MAX_LEN: usize = 128;
 
 /// Extract the durable shadow event identifier from a bus event's metadata.
 ///
-/// Reads `metadata["event_id"]`; falls back to `metadata["dedup_key"]` only
-/// when `event_id` is absent or `null`. The value must be a non-empty string
-/// of at most [`SHADOW_EVENT_ID_MAX_LEN`] bytes using only safe characters
-/// `[A-Za-z0-9._:-]`. Any other value returns `None`, which keeps the legacy
-/// timeline dedup behavior for that event.
+/// Reads `metadata["event_id"]` only. Legacy collectors put a `dedup_key`
+/// (`shadow-…`) in metadata; that is intentionally NOT treated as an F08
+/// event id so legacy events keep the timeline hash dedup and blind sink path.
+/// The value must be a non-empty string of at most
+/// [`SHADOW_EVENT_ID_MAX_LEN`] bytes using only safe characters
+/// `[A-Za-z0-9._:-]`. Any other value returns `None`.
 pub fn extract_shadow_event_id(ev: &BusEvent) -> Option<String> {
     let map = ev.metadata.as_object()?;
     let candidate = match map.get("event_id") {
         Some(serde_json::Value::String(s)) => s,
-        Some(serde_json::Value::Null) | None => match map.get("dedup_key") {
-            Some(serde_json::Value::String(s)) => s,
-            _ => return None,
-        },
-        Some(_) => return None,
+        _ => return None,
     };
     validate_shadow_event_id(candidate).map(str::to_string)
 }
@@ -375,21 +372,18 @@ mod tests {
     }
 
     #[test]
-    fn extract_shadow_event_id_prefers_event_id_and_validates() {
+    fn extract_shadow_event_id_uses_event_id_only_and_validates() {
         let ev = BusEvent::new("a", "run_finished", "s")
             .with_metadata(serde_json::json!({"event_id": "evt-1", "dedup_key": "key-1"}));
         assert_eq!(extract_shadow_event_id(&ev).as_deref(), Some("evt-1"));
 
-        // Fallback to dedup_key when event_id is absent/null.
-        let fallback = BusEvent::new("a", "run_finished", "s")
-            .with_metadata(serde_json::json!({"dedup_key": "key-1"}));
-        assert_eq!(extract_shadow_event_id(&fallback).as_deref(), Some("key-1"));
-        let null_fallback = BusEvent::new("a", "run_finished", "s")
+        // Legacy collectors use metadata.dedup_key (shadow-...): never F08.
+        let legacy = BusEvent::new("a", "run_finished", "s")
+            .with_metadata(serde_json::json!({"dedup_key": "shadow-abc123"}));
+        assert_eq!(extract_shadow_event_id(&legacy), None);
+        let null_event_id = BusEvent::new("a", "run_finished", "s")
             .with_metadata(serde_json::json!({"event_id": null, "dedup_key": "key-2"}));
-        assert_eq!(
-            extract_shadow_event_id(&null_fallback).as_deref(),
-            Some("key-2")
-        );
+        assert_eq!(extract_shadow_event_id(&null_event_id), None);
 
         // Allowed safe charset includes . _ : -
         let safe = BusEvent::new("a", "run_finished", "s")
