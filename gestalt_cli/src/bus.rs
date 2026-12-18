@@ -31,6 +31,7 @@ use axum::{
 use gestalt_router::{
     event_bus::{extract_shadow_event_id, handle_event, handle_events_batch, BusEvent},
     health::{HealthCache, HealthReport, HealthStatus},
+    xavier_delivery::deliver_event_verified,
     xavier_sink::XavierEventSink,
 };
 use gestalt_state::{ShadowStore, StateDb};
@@ -181,6 +182,18 @@ pub fn build_router(state: BusState) -> Router {
         .route("/api/dashboard/thinking", get(dashboard_thinking_http))
         .route("/api/dashboard/quota", get(dashboard_quota_http))
         .route("/api/health/providers", get(providers_health_http))
+        .route(
+            "/api/observe/status",
+            get(crate::api_routes::observe_status::observe_status_http),
+        )
+        .route(
+            "/api/observe/sessions",
+            get(crate::api_routes::observe_status::observe_sessions_http),
+        )
+        .route(
+            "/api/observe/delivery/{event_id}",
+            get(crate::api_routes::observe_status::observe_delivery_http),
+        )
         .layer(middleware::from_fn(auth_middleware))
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .with_state(state)
@@ -191,9 +204,15 @@ pub async fn handle_event_http(
     State(state): State<BusState>,
     Json(ev): Json<BusEvent>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-    let result = handle_event(&state.db, &ev, state.sink.as_deref())
-        .await
-        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let shadow_id = extract_shadow_event_id(&ev);
+    // F08 events use verified delivery through `xavier_deliveries`; only legacy
+    // events without a valid shadow id keep the blind legacy sink.
+    let result = if shadow_id.is_some() {
+        handle_event(&state.db, &ev, None).await
+    } else {
+        handle_event(&state.db, &ev, state.sink.as_deref()).await
+    }
+    .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     // WS publish hook: publish the BusEvent to the WS stream
     let ev_ws = gestalt_router::ws::gestalt_ws::BusEvent {
@@ -207,6 +226,47 @@ pub async fn handle_event_http(
         ts: ev.ts.clone(),
     };
     gestalt_router::ws::gestalt_ws::publish_to_all_adapters(&ev_ws);
+
+    if let (Some(_seq), Some(event_id), Some(store)) =
+        (result, shadow_id.as_deref(), state.shadow_store.as_ref())
+    {
+        let now = chrono::Utc::now();
+        match store.enqueue_xavier_delivery(event_id, receipt_source(&ev), now, now) {
+            Ok(true) => {
+                if let Some(sink) = state.sink.clone() {
+                    let store = store.clone();
+                    let event_id = event_id.to_string();
+                    let ev_bg = ev.clone();
+                    tokio::spawn(async move {
+                        let now = chrono::Utc::now();
+                        if let Err(e) =
+                            deliver_event_verified(&store, sink.as_ref(), &ev_bg, &event_id, now)
+                                .await
+                        {
+                            warn!(
+                                event_id = %event_id,
+                                error = %e,
+                                "verified Xavier delivery failed for event (kept in xavier_deliveries)"
+                            );
+                        }
+                    });
+                }
+            },
+            Ok(false) => {
+                info!(
+                    event_id = %event_id,
+                    "Xavier delivery already enqueued; skipping duplicate enqueue"
+                );
+            },
+            Err(e) => {
+                warn!(
+                    event_id = %event_id,
+                    error = %e,
+                    "failed to enqueue Xavier delivery (event preserved in StateDb)"
+                );
+            },
+        }
+    }
 
     match result {
         Some(seq) => Ok(Json(serde_json::json!({
@@ -319,7 +379,9 @@ pub async fn handle_events_batch_http(
 
     let pending_events: Vec<BusEvent> =
         pending_indices.iter().map(|&i| events[i].clone()).collect();
-    let persisted = handle_events_batch(&state.db, &pending_events, state.sink.clone())
+    // Persist only; Xavier dispatch is decided per event below so F08 events
+    // never go through the blind legacy sink and legacy events keep working.
+    let persisted = handle_events_batch(&state.db, &pending_events, None)
         .await
         .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
@@ -453,6 +515,8 @@ pub async fn handle_events_batch_http(
 
     let mut accepted = 0usize;
     let mut deduped = 0usize;
+    let mut f08_deliveries: Vec<(BusEvent, String)> = Vec::new();
+    let mut legacy_sink_events: Vec<BusEvent> = Vec::new();
     for (i, receipt) in receipts.iter().enumerate() {
         if receipt.accepted {
             accepted += 1;
@@ -468,8 +532,73 @@ pub async fn handle_events_batch_http(
                 ts: ev.ts.clone(),
             };
             gestalt_router::ws::gestalt_ws::publish_to_all_adapters(&ev_ws);
+
+            match (event_ids[i].as_deref(), state.shadow_store.as_ref()) {
+                (Some(event_id), Some(store)) => {
+                    let now = chrono::Utc::now();
+                    if let Err(e) =
+                        store.enqueue_xavier_delivery(event_id, receipt_source(ev), now, now)
+                    {
+                        warn!(
+                            event_id = %event_id,
+                            error = %e,
+                            "failed to enqueue Xavier delivery for batch event (event preserved in StateDb)"
+                        );
+                    }
+                    if state.sink.is_some() {
+                        f08_deliveries.push((ev.clone(), event_id.to_string()));
+                    }
+                },
+                (Some(_event_id), None) => {
+                    // F08 event without a shadow store: never fall back to the
+                    // blind legacy sink (avoids double/unverified delivery).
+                },
+                (None, _) => {
+                    if state.sink.is_some() {
+                        legacy_sink_events.push(ev.clone());
+                    }
+                },
+            }
         } else {
             deduped += 1;
+        }
+    }
+
+    if !f08_deliveries.is_empty() {
+        if let Some(sink) = state.sink.clone() {
+            if let Some(store) = state.shadow_store.clone() {
+                tokio::spawn(async move {
+                    for (ev, event_id) in f08_deliveries {
+                        let now = chrono::Utc::now();
+                        if let Err(e) =
+                            deliver_event_verified(&store, sink.as_ref(), &ev, &event_id, now).await
+                        {
+                            warn!(
+                                event_id = %event_id,
+                                error = %e,
+                                "verified Xavier delivery failed for batch event (kept in xavier_deliveries)"
+                            );
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    if !legacy_sink_events.is_empty() {
+        if let Some(sink) = state.sink.clone() {
+            tokio::spawn(async move {
+                for ev in legacy_sink_events {
+                    if let Err(e) = sink.sink(&ev).await {
+                        warn!(
+                            agent = %ev.agent,
+                            event_type = %ev.event_type,
+                            error = %e,
+                            "Xavier legacy sink failed for batch event (event preserved in StateDb)"
+                        );
+                    }
+                }
+            });
         }
     }
 
