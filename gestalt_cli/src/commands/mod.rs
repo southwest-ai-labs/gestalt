@@ -7,5 +7,6 @@ pub mod doctor_nix;
 pub mod observe_install;
 pub mod review_quota;
 pub mod shadow;
+pub mod shadow_sqlite;
 pub mod status_tui;
 pub mod telemetry;
