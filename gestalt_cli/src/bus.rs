@@ -132,7 +132,7 @@ pub async fn auth_middleware(mut req: Request, next: Next) -> axum::response::Re
         match bus_security().authorize(expected.as_deref(), presented.as_deref()) {
             AuthOutcome::Allowed => {
                 req.extensions_mut().insert(Authenticated);
-            }
+            },
             outcome => {
                 let message = if outcome == AuthOutcome::MisconfiguredMissingToken {
                     "Bus token required but not configured"
@@ -144,7 +144,7 @@ pub async fn auth_middleware(mut req: Request, next: Next) -> axum::response::Re
                     Json(serde_json::json!({"error": "Unauthorized", "message": message})),
                 )
                     .into_response();
-            }
+            },
         }
     }
 
@@ -227,7 +227,7 @@ pub async fn handle_event_http(
                 "deduped": true,
                 "ts": ev.ts,
             })))
-        }
+        },
     }
 }
 
@@ -303,15 +303,15 @@ pub async fn handle_events_batch_http(
                         seq: Some(existing.timeline_seq),
                     });
                     continue;
-                }
-                Ok(None) => {}
+                },
+                Ok(None) => {},
                 Err(e) => {
                     warn!(
                         event_id = %event_id,
                         error = %e,
                         "failed to read durable bus receipt; falling back to timeline dedup"
                     );
-                }
+                },
             }
         }
         pending_indices.push(i);
@@ -348,7 +348,7 @@ pub async fn handle_events_batch_http(
                                 duplicate: false,
                                 seq: Some(seq),
                             });
-                        }
+                        },
                         Ok(false) => {
                             // Receipt appeared concurrently; prefer the durable
                             // receipt's sequence and report a duplicate.
@@ -360,14 +360,14 @@ pub async fn handle_events_batch_http(
                                         duplicate: true,
                                         seq: Some(existing.timeline_seq),
                                     });
-                                }
+                                },
                                 Ok(None) => {
                                     receipts[i] = Some(BatchEventReceipt {
                                         accepted: true,
                                         duplicate: false,
                                         seq: Some(seq),
                                     });
-                                }
+                                },
                                 Err(e) => {
                                     warn!(
                                         event_id = %event_id,
@@ -379,9 +379,9 @@ pub async fn handle_events_batch_http(
                                         duplicate: false,
                                         seq: Some(seq),
                                     });
-                                }
+                                },
                             }
-                        }
+                        },
                         Err(e) => {
                             warn!(
                                 event_id = %event_id,
@@ -393,7 +393,7 @@ pub async fn handle_events_batch_http(
                                 duplicate: false,
                                 seq: Some(seq),
                             });
-                        }
+                        },
                     }
                 } else {
                     // Internal hash dedup yielded no seq; if a receipt exists
@@ -406,14 +406,14 @@ pub async fn handle_events_batch_http(
                                 duplicate: true,
                                 seq: Some(existing.timeline_seq),
                             });
-                        }
+                        },
                         Ok(None) => {
                             receipts[i] = Some(BatchEventReceipt {
                                 accepted: false,
                                 duplicate: true,
                                 seq: None,
                             });
-                        }
+                        },
                         Err(e) => {
                             warn!(
                                 event_id = %event_id,
@@ -425,10 +425,10 @@ pub async fn handle_events_batch_http(
                                 duplicate: true,
                                 seq: None,
                             });
-                        }
+                        },
                     }
                 }
-            }
+            },
             _ => {
                 let seq = seqs[i];
                 receipts[i] = Some(BatchEventReceipt {
@@ -436,7 +436,7 @@ pub async fn handle_events_batch_http(
                     duplicate: seq.is_none(),
                     seq,
                 });
-            }
+            },
         }
     }
 
@@ -649,7 +649,7 @@ pub async fn serve(
                 "failed to initialize shadow store; durable batch receipts disabled"
             );
             None
-        }
+        },
     };
 
     // Xavier sink only when a token is configured (never panic).

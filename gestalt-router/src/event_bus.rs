@@ -73,7 +73,7 @@ fn batch_dedup_hash(ev: &BusEvent, shadow_event_id: Option<&str>) -> String {
             hasher.update([0u8]);
             hasher.update(event_id.as_bytes());
             format!("{:x}", hasher.finalize())
-        }
+        },
         None => ev.dedup_hash(),
     }
 }
