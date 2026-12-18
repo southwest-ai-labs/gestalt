@@ -31,7 +31,6 @@ use axum::{
 use gestalt_router::{
     event_bus::{extract_shadow_event_id, handle_event, handle_events_batch, BusEvent},
     health::{HealthCache, HealthReport, HealthStatus},
-    xavier_delivery::deliver_event_verified,
     xavier_sink::XavierEventSink,
 };
 use gestalt_state::{ShadowStore, StateDb};
@@ -230,27 +229,15 @@ pub async fn handle_event_http(
     if let (Some(_seq), Some(event_id), Some(store)) =
         (result, shadow_id.as_deref(), state.shadow_store.as_ref())
     {
+        // F08 events are delivered only by the single background worker that
+        // claims due rows from `xavier_deliveries`; never spawn per-request.
         let now = chrono::Utc::now();
         match store.enqueue_xavier_delivery(event_id, receipt_source(&ev), now, now) {
             Ok(true) => {
-                if let Some(sink) = state.sink.clone() {
-                    let store = store.clone();
-                    let event_id = event_id.to_string();
-                    let ev_bg = ev.clone();
-                    tokio::spawn(async move {
-                        let now = chrono::Utc::now();
-                        if let Err(e) =
-                            deliver_event_verified(&store, sink.as_ref(), &ev_bg, &event_id, now)
-                                .await
-                        {
-                            warn!(
-                                event_id = %event_id,
-                                error = %e,
-                                "verified Xavier delivery failed for event (kept in xavier_deliveries)"
-                            );
-                        }
-                    });
-                }
+                info!(
+                    event_id = %event_id,
+                    "Xavier delivery enqueued for background worker"
+                );
             },
             Ok(false) => {
                 info!(
@@ -515,7 +502,6 @@ pub async fn handle_events_batch_http(
 
     let mut accepted = 0usize;
     let mut deduped = 0usize;
-    let mut f08_deliveries: Vec<(BusEvent, String)> = Vec::new();
     let mut legacy_sink_events: Vec<BusEvent> = Vec::new();
     for (i, receipt) in receipts.iter().enumerate() {
         if receipt.accepted {
@@ -535,6 +521,8 @@ pub async fn handle_events_batch_http(
 
             match (event_ids[i].as_deref(), state.shadow_store.as_ref()) {
                 (Some(event_id), Some(store)) => {
+                    // F08 batch events are enqueued only; the single background
+                    // worker claims and delivers them (no per-batch spawn).
                     let now = chrono::Utc::now();
                     if let Err(e) =
                         store.enqueue_xavier_delivery(event_id, receipt_source(ev), now, now)
@@ -544,9 +532,6 @@ pub async fn handle_events_batch_http(
                             error = %e,
                             "failed to enqueue Xavier delivery for batch event (event preserved in StateDb)"
                         );
-                    }
-                    if state.sink.is_some() {
-                        f08_deliveries.push((ev.clone(), event_id.to_string()));
                     }
                 },
                 (Some(_event_id), None) => {
@@ -561,27 +546,6 @@ pub async fn handle_events_batch_http(
             }
         } else {
             deduped += 1;
-        }
-    }
-
-    if !f08_deliveries.is_empty() {
-        if let Some(sink) = state.sink.clone() {
-            if let Some(store) = state.shadow_store.clone() {
-                tokio::spawn(async move {
-                    for (ev, event_id) in f08_deliveries {
-                        let now = chrono::Utc::now();
-                        if let Err(e) =
-                            deliver_event_verified(&store, sink.as_ref(), &ev, &event_id, now).await
-                        {
-                            warn!(
-                                event_id = %event_id,
-                                error = %e,
-                                "verified Xavier delivery failed for batch event (kept in xavier_deliveries)"
-                            );
-                        }
-                    }
-                });
-            }
         }
     }
 
