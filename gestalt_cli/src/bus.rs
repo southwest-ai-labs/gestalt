@@ -239,7 +239,7 @@ pub async fn handle_events_batch_http(
     State(state): State<BusState>,
     Json(events): Json<Vec<BusEvent>>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-    let seqs = handle_events_batch(&state.db, &events, state.sink.as_deref())
+    let seqs = handle_events_batch(&state.db, &events, state.sink.clone())
         .await
         .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
