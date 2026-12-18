@@ -110,31 +110,16 @@ impl SqliteReader {
     /// Opens `path` read-only, sets `busy_timeout`, enforces `query_only=ON`,
     /// and validates the minimal OpenCode schema.
     pub fn open(path: &Path, busy_timeout_ms: u64) -> Result<Self, ShadowSourceError> {
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn = Connection::open_with_flags(path, flags).map_err(|e| match &e {
-            rusqlite::Error::SqliteFailure(code, _)
-                if matches!(
-                    code.code,
-                    ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
-                ) =>
-            {
-                ShadowSourceError::Busy(e.to_string())
-            },
-            _ => ShadowSourceError::OpenFailed(e.to_string()),
-        })?;
+        open_reader(path, busy_timeout_ms, true)
+    }
 
-        conn.busy_timeout(Duration::from_millis(busy_timeout_ms))
-            .map_err(map_sqlite_error)?;
-        conn.execute_batch("PRAGMA query_only = ON;")
-            .map_err(map_sqlite_error)?;
-
-        validate_schema(&conn)?;
-
-        Ok(Self {
-            path: path.to_path_buf(),
-            conn,
-            busy_timeout_ms,
-        })
+    /// Opens `path` read-only with `busy_timeout` and `query_only=ON` without
+    /// applying the OpenCode-specific schema validation.
+    ///
+    /// Used by other SQLite shadow sources (for example the T3 projection
+    /// source) that validate their own schema before reading.
+    pub fn open_unvalidated(path: &Path, busy_timeout_ms: u64) -> Result<Self, ShadowSourceError> {
+        open_reader(path, busy_timeout_ms, false)
     }
 
     /// Path this reader was opened with.
@@ -202,6 +187,40 @@ impl SqliteReader {
         Err(last_err
             .unwrap_or_else(|| ShadowSourceError::Busy("exhausted busy retries".to_string())))
     }
+}
+
+fn open_reader(
+    path: &Path,
+    busy_timeout_ms: u64,
+    validate_opencode: bool,
+) -> Result<SqliteReader, ShadowSourceError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags).map_err(|e| match &e {
+        rusqlite::Error::SqliteFailure(code, _)
+            if matches!(
+                code.code,
+                ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
+            ) =>
+        {
+            ShadowSourceError::Busy(e.to_string())
+        },
+        _ => ShadowSourceError::OpenFailed(e.to_string()),
+    })?;
+
+    conn.busy_timeout(Duration::from_millis(busy_timeout_ms))
+        .map_err(map_sqlite_error)?;
+    conn.execute_batch("PRAGMA query_only = ON;")
+        .map_err(map_sqlite_error)?;
+
+    if validate_opencode {
+        validate_schema(&conn)?;
+    }
+
+    Ok(SqliteReader {
+        path: path.to_path_buf(),
+        conn,
+        busy_timeout_ms,
+    })
 }
 
 fn validate_schema(conn: &Connection) -> Result<(), ShadowSourceError> {
