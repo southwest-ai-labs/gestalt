@@ -65,6 +65,10 @@
         <h2>Xavier Thinking Insights (<span id="ins-count">0</span>)</h2>
         <div id="insights-box" class="muted">Cargando insights...</div>
       </section>
+      <section>
+        <h2>Observabilidad F08</h2>
+        <div id="observe-box" class="muted">Cargando estado...</div>
+      </section>
     </div>
   </main>
   <script>
@@ -111,6 +115,17 @@
         ).join('') || '<span class="muted">Sin insights pendientes.</span>';
       } catch (err) {
         document.getElementById('insights-box').textContent = 'Error: ' + err.message;
+      }
+      try {
+        const ob = await fetchJson('/api/observe/status');
+        const sh = ob.shadow || {};
+        const xv = sh.xavier || {};
+        const badge = sh.healthy ? 'ok' : 'pending';
+        document.getElementById('observe-box').innerHTML =
+          `<div><span class="badge ${badge}">${esc(sh.health || 'degraded')}</span> · receipts: <strong>${Number(sh.receipts_count) || 0}</strong> · timeline: <strong>${Number(ob.timeline_count) || 0}</strong></div>` +
+          `<div class="muted" style="margin-top:6px;">Xavier verified: ${Number(xv.verified) || 0} · retry: ${Number(xv.retry) || 0} · pending: ${Number(xv.pending) || 0} · sink: ${ob.sink_configured ? 'on' : 'off'}</div>`;
+      } catch (err) {
+        document.getElementById('observe-box').textContent = 'Error: ' + err.message;
       }
     }
     refreshAll();
