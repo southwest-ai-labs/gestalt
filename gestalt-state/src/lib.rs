@@ -8,6 +8,7 @@ pub mod checkpoint;
 pub mod memstate;
 pub mod retention;
 pub mod schema;
+pub mod shadow_store;
 pub mod statedb;
 pub mod transaction;
 pub mod vfs_snapshot;
@@ -15,6 +16,11 @@ pub mod virtual_fs;
 
 pub use memstate::MemState;
 pub use schema::{AgentRecord, AgentState, FileLock, RunRecord, TimelineEvent};
+pub use shadow_store::{
+    OutboxStats, PruneReport, ShadowAggregate, ShadowCursor, ShadowOutboxItem, ShadowReceipt,
+    ShadowSource, ShadowStore, XavierDelivery, XavierDeliveryStats, SHADOW_CLAIM_LEASE_SECS,
+    SHADOW_DEFAULT_RETENTION_DAYS, SHADOW_MAX_PAYLOAD_BYTES,
+};
 #[allow(deprecated)]
 #[deprecated(note = "Use TransactionalStateDb instead")]
 pub use statedb::TransactionalStateDB;
