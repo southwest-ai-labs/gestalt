@@ -118,10 +118,7 @@ impl SqliteReader {
     ///
     /// Used by other SQLite shadow sources (for example the T3 projection
     /// source) that validate their own schema before reading.
-    pub fn open_unvalidated(
-        path: &Path,
-        busy_timeout_ms: u64,
-    ) -> Result<Self, ShadowSourceError> {
+    pub fn open_unvalidated(path: &Path, busy_timeout_ms: u64) -> Result<Self, ShadowSourceError> {
         open_reader(path, busy_timeout_ms, false)
     }
 

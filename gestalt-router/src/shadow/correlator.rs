@@ -26,13 +26,7 @@ const PROVIDER_THREADS_TABLE: &str = "orchestration_v2_projection_provider_threa
 const RUN_ATTEMPTS_TABLE: &str = "orchestration_v2_projection_run_attempts";
 
 fn non_empty_native_id(value: Option<String>) -> Option<String> {
-    value.and_then(|raw| {
-        if raw.trim().is_empty() {
-            None
-        } else {
-            Some(raw)
-        }
-    })
+    value.filter(|raw| !raw.trim().is_empty())
 }
 
 /// Resolves the raw native OpenCode session id for a T3 `provider_thread_id`.
