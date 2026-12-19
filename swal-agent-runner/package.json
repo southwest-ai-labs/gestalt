@@ -12,17 +12,17 @@
   "dependencies": {
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "isomorphic-git": "^1.44.22",
+    "isomorphic-git": "^1.45.12",
     "@webcontainer/api": "^1.6.0",
-    "lucide-react": "^1.86.0"
+    "lucide-react": "^1.93.0"
   },
   "devDependencies": {
-    "vite": "^8.4.1",
+    "vite": "^8.4.4",
     "@vitejs/plugin-react": "^6.3.1",
     "@tailwindcss/vite": "^4.3.5",
     "tailwindcss": "^4.3.5",
     "typescript": "^7.0.2",
-    "@types/react": "^19.3.3",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0"
   }
 }
