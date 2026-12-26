@@ -48,8 +48,10 @@ async fn test_server() -> McpServer {
 
 #[tokio::test]
 async fn test_search_index_and_stats() {
+    let _guard = ENV_LOCK.lock().unwrap();
     let server = test_server().await;
     let dir = tempdir().expect("failed to create temp dir");
+    let _ws_env = EnvRestoreGuard::set("GESTALT_WORKSPACE_ROOT", dir.path().to_str().unwrap());
     let index_path = dir.path().to_string_lossy().to_string();
 
     // 1. Get stats initially (should be 0)
@@ -122,8 +124,10 @@ async fn test_search_index_and_stats() {
 
 #[tokio::test]
 async fn test_bm25_search_tool() {
+    let _guard = ENV_LOCK.lock().unwrap();
     let server = test_server().await;
     let dir = tempdir().expect("failed to create temp dir");
+    let _ws_env = EnvRestoreGuard::set("GESTALT_WORKSPACE_ROOT", dir.path().to_str().unwrap());
     let index_path = dir.path().to_string_lossy().to_string();
 
     // Index a document

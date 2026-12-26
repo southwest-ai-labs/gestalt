@@ -26,9 +26,23 @@ impl ToolHandler for GestaltTimelineQueryHandler {
             .and_then(|v| v.as_str())
             .unwrap_or(":memory:");
 
-        let db = match gestalt_state::StateDb::open(db_path) {
-            Ok(db) => db,
-            Err(e) => return Ok(err_result(format!("Failed to open StateDb: {}", e))),
+        let db = if db_path == ":memory:" {
+            match gestalt_state::StateDb::open(":memory:") {
+                Ok(db) => db,
+                Err(e) => return Ok(err_result(format!("Failed to open StateDb: {}", e))),
+            }
+        } else {
+            if db_path.trim().is_empty() {
+                return Ok(err_result("Error: db_path cannot be empty".to_string()));
+            }
+            let resolved_db_path = match crate::tools::workspace::resolve_workspace_path(db_path) {
+                Ok(p) => p,
+                Err(e) => return Ok(err_result(format!("Error: {}", e))),
+            };
+            match gestalt_state::StateDb::open(&resolved_db_path) {
+                Ok(db) => db,
+                Err(e) => return Ok(err_result(format!("Failed to open StateDb: {}", e))),
+            }
         };
 
         // For empty filters we use None
