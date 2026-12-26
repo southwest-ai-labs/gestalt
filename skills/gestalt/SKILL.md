@@ -12,9 +12,9 @@ Filter timelines, diffs, and bus events in code (`jq` / `python3`) before printi
 
 ## Core Commands
 - Discover subcommands on demand: `gestalt --help`
-- Launch parallel isolated worktree run: `gestalt run <spec.yaml>`
+- Launch parallel isolated worktree run: `gestalt run --task <description> --agents <command>`
 - Check recent synthesized insights (deterministic ThinkingLoop):
-  `gestalt thinking --window 24h`
+  `gestalt thinking --window 1440` (minutes; default `30`)
 - Inspect bus status or shadow collector health:
   `gestalt observe --status`
 - Forward native agent session logs to the Event Bus (read-only, bookmarked):
