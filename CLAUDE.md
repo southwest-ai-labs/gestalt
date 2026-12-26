@@ -7,7 +7,7 @@ first); this file only maps the repo as it is today.
 
 ## Workspace (root `Cargo.toml`)
 
-Edition 2021, `rust-version = "1.89"`, resolver 2, workspace version 0.2.0.
+Edition 2021, `rust-version = "1.89"`, resolver 2, workspace version `1.0.0`.
 12 members:
 
 | Crate | Role |

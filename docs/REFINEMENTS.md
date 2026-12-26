@@ -240,4 +240,4 @@ gestalt doctor --prune <run_id>    # cleanup specific
 ---
 
 *Este documento es el diseño oficial de Gestalt v2.0.0.*
-*Ver docs/REDESIGN.md para el diseño base, y docs/guides/ARCHITECTURE.md para diagramas.*
+*Ver docs/REDESIGN.md para el diseño base, y ARCHITECTURE.md para diagramas.*

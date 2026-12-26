@@ -68,8 +68,13 @@ gestalt run [OPTIONS] --task <TASK>
 
 * **`GESTALT_HOME`**: Customizes the home directory where logs, run metadata, and temporary worktrees are stored (defaults to `~/.gestalt` if not set).
 * **`GESTALT_DATABASE_URL`**: Database connection string for storing run history and agent states (e.g. `file:/tmp/gestalt.db`).
+* **`GESTALT_LLM__PROVIDER`**: Default LLM provider (`openai` or `anthropic`).
+* **`GESTALT_LLM__OPENAI__API_KEY`** / **`GESTALT_LLM__ANTHROPIC__API_KEY`**: API credentials for configured LLM providers.
+* **`GESTALT_LOG_LEVEL`**: Logging verbosity level (e.g., `info`, `debug`).
 * **`XAVIER_URL`**: Base URL of the Xavier context/memory server (defaults to `http://127.0.0.1:8006`).
 * **`XAVIER_CONTEXT`**: Automatically injected by the router into each agent's execution environment, containing up to 5 prior related context objects fetched from Xavier.
+
+See [gestalt_core/src/application/CONFIG.md](../gestalt_core/src/application/CONFIG.md) for the full configuration reference. Note that the compiled CLI binary name is `gestalt_cli` (`./target/release/gestalt_cli` or `cargo run -p gestalt_cli --bin gestalt_cli -- run ...`).
 
 ### Exit Codes
 
