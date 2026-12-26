@@ -209,37 +209,76 @@ impl ToolHandler for SearchCodeHandler {
             return Ok(err_result("Error: pattern is required".to_string()));
         }
 
-        let results = search_code(pattern, path, extensions).await;
-        let output = serde_json::to_string_pretty(&results).unwrap_or_else(|_| "[]".to_string());
-
-        Ok(ok_result(output))
+        match search_code(pattern, path, extensions).await {
+            Ok(results) => {
+                let output =
+                    serde_json::to_string_pretty(&results).unwrap_or_else(|_| "[]".to_string());
+                Ok(ok_result(output))
+            },
+            Err(e) => Ok(err_result(e)),
+        }
     }
 }
 
-async fn search_code(pattern: &str, path: &str, extensions: &str) -> Vec<Value> {
-    let mut results = Vec::new();
-
-    let mut cmd = tokio::process::Command::new("rg");
-    cmd.arg("--json")
+fn build_search_code_command(
+    workspace_root: &std::path::Path,
+    pattern: &str,
+    target_path: &str,
+    validated_extensions: &[String],
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new("rg");
+    cmd.current_dir(workspace_root)
+        .env_remove("RIPGREP_CONFIG_PATH")
+        .arg("--json")
         .arg("--line-number")
         .arg("--no-heading")
         .arg("-m")
-        .arg("20")
-        .arg(pattern)
-        .arg(path);
+        .arg("20");
 
-    // Type filter via --type-add
+    // Type filter via --type-add (must precede `--`)
+    for ext in validated_extensions {
+        cmd.arg("--type-add")
+            .arg(format!("ext:*.{}", ext))
+            .arg("--type")
+            .arg("ext");
+    }
+
+    // Use `-e` before pattern and `--` before path so caller strings are never parsed as flags
+    cmd.arg("-e").arg(pattern).arg("--").arg(target_path);
+    cmd
+}
+
+async fn search_code(pattern: &str, path: &str, extensions: &str) -> Result<Vec<Value>, String> {
+    let workspace_root = crate::tools::run_stream::resolve_workspace_root()?;
+    let target_path = if path.trim().is_empty() { "." } else { path };
+
+    gestalt_core::application::agent::tools::validate_argument_path(target_path, &workspace_root)
+        .map_err(|e| format!("Invalid search path '{}': {}", target_path, e))?;
+
+    let mut validated_extensions = Vec::new();
     if !extensions.is_empty() {
         for ext in extensions.split(',') {
             let ext = ext.trim();
             if !ext.is_empty() {
-                cmd.arg("--type-add")
-                    .arg(format!("ext:*.{}", ext))
-                    .arg("--type")
-                    .arg("ext");
+                if !ext.chars().all(|c| c.is_ascii_alphanumeric()) {
+                    return Err(format!(
+                        "Invalid extension '{}': extensions must contain only alphanumeric characters",
+                        ext
+                    ));
+                }
+                validated_extensions.push(ext.to_string());
             }
         }
     }
+
+    let mut results = Vec::new();
+
+    let mut cmd = tokio::process::Command::from(build_search_code_command(
+        &workspace_root,
+        pattern,
+        target_path,
+        &validated_extensions,
+    ));
 
     let output = cmd
         .stdout(Stdio::piped())
@@ -273,7 +312,7 @@ async fn search_code(pattern: &str, path: &str, extensions: &str) -> Vec<Value> 
         },
     }
 
-    results
+    Ok(results)
 }
 
 /// Git status
@@ -1148,4 +1187,47 @@ pub async fn register_standard_tools(server: &McpServer) -> anyhow::Result<()> {
         .await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_search_code_command;
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    #[test]
+    fn test_build_search_code_command_uses_option_delimiters_and_strips_config_env() {
+        let workspace = Path::new("/tmp/test-workspace");
+        let cmd = build_search_code_command(workspace, "-i", "--files", &["rs".to_string()]);
+
+        assert_eq!(cmd.get_program(), OsStr::new("rg"));
+        assert_eq!(cmd.get_current_dir(), Some(workspace));
+
+        let args: Vec<&str> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(
+            args,
+            vec![
+                "--json",
+                "--line-number",
+                "--no-heading",
+                "-m",
+                "20",
+                "--type-add",
+                "ext:*.rs",
+                "--type",
+                "ext",
+                "-e",
+                "-i",
+                "--",
+                "--files",
+            ]
+        );
+
+        let envs: Vec<(&OsStr, Option<&OsStr>)> = cmd.get_envs().collect();
+        assert!(
+            envs.contains(&(OsStr::new("RIPGREP_CONFIG_PATH"), None)),
+            "Expected RIPGREP_CONFIG_PATH to be explicitly removed, got: {:?}",
+            envs
+        );
+    }
 }
