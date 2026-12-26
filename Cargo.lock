@@ -1382,6 +1382,7 @@ version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "axum",
  "clap",
  "gestalt-search",
  "gestalt-state",
@@ -1391,8 +1392,10 @@ dependencies = [
  "mcp-protocol-sdk",
  "serde",
  "serde_json",
+ "subtle",
  "tempfile",
  "tokio",
+ "tower",
  "tracing",
  "tracing-subscriber",
  "uuid",

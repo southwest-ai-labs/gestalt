@@ -174,6 +174,164 @@ pub fn get_command_timeout(arguments: &HashMap<String, Value>) -> Duration {
     Duration::from_secs(secs)
 }
 
+/// Executes an allowlisted binary directly (without a shell), enforcing workspace
+/// working-directory confinement, output size capping (`MAX_OUTPUT_BYTES`), and timeout.
+pub async fn execute_allowlisted_command(
+    binary: &str,
+    args: &[String],
+    cwd_arg: Option<&str>,
+    timeout_duration: Duration,
+) -> CallToolResult {
+    // 1. Enforce command allowlist
+    let allowed = get_allowed_commands();
+    if !is_command_allowed(binary, &allowed) {
+        return err_result(format!(
+            "Command '{}' is not in the allowed commands list: {:?}",
+            binary, allowed
+        ));
+    }
+
+    // 2. Enforce working-directory confinement
+    let execution_dir = match resolve_working_directory(cwd_arg) {
+        Ok(dir) => dir,
+        Err(e) => return err_result(e),
+    };
+
+    // 3. Spawn structured process without shell interpolation
+    let mut child = match tokio::process::Command::new(binary)
+        .args(args)
+        .current_dir(execution_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return err_result(format!("Failed to spawn process '{}': {}", binary, e));
+        },
+    };
+
+    let stdout = child.stdout.take().expect("Failed to open stdout");
+    let stderr = child.stderr.take().expect("Failed to open stderr");
+
+    let mut stdout_reader = BufReader::new(stdout).lines();
+    let mut stderr_reader = BufReader::new(stderr).lines();
+
+    let mut output = String::new();
+    let mut stdout_done = false;
+    let mut stderr_done = false;
+    let mut truncated = false;
+
+    let stream_future = async {
+        loop {
+            tokio::select! {
+                line = stdout_reader.next_line(), if !stdout_done => {
+                    match line {
+                        Ok(Some(line)) => {
+                            let line_len = line.len() + 1;
+                            if output.len() + line_len > MAX_OUTPUT_BYTES {
+                                let remaining = MAX_OUTPUT_BYTES.saturating_sub(output.len());
+                                if remaining > 0 {
+                                    let mut take_len = 0;
+                                    for (idx, _) in line.char_indices() {
+                                        if idx <= remaining {
+                                            take_len = idx;
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    output.push_str(&line[..take_len]);
+                                }
+                                output.push_str(TRUNCATION_WARNING);
+                                truncated = true;
+                                break;
+                            } else {
+                                output.push_str(&line);
+                                output.push('\n');
+                            }
+                        }
+                        Ok(None) => stdout_done = true,
+                        Err(e) => {
+                            output.push_str(&format!("Error reading stdout: {}\n", e));
+                            stdout_done = true;
+                        }
+                    }
+                }
+                line = stderr_reader.next_line(), if !stderr_done => {
+                    match line {
+                        Ok(Some(line)) => {
+                            let line_len = line.len() + 1;
+                            if output.len() + line_len > MAX_OUTPUT_BYTES {
+                                let remaining = MAX_OUTPUT_BYTES.saturating_sub(output.len());
+                                if remaining > 0 {
+                                    let mut take_len = 0;
+                                    for (idx, _) in line.char_indices() {
+                                        if idx <= remaining {
+                                            take_len = idx;
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    output.push_str(&line[..take_len]);
+                                }
+                                output.push_str(TRUNCATION_WARNING);
+                                truncated = true;
+                                break;
+                            } else {
+                                output.push_str(&line);
+                                output.push('\n');
+                            }
+                        }
+                        Ok(None) => stderr_done = true,
+                        Err(e) => {
+                            output.push_str(&format!("Error reading stderr: {}\n", e));
+                            stderr_done = true;
+                        }
+                    }
+                }
+            }
+            if stdout_done && stderr_done {
+                break;
+            }
+        }
+
+        if truncated {
+            let _ = child.kill().await;
+        }
+
+        let status = match child.wait().await {
+            Ok(s) => s.success(),
+            Err(e) => {
+                output.push_str(&format!("Failed to wait for process: {}\n", e));
+                false
+            },
+        };
+
+        (output, status, truncated)
+    };
+
+    match tokio::time::timeout(timeout_duration, stream_future).await {
+        Ok((out, success, is_trunc)) => {
+            let is_error = if is_trunc { false } else { !success };
+            CallToolResult {
+                content: vec![ContentBlock::text(out)],
+                is_error: Some(is_error),
+                structured_content: None,
+                meta: None,
+            }
+        },
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            err_result(format!(
+                "Command timed out after {} seconds",
+                timeout_duration.as_secs()
+            ))
+        },
+    }
+}
+
 pub struct GestaltRunStreamHandler;
 
 #[async_trait]
@@ -218,160 +376,9 @@ impl ToolHandler for GestaltRunStreamHandler {
             return Ok(err_result("command or program is required".to_string()));
         };
 
-        // 1. Enforce command allowlist
-        let allowed = get_allowed_commands();
-        if !is_command_allowed(&binary, &allowed) {
-            return Ok(err_result(format!(
-                "Command '{}' is not in the allowed commands list: {:?}",
-                binary, allowed
-            )));
-        }
-
-        // 2. Enforce working-directory confinement
         let cwd_arg = arguments.get("cwd").and_then(|v| v.as_str());
-        let execution_dir = match resolve_working_directory(cwd_arg) {
-            Ok(dir) => dir,
-            Err(e) => return Ok(err_result(e)),
-        };
-
-        // 3. Execution timeout
         let timeout_duration = get_command_timeout(&arguments);
 
-        // Spawn structured process without shell interpolation
-        let mut child = match tokio::process::Command::new(&binary)
-            .args(&args)
-            .current_dir(execution_dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(e) => {
-                return Ok(err_result(format!(
-                    "Failed to spawn process '{}': {}",
-                    binary, e
-                )))
-            },
-        };
-
-        let stdout = child.stdout.take().expect("Failed to open stdout");
-        let stderr = child.stderr.take().expect("Failed to open stderr");
-
-        let mut stdout_reader = BufReader::new(stdout).lines();
-        let mut stderr_reader = BufReader::new(stderr).lines();
-
-        let mut output = String::new();
-        let mut stdout_done = false;
-        let mut stderr_done = false;
-        let mut truncated = false;
-
-        let stream_future = async {
-            loop {
-                tokio::select! {
-                    line = stdout_reader.next_line(), if !stdout_done => {
-                        match line {
-                            Ok(Some(line)) => {
-                                let line_len = line.len() + 1;
-                                if output.len() + line_len > MAX_OUTPUT_BYTES {
-                                    let remaining = MAX_OUTPUT_BYTES.saturating_sub(output.len());
-                                    if remaining > 0 {
-                                        let mut take_len = 0;
-                                        for (idx, _) in line.char_indices() {
-                                            if idx <= remaining {
-                                                take_len = idx;
-                                            } else {
-                                                break;
-                                            }
-                                        }
-                                        output.push_str(&line[..take_len]);
-                                    }
-                                    output.push_str(TRUNCATION_WARNING);
-                                    truncated = true;
-                                    break;
-                                } else {
-                                    output.push_str(&line);
-                                    output.push('\n');
-                                }
-                            }
-                            Ok(None) => stdout_done = true,
-                            Err(e) => {
-                                output.push_str(&format!("Error reading stdout: {}\n", e));
-                                stdout_done = true;
-                            }
-                        }
-                    }
-                    line = stderr_reader.next_line(), if !stderr_done => {
-                        match line {
-                            Ok(Some(line)) => {
-                                let line_len = line.len() + 1;
-                                if output.len() + line_len > MAX_OUTPUT_BYTES {
-                                    let remaining = MAX_OUTPUT_BYTES.saturating_sub(output.len());
-                                    if remaining > 0 {
-                                        let mut take_len = 0;
-                                        for (idx, _) in line.char_indices() {
-                                            if idx <= remaining {
-                                                take_len = idx;
-                                            } else {
-                                                break;
-                                            }
-                                        }
-                                        output.push_str(&line[..take_len]);
-                                    }
-                                    output.push_str(TRUNCATION_WARNING);
-                                    truncated = true;
-                                    break;
-                                } else {
-                                    output.push_str(&line);
-                                    output.push('\n');
-                                }
-                            }
-                            Ok(None) => stderr_done = true,
-                            Err(e) => {
-                                output.push_str(&format!("Error reading stderr: {}\n", e));
-                                stderr_done = true;
-                            }
-                        }
-                    }
-                }
-                if stdout_done && stderr_done {
-                    break;
-                }
-            }
-
-            if truncated {
-                let _ = child.kill().await;
-            }
-
-            let status = match child.wait().await {
-                Ok(s) => s.success(),
-                Err(e) => {
-                    output.push_str(&format!("Failed to wait for process: {}\n", e));
-                    false
-                },
-            };
-
-            (output, status, truncated)
-        };
-
-        match tokio::time::timeout(timeout_duration, stream_future).await {
-            Ok((out, success, is_trunc)) => {
-                let is_error = if is_trunc { false } else { !success };
-                Ok(CallToolResult {
-                    content: vec![ContentBlock::text(out)],
-                    is_error: Some(is_error),
-                    structured_content: None,
-                    meta: None,
-                })
-            },
-            Err(_) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                Ok(err_result(format!(
-                    "Command timed out after {} seconds",
-                    timeout_duration.as_secs()
-                )))
-            },
-        }
+        Ok(execute_allowlisted_command(&binary, &args, cwd_arg, timeout_duration).await)
     }
 }

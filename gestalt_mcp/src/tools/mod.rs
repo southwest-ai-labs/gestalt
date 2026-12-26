@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod agent_status;
 pub mod run_stream;
@@ -504,7 +504,7 @@ impl ToolHandler for SystemInfoHandler {
     }
 }
 
-/// Execute a shell command
+/// Execute an allowlisted command without a shell
 pub struct ShellExecuteHandler;
 
 #[async_trait]
@@ -514,48 +514,22 @@ impl ToolHandler for ShellExecuteHandler {
             .get("command")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let timeout_secs = arguments
-            .get("timeout")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(30);
 
-        if command.is_empty() {
+        if command.trim().is_empty() {
             return Ok(err_result("Error: command is required".to_string()));
         }
 
-        let output = tokio::time::timeout(
-            Duration::from_secs(timeout_secs),
-            tokio::process::Command::new("sh")
-                .arg("-c")
-                .arg(command)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .output(),
-        )
-        .await;
+        let tokens = match run_stream::parse_command_tokens(command) {
+            Ok(tokens) => tokens,
+            Err(e) => return Ok(err_result(e)),
+        };
 
-        match output {
-            Ok(Ok(out)) => {
-                let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-                let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-                let combined = if stderr.is_empty() {
-                    stdout
-                } else {
-                    format!("{}\n--- stderr ---\n{}", stdout, stderr)
-                };
-                Ok(CallToolResult {
-                    content: vec![ContentBlock::text(combined)],
-                    is_error: Some(!out.status.success()),
-                    structured_content: None,
-                    meta: None,
-                })
-            },
-            Ok(Err(e)) => Ok(err_result(format!("Execution error: {}", e))),
-            Err(_) => Ok(err_result(format!(
-                "Timeout after {}s: {}",
-                timeout_secs, command
-            ))),
-        }
+        let binary = &tokens[0];
+        let args = &tokens[1..];
+        let cwd_arg = arguments.get("cwd").and_then(|v| v.as_str());
+        let timeout_duration = run_stream::get_command_timeout(&arguments);
+
+        Ok(run_stream::execute_allowlisted_command(binary, args, cwd_arg, timeout_duration).await)
     }
 }
 
@@ -988,11 +962,12 @@ pub async fn register_standard_tools(server: &McpServer) -> anyhow::Result<()> {
     server
         .add_tool(
             "shell_execute".to_string(),
-            Some("Execute a shell command and return output".to_string()),
+            Some("Execute an allowlisted command without a shell and return output".to_string()),
             serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "command": { "type": "string", "description": "Shell command to execute" },
+                    "command": { "type": "string", "description": "Allowlisted command to execute (no shell metacharacters)" },
+                    "cwd": { "type": "string", "description": "Optional working directory confined to GESTALT_WORKSPACE_ROOT" },
                     "timeout": { "type": "integer", "description": "Timeout in seconds" }
                 },
                 "required": ["command"]

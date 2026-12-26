@@ -16,13 +16,15 @@ Exposes Gestalt multi-agent orchestration capabilities via the **Model Context P
 
 ```bash
 # HTTP/SSE mode (default, bind 127.0.0.1:3000)
-cargo run -p gestalt_mcp
+# Set GESTALT_MCP_TOKEN (or GESTALT_API_TOKEN) to authenticate POST /mcp requests
+GESTALT_MCP_TOKEN="your-secret-token" cargo run -p gestalt_mcp
 
 # Stdio mode
 cargo run -p gestalt_mcp -- --transport stdio
 
-# Custom bind address
-cargo run -p gestalt_mcp -- --bind 0.0.0.0:8080
+# Custom non-loopback bind address (requires >= 32-character token)
+GESTALT_MCP_TOKEN="replace-with-at-least-32-char-secret-token" \
+  cargo run -p gestalt_mcp -- --bind 0.0.0.0:8080
 
 # List registered tools
 cargo run -p gestalt_mcp -- list-tools
@@ -33,6 +35,12 @@ cargo run -p gestalt_mcp -- health
 # Verbose logging
 cargo run -p gestalt_mcp -- --verbose
 ```
+
+## Security Controls
+
+- **HTTP Authentication**: `/mcp`, `/mcp/notify`, and `/mcp/events` require a bearer token (`Authorization: Bearer <token>` or `x-gestalt-token`) matching `GESTALT_MCP_TOKEN` (falling back to `GESTALT_API_TOKEN`) using constant-time comparison. Binding to non-loopback interfaces (such as `0.0.0.0:8080`) fails closed at startup unless a token of at least 32 characters is configured.
+- **Origin Validation**: Requests including an `Origin` header are restricted to loopback origins by default (or explicit exact matches in `GESTALT_MCP_ALLOWED_ORIGINS`); untrusted origins are rejected with HTTP 403 and wildcard CORS (`*`) is never emitted.
+- **Allowlisted Command Execution**: `shell_execute` and `gestalt_run_stream` spawn allowlisted binaries directly without a shell (`sh -c` is never invoked), reject shell metacharacters, enforce `GESTALT_ALLOWED_COMMANDS`, and confine working directories to `GESTALT_WORKSPACE_ROOT`.
 
 ## Architecture
 
