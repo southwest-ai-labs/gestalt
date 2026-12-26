@@ -59,6 +59,13 @@ cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
 ```
 
+### Workflow Security Linting
+Lint GitHub Actions workflows locally before opening a pull request:
+```bash
+uvx zizmor==1.33.1 --offline .github/workflows/
+# or: pipx run zizmor==1.33.1 --offline .github/workflows/
+```
+
 <!-- SWAL-ROUTING-START -->
 ## SWAL Routing Minimalista (SDD Hibrido F1)
 > Antes de crear `.gitcore/sdd/` aplica routing organico (gentle-ai v2.3.0).
