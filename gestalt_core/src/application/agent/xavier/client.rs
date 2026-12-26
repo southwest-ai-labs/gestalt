@@ -143,10 +143,75 @@ impl XavierMemoryResponse {
 
 #[derive(Debug, Deserialize)]
 pub struct StatsResponse {
+    #[serde(default)]
     pub total_pages: usize,
+    #[serde(default)]
     pub total_memories: usize,
+    #[serde(default)]
     pub storage_bytes: usize,
+    #[serde(default)]
     pub version: String,
+}
+
+/// True when an HTTP status represents an authentication or authorization failure (401/403).
+pub fn is_auth_status(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN
+}
+
+/// Classify a non-2xx HTTP response into a clear, token-free error string.
+///
+/// Auth failures (401/403) are labeled `AUTH_FAILED` and kept distinct from 5xx server errors.
+pub fn classify_http_error(op: &str, status: reqwest::StatusCode, body: &str) -> String {
+    if is_auth_status(status) {
+        return format!("Xavier {op} auth failed (AUTH_FAILED, HTTP {status}): token rejected");
+    }
+    let snippet: String = body.trim().chars().take(200).collect();
+    if status.is_server_error() {
+        if snippet.is_empty() {
+            format!("Xavier {op} server error (HTTP {status})")
+        } else {
+            format!("Xavier {op} server error (HTTP {status}): {snippet}")
+        }
+    } else if snippet.is_empty() {
+        format!("Xavier {op} failed (HTTP {status})")
+    } else {
+        format!("Xavier {op} failed (HTTP {status}): {snippet}")
+    }
+}
+
+/// Resolve the Xavier base URL using Xavier's canonical precedence:
+/// 1. `XAVIER_URL`
+/// 2. `XAVIER_HOST` + `XAVIER_PORT` (defaults: `127.0.0.1` and `8006`)
+/// 3. Default `http://127.0.0.1:8006`
+pub fn resolve_xavier_url_from<F>(get_env: F) -> String
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(url) = get_env("XAVIER_URL") {
+        let trimmed = url.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+
+    let host_env = get_env("XAVIER_HOST")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let port_env = get_env("XAVIER_PORT")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+
+    if host_env.is_some() || port_env.is_some() {
+        let host = host_env.unwrap_or_else(|| "127.0.0.1".to_string());
+        let port = port_env.and_then(|v| v.parse::<u16>().ok()).unwrap_or(8006);
+        let host_trimmed = host.trim_end_matches('/');
+        if host_trimmed.starts_with("http://") || host_trimmed.starts_with("https://") {
+            return format!("{host_trimmed}:{port}");
+        }
+        return format!("http://{host_trimmed}:{port}");
+    }
+
+    "http://127.0.0.1:8006".to_string()
 }
 
 #[derive(Debug, Deserialize)]
@@ -169,10 +234,15 @@ impl XavierClient {
         })
     }
 
+    /// Resolve the Xavier server endpoint from process environment variables.
+    pub fn resolve_endpoint_from_env() -> String {
+        resolve_xavier_url_from(|k| std::env::var(k).ok())
+    }
+
     /// Create from environment variables
     pub fn from_env() -> Self {
         Self::new(
-            std::env::var("XAVIER_URL").unwrap_or_else(|_| "http://localhost:8006".into()),
+            Self::resolve_endpoint_from_env(),
             std::env::var("XAVIER_TOKEN").unwrap_or_default(),
         )
         .expect("XavierClient::from_env() failed — check TLS/network configuration")
@@ -277,8 +347,10 @@ impl XavierClient {
             .send()
             .await?;
 
-        if !resp.status().is_success() {
-            anyhow::bail!("Xavier stats failed: {}", resp.status());
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            anyhow::bail!("{}", classify_http_error("stats", status, &body));
         }
 
         Ok(resp.json().await?)
@@ -394,6 +466,11 @@ impl XavierClient {
             .send()
             .await
             .map_err(|e| format!("Xavier request failed: {}", e))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let err_body = resp.text().await.unwrap_or_default();
+            return Err(classify_http_error("add_memory", status, &err_body));
+        }
         let data: serde_json::Value = resp
             .json()
             .await
@@ -410,6 +487,11 @@ impl XavierClient {
             .send()
             .await
             .map_err(|e| format!("Health check failed: {}", e))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let err_body = resp.text().await.unwrap_or_default();
+            return Err(classify_http_error("health_check", status, &err_body));
+        }
         let data: serde_json::Value = resp
             .json()
             .await
@@ -426,6 +508,11 @@ impl XavierClient {
             .send()
             .await
             .map_err(|e| format!("Health check failed: {}", e))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let err_body = resp.text().await.unwrap_or_default();
+            return Err(classify_http_error("embedding_status", status, &err_body));
+        }
         let data: serde_json::Value = resp
             .json()
             .await
@@ -508,6 +595,8 @@ mod tests {
                 }
                 let reason = match status {
                     200 => "OK",
+                    401 => "Unauthorized",
+                    403 => "Forbidden",
                     404 => "Not Found",
                     500 => "Internal Server Error",
                     _ => "Unknown",
@@ -576,6 +665,104 @@ mod tests {
 
         let empty_err = client.get_memory("  ").await.unwrap_err().to_string();
         assert!(empty_err.contains("must not be empty"));
+        handle.abort();
+    }
+
+    #[test]
+    fn test_resolve_xavier_url_precedence() {
+        // 1. XAVIER_URL wins over XAVIER_HOST and XAVIER_PORT
+        let url = resolve_xavier_url_from(|k| match k {
+            "XAVIER_URL" => Some("http://xavier.internal:9000/".to_string()),
+            "XAVIER_HOST" => Some("10.0.0.5".to_string()),
+            "XAVIER_PORT" => Some("7777".to_string()),
+            _ => None,
+        });
+        assert_eq!(url, "http://xavier.internal:9000");
+
+        // 2. XAVIER_HOST + XAVIER_PORT assembled when XAVIER_URL is unset
+        let url = resolve_xavier_url_from(|k| match k {
+            "XAVIER_HOST" => Some("10.0.0.5".to_string()),
+            "XAVIER_PORT" => Some("9123".to_string()),
+            _ => None,
+        });
+        assert_eq!(url, "http://10.0.0.5:9123");
+
+        // 3. Only XAVIER_PORT set uses 127.0.0.1 default host
+        let url = resolve_xavier_url_from(|k| match k {
+            "XAVIER_PORT" => Some("9123".to_string()),
+            _ => None,
+        });
+        assert_eq!(url, "http://127.0.0.1:9123");
+
+        // 4. Only XAVIER_HOST set uses 8006 default port
+        let url = resolve_xavier_url_from(|k| match k {
+            "XAVIER_HOST" => Some("xavier.local".to_string()),
+            _ => None,
+        });
+        assert_eq!(url, "http://xavier.local:8006");
+
+        // 5. Neither set defaults to http://127.0.0.1:8006
+        let url = resolve_xavier_url_from(|_| None);
+        assert_eq!(url, "http://127.0.0.1:8006");
+    }
+
+    #[tokio::test]
+    async fn test_add_memory_rejects_401_403_and_500_json_error_bodies() {
+        let secret = "super-secret-token-should-never-leak";
+        for (status, expected_code, expect_auth) in [
+            (401u16, "401", true),
+            (403u16, "403", true),
+            (500u16, "500", false),
+        ] {
+            let body = r#"{"error":"request rejected"}"#;
+            let (url, handle) = spawn_single_json(status, body.to_string()).await;
+            let client = XavierClient::new(url, secret.into()).unwrap();
+
+            let err = client
+                .add_memory("decision text", "gestalt/decision/1", "decision")
+                .await
+                .unwrap_err();
+            assert!(err.contains(expected_code), "missing status in: {err}");
+            assert!(!err.contains(secret), "secret token leaked in: {err}");
+            if expect_auth {
+                assert!(err.contains("AUTH_FAILED"), "missing AUTH_FAILED in: {err}");
+            } else {
+                assert!(
+                    err.contains("server error"),
+                    "missing server error in: {err}"
+                );
+            }
+            handle.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_health_check_and_embedding_status_reject_non_2xx() {
+        for status in [401u16, 403u16, 500u16] {
+            let body = r#"{"status":"error"}"#;
+            let (url, handle) = spawn_single_json(status, body.to_string()).await;
+            let client = XavierClient::new(url, "tok".into()).unwrap();
+            let err = client.health_check().await.unwrap_err();
+            assert!(err.contains(&status.to_string()), "unexpected err: {err}");
+            handle.abort();
+
+            let (url, handle) = spawn_single_json(status, body.to_string()).await;
+            let client = XavierClient::new(url, "tok".into()).unwrap();
+            let err = client.embedding_status().await.unwrap_err();
+            assert!(err.contains(&status.to_string()), "unexpected err: {err}");
+            handle.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_stats_deserializes_xavier_payload_without_total_pages() {
+        let body = r#"{"status":"ok","version":"0.2.30","workspace_id":"default","total_memories":12,"storage_bytes":4096}"#;
+        let (url, handle) = spawn_single_json(200, body.to_string()).await;
+        let client = XavierClient::new(url, "tok".into()).unwrap();
+        let stats = client.stats().await.unwrap();
+        assert_eq!(stats.total_memories, 12);
+        assert_eq!(stats.total_pages, 0);
+        assert_eq!(stats.version, "0.2.30");
         handle.abort();
     }
 }
