@@ -209,37 +209,61 @@ impl ToolHandler for SearchCodeHandler {
             return Ok(err_result("Error: pattern is required".to_string()));
         }
 
-        let results = search_code(pattern, path, extensions).await;
-        let output = serde_json::to_string_pretty(&results).unwrap_or_else(|_| "[]".to_string());
-
-        Ok(ok_result(output))
+        match search_code(pattern, path, extensions).await {
+            Ok(results) => {
+                let output =
+                    serde_json::to_string_pretty(&results).unwrap_or_else(|_| "[]".to_string());
+                Ok(ok_result(output))
+            },
+            Err(e) => Ok(err_result(e)),
+        }
     }
 }
 
-async fn search_code(pattern: &str, path: &str, extensions: &str) -> Vec<Value> {
-    let mut results = Vec::new();
+async fn search_code(pattern: &str, path: &str, extensions: &str) -> Result<Vec<Value>, String> {
+    let workspace_root = crate::tools::run_stream::resolve_workspace_root()?;
+    let target_path = if path.trim().is_empty() { "." } else { path };
 
-    let mut cmd = tokio::process::Command::new("rg");
-    cmd.arg("--json")
-        .arg("--line-number")
-        .arg("--no-heading")
-        .arg("-m")
-        .arg("20")
-        .arg(pattern)
-        .arg(path);
+    gestalt_core::application::agent::tools::validate_argument_path(target_path, &workspace_root)
+        .map_err(|e| format!("Invalid search path '{}': {}", target_path, e))?;
 
-    // Type filter via --type-add
+    let mut validated_extensions = Vec::new();
     if !extensions.is_empty() {
         for ext in extensions.split(',') {
             let ext = ext.trim();
             if !ext.is_empty() {
-                cmd.arg("--type-add")
-                    .arg(format!("ext:*.{}", ext))
-                    .arg("--type")
-                    .arg("ext");
+                if !ext.chars().all(|c| c.is_ascii_alphanumeric()) {
+                    return Err(format!(
+                        "Invalid extension '{}': extensions must contain only alphanumeric characters",
+                        ext
+                    ));
+                }
+                validated_extensions.push(ext.to_string());
             }
         }
     }
+
+    let mut results = Vec::new();
+
+    let mut cmd = tokio::process::Command::new("rg");
+    cmd.current_dir(&workspace_root)
+        .env_remove("RIPGREP_CONFIG_PATH")
+        .arg("--json")
+        .arg("--line-number")
+        .arg("--no-heading")
+        .arg("-m")
+        .arg("20");
+
+    // Type filter via --type-add (must precede `--`)
+    for ext in validated_extensions {
+        cmd.arg("--type-add")
+            .arg(format!("ext:*.{}", ext))
+            .arg("--type")
+            .arg("ext");
+    }
+
+    // Use `-e` before pattern and `--` before path so caller strings are never parsed as flags
+    cmd.arg("-e").arg(pattern).arg("--").arg(target_path);
 
     let output = cmd
         .stdout(Stdio::piped())
@@ -273,7 +297,7 @@ async fn search_code(pattern: &str, path: &str, extensions: &str) -> Vec<Value> 
         },
     }
 
-    results
+    Ok(results)
 }
 
 /// Git status
