@@ -336,6 +336,7 @@ impl Drop for EnvRestoreGuard {
 /// Reject `git -c` configuration injection in both `program`/`args` and `command` modes
 #[tokio::test]
 async fn test_git_config_flag_injection_rejected() {
+    let _guard = ENV_LOCK.read().unwrap();
     let handler = GestaltRunStreamHandler;
 
     // 1. Structured program/args form
@@ -390,6 +391,7 @@ async fn test_git_config_flag_injection_rejected() {
 /// Reject `cargo --config` injection in both `program`/`args` and `command` modes
 #[tokio::test]
 async fn test_cargo_config_flag_injection_rejected() {
+    let _guard = ENV_LOCK.read().unwrap();
     let handler = GestaltRunStreamHandler;
 
     // 1. Structured program/args form
