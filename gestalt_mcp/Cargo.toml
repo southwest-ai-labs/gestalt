@@ -29,6 +29,10 @@ async-trait = { workspace = true }
 # MCP protocol
 mcp-protocol-sdk = { workspace = true, features = ["http", "stdio"] }
 
+# HTTP server & constant-time auth comparison
+axum = { workspace = true }
+subtle = { workspace = true }
+
 # CLI
 clap = { workspace = true }
 
@@ -54,3 +58,4 @@ anyhow = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+tower = { workspace = true }
