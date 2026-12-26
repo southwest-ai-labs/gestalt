@@ -5,6 +5,7 @@
 
 mod app_context;
 mod gestalt_tools;
+mod http;
 mod server;
 mod tools;
 
@@ -12,9 +13,9 @@ use std::sync::Arc;
 
 use app_context::GestaltAppContext;
 use clap::{Parser, Subcommand};
-use mcp_protocol_sdk::server::HttpMcpServer;
 use mcp_protocol_sdk::server::McpServer;
-use mcp_protocol_sdk::transport::{HttpServerTransport, StdioServerTransport};
+use mcp_protocol_sdk::transport::StdioServerTransport;
+use tokio::sync::Mutex;
 use tracing::info;
 
 /// Gestalt MCP Server — exposes Gestalt tools via MCP
@@ -109,28 +110,13 @@ async fn main() -> anyhow::Result<()> {
         "http" => {
             println!("   Bind: {}", args.bind);
 
-            // Create HttpMcpServer — handles HTTP transport wiring automatically
-            let mut http_server = HttpMcpServer::new(args.name.clone(), args.version.clone());
-            let server_handle = http_server.server().await;
+            let http_config = http::McpHttpConfig::from_env();
+            http::validate_bind_and_token(&args.bind, http_config.auth_token.as_deref())?;
 
-            // Register tools on the underlying server
-            {
-                let guard = server_handle.lock().await;
-                register_all_tools(&guard, ctx.clone()).await?;
-            }
+            let server = build_server(args.name.clone(), args.version.clone());
+            register_all_tools(&server, ctx.clone()).await?;
 
-            // Create HTTP transport and start
-            let transport = HttpServerTransport::new(&args.bind);
-            http_server.start(transport).await?;
-
-            info!("Server started, listening on http://{}", args.bind);
-            println!("   Listening on: http://{}", args.bind);
-
-            // Keep process alive until Ctrl+C
-            tokio::signal::ctrl_c().await?;
-            info!("Shutting down on Ctrl+C");
-            println!("\nShutting down...");
-            http_server.stop().await?;
+            http::serve_http(&args.bind, Arc::new(Mutex::new(server)), http_config).await?;
         },
         "stdio" => {
             println!("   Mode: stdio (read from stdin, write to stdout)");
