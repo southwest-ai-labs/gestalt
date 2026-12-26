@@ -4,5 +4,6 @@
 
 pub mod app_context;
 pub mod gestalt_tools;
+pub mod http;
 pub mod server;
 pub mod tools;
