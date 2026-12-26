@@ -172,6 +172,39 @@ async fn shell_execute_confines_cwd_to_workspace_root() {
     }
 }
 
+/// An allowlisted program must not become an execution or read channel through its flags.
+#[tokio::test]
+async fn shell_execute_rejects_unsafe_arguments_of_allowlisted_programs() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    // SAFETY: guarded by ENV_LOCK.
+    unsafe {
+        std::env::set_var("GESTALT_ALLOWED_COMMANDS", "git,cat");
+        std::env::set_var("GESTALT_WORKSPACE_ROOT", dir.path());
+    }
+
+    let mut accepted = Vec::new();
+    for cmd in [
+        "git -c user.name=INERT_MARKER config --get user.name",
+        "cat ../outside.txt",
+        "cat /etc/hostname",
+    ] {
+        let args = HashMap::from([("command".to_string(), json!(cmd))]);
+        let text = result_text(&ShellExecuteHandler.call(args).await.unwrap());
+        // `cat` also fails on a missing file: only a validation message counts.
+        if !text.contains("outside the workspace") && !text.contains("-c") {
+            accepted.push((cmd, text));
+        }
+    }
+
+    // SAFETY: still guarded by ENV_LOCK.
+    unsafe {
+        std::env::remove_var("GESTALT_ALLOWED_COMMANDS");
+        std::env::remove_var("GESTALT_WORKSPACE_ROOT");
+    }
+    assert!(accepted.is_empty(), "not rejected: {accepted:?}");
+}
+
 #[tokio::test]
 async fn shell_execute_allows_safe_allowlisted_command() {
     let _guard = ENV_LOCK.lock().unwrap();
