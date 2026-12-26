@@ -42,7 +42,12 @@ jobs:
             exit 1
           fi
 
-          echo "issue_number=$ISSUE_NUMBER" >> $GITHUB_OUTPUT
+          if [[ ! "$ISSUE_NUMBER" =~ ^[0-9]+$ ]]; then
+            echo "Invalid issue number: must be numeric."
+            exit 1
+          fi
+
+          echo "issue_number=$ISSUE_NUMBER" >> "$GITHUB_OUTPUT"
 
           # Get issue labels
           LABELS=$(gh issue view "$ISSUE_NUMBER" --json labels -q '.labels[].name')
@@ -50,26 +55,26 @@ jobs:
 
           # Route based on labels
           if echo "$LABELS" | grep -Eiq "^jules$|^ai-agent$"; then
-            echo "route=jules" >> $GITHUB_OUTPUT
+            echo "route=jules" >> "$GITHUB_OUTPUT"
           elif echo "$LABELS" | grep -q "bug"; then
-            echo "route=fixer" >> $GITHUB_OUTPUT
+            echo "route=fixer" >> "$GITHUB_OUTPUT"
           elif echo "$LABELS" | grep -q "enhancement\|feature"; then
-            echo "route=feature" >> $GITHUB_OUTPUT
+            echo "route=feature" >> "$GITHUB_OUTPUT"
           else
-            echo "route=default" >> $GITHUB_OUTPUT
+            echo "route=default" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Dispatch to Agent
+        env:
+          ROUTE: ${{ steps.analyze.outputs.route }}
+          ISSUE: ${{ steps.analyze.outputs.issue_number }}
         run: |
-          ROUTE=${{ steps.analyze.outputs.route }}
-          ISSUE=${{ steps.analyze.outputs.issue_number }}
-
           echo "Routing issue #$ISSUE to: $ROUTE"
 
-          case $ROUTE in
+          case "$ROUTE" in
             jules)
               echo "Delegating to Jules CLI agent..."
-              gh issue edit $ISSUE --add-assignee jules
+              gh issue edit "$ISSUE" --add-assignee jules
               ;;
             fixer)
               echo "Routing to bug fixer..."
@@ -83,9 +88,9 @@ jobs:
           esac
 
       - name: Comment on Issue
+        env:
+          ISSUE: ${{ steps.analyze.outputs.issue_number }}
+          ROUTE: ${{ steps.analyze.outputs.route }}
         run: |
-          ISSUE=${{ steps.analyze.outputs.issue_number }}
-          ROUTE=${{ steps.analyze.outputs.route }}
-
-          gh issue comment $ISSUE \
+          gh issue comment "$ISSUE" \
             --body "Issue routed to: $ROUTE agent. Dispatch source: \`agent-dispatcher.yml\`."
