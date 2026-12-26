@@ -6,10 +6,10 @@ use mcp_protocol_sdk::core::tool::ToolHandler;
 use mcp_protocol_sdk::protocol::types::{CallToolResult, ContentBlock};
 use serde_json::json;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::RwLock;
 
-// Global mutex for tests that modify environment variables
-static ENV_LOCK: Mutex<()> = Mutex::new(());
+// Global lock for tests that read or modify environment variables
+static ENV_LOCK: RwLock<()> = RwLock::new(());
 
 fn get_result_text(result: &CallToolResult) -> String {
     if let Some(ContentBlock::Text { text, .. }) = result.content.first() {
@@ -138,6 +138,7 @@ async fn test_shell_metacharacter_rejection() {
 /// (c) Path traversal cwd rejection
 #[tokio::test]
 async fn test_path_traversal_cwd_rejection() {
+    let _guard = ENV_LOCK.read().unwrap();
     let handler = GestaltRunStreamHandler;
 
     // Traverse upwards past workspace root
@@ -180,7 +181,7 @@ async fn test_path_traversal_cwd_rejection() {
 /// (d) Timeout enforcement
 #[tokio::test]
 async fn test_timeout_enforcement() {
-    let _guard = ENV_LOCK.lock().unwrap();
+    let _guard = ENV_LOCK.write().unwrap();
     let handler = GestaltRunStreamHandler;
 
     // Allow 'sleep' for the purpose of timeout test
@@ -230,6 +231,7 @@ async fn test_timeout_enforcement() {
 /// (e) Safe allowlisted command success
 #[tokio::test]
 async fn test_safe_allowlisted_command_success() {
+    let _guard = ENV_LOCK.read().unwrap();
     let handler = GestaltRunStreamHandler;
 
     // 1. Backwards-compatible command string
@@ -265,6 +267,7 @@ async fn test_safe_allowlisted_command_success() {
 /// Output byte cap truncation
 #[tokio::test]
 async fn test_output_byte_cap_truncation() {
+    let _guard = ENV_LOCK.read().unwrap();
     let handler = GestaltRunStreamHandler;
 
     // Create a temporary file larger than 1 MiB inside current directory
@@ -299,5 +302,250 @@ async fn test_output_byte_cap_truncation() {
     assert!(
         text.contains("[WARNING: Output exceeded 1 MiB limit and was truncated]"),
         "Expected truncation warning"
+    );
+}
+
+struct EnvRestoreGuard {
+    key: &'static str,
+    previous: Option<String>,
+}
+
+impl EnvRestoreGuard {
+    fn set(key: &'static str, value: &str) -> Self {
+        let previous = std::env::var(key).ok();
+        // SAFETY: callers hold ENV_LOCK before mutating process environment variables.
+        unsafe {
+            std::env::set_var(key, value);
+        }
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvRestoreGuard {
+    fn drop(&mut self) {
+        // SAFETY: callers still hold ENV_LOCK while restoring process environment variables.
+        unsafe {
+            match &self.previous {
+                Some(val) => std::env::set_var(self.key, val),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+}
+
+/// Reject `git -c` configuration injection in both `program`/`args` and `command` modes
+#[tokio::test]
+async fn test_git_config_flag_injection_rejected() {
+    let _guard = ENV_LOCK.read().unwrap();
+    let handler = GestaltRunStreamHandler;
+
+    // 1. Structured program/args form
+    let mut args = HashMap::new();
+    args.insert("program".to_string(), json!("git"));
+    args.insert(
+        "args".to_string(),
+        json!([
+            "-c",
+            "user.name=GESTALT_INERT_CONFIG_MARKER",
+            "config",
+            "--get",
+            "user.name"
+        ]),
+    );
+    let result = handler.call(args).await.unwrap();
+    assert!(
+        result.is_error.unwrap_or(false),
+        "Expected git -c (program/args) to be rejected"
+    );
+    let text = get_result_text(&result);
+    assert!(
+        !text.contains("GESTALT_INERT_CONFIG_MARKER"),
+        "Marker must not be returned, got: {}",
+        text
+    );
+    assert!(
+        text.contains("-c") || text.contains("not allowed"),
+        "Unexpected error message: {}",
+        text
+    );
+
+    // 2. Command string form
+    let mut args = HashMap::new();
+    args.insert(
+        "command".to_string(),
+        json!("git -c user.name=GESTALT_INERT_CONFIG_MARKER config --get user.name"),
+    );
+    let result = handler.call(args).await.unwrap();
+    assert!(
+        result.is_error.unwrap_or(false),
+        "Expected git -c (command) to be rejected"
+    );
+    let text = get_result_text(&result);
+    assert!(
+        !text.contains("GESTALT_INERT_CONFIG_MARKER"),
+        "Marker must not be returned, got: {}",
+        text
+    );
+}
+
+/// Reject `cargo --config` injection in both `program`/`args` and `command` modes
+#[tokio::test]
+async fn test_cargo_config_flag_injection_rejected() {
+    let _guard = ENV_LOCK.read().unwrap();
+    let handler = GestaltRunStreamHandler;
+
+    // 1. Structured program/args form
+    let mut args = HashMap::new();
+    args.insert("program".to_string(), json!("cargo"));
+    args.insert(
+        "args".to_string(),
+        json!(["--config", "build.rustc=\"/bin/true\"", "check"]),
+    );
+    let result = handler.call(args).await.unwrap();
+    assert!(
+        result.is_error.unwrap_or(false),
+        "Expected cargo --config (program/args) to be rejected"
+    );
+    let text = get_result_text(&result);
+    assert!(
+        text.contains("--config") || text.contains("not allowed"),
+        "Unexpected error message: {}",
+        text
+    );
+
+    // 2. Command string form with `--config=...`
+    let mut args = HashMap::new();
+    args.insert(
+        "command".to_string(),
+        json!("cargo --config=net.offline=true metadata"),
+    );
+    let result = handler.call(args).await.unwrap();
+    assert!(
+        result.is_error.unwrap_or(false),
+        "Expected cargo --config=... (command) to be rejected"
+    );
+}
+
+/// Reject out-of-workspace `cat` paths (absolute, relative traversal, and symlink escape)
+#[tokio::test]
+async fn test_cat_out_of_workspace_path_rejected() {
+    let _guard = ENV_LOCK.write().unwrap();
+    let handler = GestaltRunStreamHandler;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let canary_path = outside.path().join("canary.txt");
+    std::fs::write(&canary_path, "OUTSIDE_WORKSPACE_CANARY_SECRET").unwrap();
+
+    let _ws_env =
+        EnvRestoreGuard::set("GESTALT_WORKSPACE_ROOT", workspace.path().to_str().unwrap());
+
+    // 1. Absolute path outside workspace via program/args
+    let mut args = HashMap::new();
+    args.insert("program".to_string(), json!("cat"));
+    args.insert(
+        "args".to_string(),
+        json!([canary_path.to_string_lossy().to_string()]),
+    );
+    let result = handler.call(args).await.unwrap();
+    assert!(
+        result.is_error.unwrap_or(false),
+        "Expected absolute outside path to be rejected"
+    );
+    let text = get_result_text(&result);
+    assert!(
+        !text.contains("OUTSIDE_WORKSPACE_CANARY_SECRET"),
+        "Canary must not be returned"
+    );
+
+    // 2. Relative traversal outside workspace via command
+    let mut args = HashMap::new();
+    args.insert("command".to_string(), json!("cat ../../etc/passwd"));
+    let result = handler.call(args).await.unwrap();
+    assert!(
+        result.is_error.unwrap_or(false),
+        "Expected relative traversal path to be rejected"
+    );
+
+    // 3. Symlink inside workspace whose target resolves outside GESTALT_WORKSPACE_ROOT
+    #[cfg(unix)]
+    {
+        let symlink_path = workspace.path().join("escape_link.txt");
+        std::os::unix::fs::symlink(&canary_path, &symlink_path).unwrap();
+
+        let mut args = HashMap::new();
+        args.insert("program".to_string(), json!("cat"));
+        args.insert("args".to_string(), json!(["escape_link.txt"]));
+        let result = handler.call(args).await.unwrap();
+        assert!(
+            result.is_error.unwrap_or(false),
+            "Expected symlink escaping workspace to be rejected"
+        );
+        let text = get_result_text(&result);
+        assert!(
+            !text.contains("OUTSIDE_WORKSPACE_CANARY_SECRET"),
+            "Canary must not be returned through symlink"
+        );
+    }
+
+    // 4. Legitimate in-workspace file still succeeds
+    let inside_file = workspace.path().join("allowed.txt");
+    std::fs::write(&inside_file, "ALLOWED_IN_WORKSPACE_CONTENT").unwrap();
+    let mut args = HashMap::new();
+    args.insert("program".to_string(), json!("cat"));
+    args.insert("args".to_string(), json!(["allowed.txt"]));
+    let result = handler.call(args).await.unwrap();
+    assert!(
+        !result.is_error.unwrap_or(true),
+        "Expected in-workspace cat to succeed, got: {}",
+        get_result_text(&result)
+    );
+    assert!(get_result_text(&result).contains("ALLOWED_IN_WORKSPACE_CONTENT"));
+}
+
+/// Preserve `--` operand separator behavior: no false-positive flag rejections after `--`,
+/// while pathspecs after `--` are still checked for workspace confinement.
+#[tokio::test]
+async fn test_double_dash_operand_separator_handling() {
+    let _guard = ENV_LOCK.write().unwrap();
+    let handler = GestaltRunStreamHandler;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let canary_path = outside.path().join("outside.txt");
+    std::fs::write(&canary_path, "OUTSIDE_CONTENT").unwrap();
+
+    let _ws_env =
+        EnvRestoreGuard::set("GESTALT_WORKSPACE_ROOT", workspace.path().to_str().unwrap());
+
+    // Pathspec after `--` that escapes workspace must still be rejected
+    let mut args = HashMap::new();
+    args.insert("program".to_string(), json!("git"));
+    args.insert(
+        "args".to_string(),
+        json!(["log", "--", canary_path.to_string_lossy().to_string()]),
+    );
+    let result = handler.call(args).await.unwrap();
+    assert!(
+        result.is_error.unwrap_or(false),
+        "Expected pathspec after -- escaping workspace to be rejected"
+    );
+    let text = get_result_text(&result);
+    assert!(
+        text.contains("outside the workspace"),
+        "Expected workspace confinement error, got: {}",
+        text
+    );
+
+    // Operand resembling a blocked flag after `--` must NOT trigger false-positive flag rejection
+    let mut args = HashMap::new();
+    args.insert("program".to_string(), json!("git"));
+    args.insert("args".to_string(), json!(["status", "--", "-c"]));
+    let result = handler.call(args).await.unwrap();
+    let text = get_result_text(&result);
+    assert!(
+        !text.contains("-c injects configuration"),
+        "Flag validation must stop at `--`, got: {}",
+        text
     );
 }

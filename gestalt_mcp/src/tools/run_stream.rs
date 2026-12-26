@@ -9,6 +9,9 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 use crate::tools::err_result;
+use gestalt_core::application::agent::tools::{
+    validate_argument_path_in_dir, validate_program_args, STRIPPED_ENV_VARS,
+};
 
 pub const FORBIDDEN_METACHARS: &[char] = &[';', '|', '&', '$', '(', ')', '`', '>', '<', '\n', '\r'];
 pub const MAX_OUTPUT_BYTES: usize = 1024 * 1024; // 1 MiB
@@ -115,9 +118,9 @@ pub fn is_command_allowed(binary: &str, allowed: &[String]) -> bool {
     })
 }
 
-/// Resolves working directory and verifies workspace root confinement.
-pub fn resolve_working_directory(cwd_arg: Option<&str>) -> Result<std::path::PathBuf, String> {
-    let workspace_root = if let Ok(root_str) = std::env::var("GESTALT_WORKSPACE_ROOT") {
+/// Resolves and canonicalizes the workspace root directory.
+pub fn resolve_workspace_root() -> Result<std::path::PathBuf, String> {
+    if let Ok(root_str) = std::env::var("GESTALT_WORKSPACE_ROOT") {
         let p = std::path::PathBuf::from(&root_str);
         if !p.exists() {
             return Err(format!(
@@ -126,12 +129,17 @@ pub fn resolve_working_directory(cwd_arg: Option<&str>) -> Result<std::path::Pat
             ));
         }
         std::fs::canonicalize(&p)
-            .map_err(|e| format!("Invalid GESTALT_WORKSPACE_ROOT '{}': {}", root_str, e))?
+            .map_err(|e| format!("Invalid GESTALT_WORKSPACE_ROOT '{}': {}", root_str, e))
     } else {
         std::env::current_dir()
             .and_then(std::fs::canonicalize)
-            .map_err(|e| format!("Failed to resolve current directory: {}", e))?
-    };
+            .map_err(|e| format!("Failed to resolve current directory: {}", e))
+    }
+}
+
+/// Resolves working directory and verifies workspace root confinement.
+pub fn resolve_working_directory(cwd_arg: Option<&str>) -> Result<std::path::PathBuf, String> {
+    let workspace_root = resolve_workspace_root()?;
 
     if let Some(cwd_str) = cwd_arg {
         let cwd_str = cwd_str.trim();
@@ -175,7 +183,9 @@ pub fn get_command_timeout(arguments: &HashMap<String, Value>) -> Duration {
 }
 
 /// Executes an allowlisted binary directly (without a shell), enforcing workspace
-/// working-directory confinement, output size capping (`MAX_OUTPUT_BYTES`), and timeout.
+/// working-directory confinement, program-specific argument validation, argument
+/// path confinement, env-var stripping, output size capping (`MAX_OUTPUT_BYTES`),
+/// and timeout.
 pub async fn execute_allowlisted_command(
     binary: &str,
     args: &[String],
@@ -192,20 +202,41 @@ pub async fn execute_allowlisted_command(
     }
 
     // 2. Enforce working-directory confinement
+    let workspace_root = match resolve_workspace_root() {
+        Ok(root) => root,
+        Err(e) => return err_result(e),
+    };
     let execution_dir = match resolve_working_directory(cwd_arg) {
         Ok(dir) => dir,
         Err(e) => return err_result(e),
     };
 
-    // 3. Spawn structured process without shell interpolation
-    let mut child = match tokio::process::Command::new(binary)
-        .args(args)
-        .current_dir(execution_dir)
+    // 3. Enforce program-specific flag validation and argument path confinement
+    let bare_name = std::path::Path::new(binary)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(binary);
+    if let Err(e) = validate_program_args(bare_name, args, &workspace_root) {
+        return err_result(e.to_string());
+    }
+    for arg in args {
+        if let Err(e) = validate_argument_path_in_dir(arg, &execution_dir, &workspace_root) {
+            return err_result(e.to_string());
+        }
+    }
+
+    // 4. Spawn structured process without shell interpolation, stripping helper/override env vars
+    let mut cmd = tokio::process::Command::new(binary);
+    cmd.args(args)
+        .current_dir(&execution_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
+        .stderr(Stdio::piped());
+    for var in STRIPPED_ENV_VARS {
+        cmd.env_remove(var);
+    }
+
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             return err_result(format!("Failed to spawn process '{}': {}", binary, e));

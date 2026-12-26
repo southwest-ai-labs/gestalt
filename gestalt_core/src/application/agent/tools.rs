@@ -146,7 +146,7 @@ const ALLOWED_PROGRAMS: &[&str] = &[
 /// that an allowed tool would spawn, i.e. an execution channel bypassing
 /// the argv allowlist; `GIT_DIR`/`GIT_WORK_TREE`/index vars can also
 /// redirect git to a repository outside the workspace.
-const STRIPPED_ENV_VARS: &[&str] = &[
+pub const STRIPPED_ENV_VARS: &[&str] = &[
     "GIT_SSH_COMMAND",
     "GIT_SSH",
     "GIT_EXTERNAL_DIFF",
@@ -261,7 +261,11 @@ fn canonical_workspace(workspace: &Path) -> PathBuf {
     }
 }
 
-fn validate_path_candidate(candidate: &str, workspace: &Path) -> anyhow::Result<()> {
+fn validate_path_candidate_in_dir(
+    candidate: &str,
+    base_dir: &Path,
+    workspace: &Path,
+) -> anyhow::Result<()> {
     if candidate.is_empty() {
         return Ok(());
     }
@@ -271,7 +275,7 @@ fn validate_path_candidate(candidate: &str, workspace: &Path) -> anyhow::Result<
             candidate
         );
     }
-    let resolved = resolve_path(Path::new(candidate), workspace, 0);
+    let resolved = resolve_path(Path::new(candidate), base_dir, 0);
     if !resolved.starts_with(workspace) {
         anyhow::bail!(
             "path '{}' is outside the workspace '{}' (resolves to '{}')",
@@ -283,15 +287,25 @@ fn validate_path_candidate(candidate: &str, workspace: &Path) -> anyhow::Result<
     Ok(())
 }
 
-fn validate_argument_path(arg: &str, workspace: &Path) -> anyhow::Result<()> {
+fn validate_path_candidate(candidate: &str, workspace: &Path) -> anyhow::Result<()> {
+    validate_path_candidate_in_dir(candidate, workspace, workspace)
+}
+
+pub fn validate_argument_path_in_dir(
+    arg: &str,
+    base_dir: &Path,
+    workspace: &Path,
+) -> anyhow::Result<()> {
+    let workspace = canonical_workspace(workspace);
+    let base_dir = canonical_workspace(base_dir);
     // Every argument is checked as a potential path: plain words resolve
     // inside the workspace harmlessly, while absolute paths, `..` escapes
     // and symlinks (including through symlinked parents) pointing outside
     // are rejected.
-    validate_path_candidate(arg, workspace)?;
+    validate_path_candidate_in_dir(arg, &base_dir, &workspace)?;
     // `--flag=<path>` form: check the value part as a path too.
     if let Some((_, value)) = arg.split_once('=') {
-        validate_path_candidate(value, workspace)?;
+        validate_path_candidate_in_dir(value, &base_dir, &workspace)?;
     }
     // Attached short-flag form `-f<path>` / `-C<path>` / `-I<path>`:
     // validate the attached value when it looks like a path.
@@ -306,12 +320,16 @@ fn validate_argument_path(arg: &str, workspace: &Path) -> anyhow::Result<()> {
                     || rest == ".."
                     || is_tilde_path(rest)
                 {
-                    validate_path_candidate(rest, workspace)?;
+                    validate_path_candidate_in_dir(rest, &base_dir, &workspace)?;
                 }
             }
         }
     }
     Ok(())
+}
+
+pub fn validate_argument_path(arg: &str, workspace: &Path) -> anyhow::Result<()> {
+    validate_argument_path_in_dir(arg, workspace, workspace)
 }
 
 /// Arguments before a `--` separator: tokens after it are operands
@@ -323,7 +341,7 @@ fn tokens_before_separator(args: &[String]) -> &[String] {
     }
 }
 
-fn validate_git_args(args: &[String], workspace: &Path) -> anyhow::Result<()> {
+pub fn validate_git_args(args: &[String], workspace: &Path) -> anyhow::Result<()> {
     let tokens = tokens_before_separator(args);
     for arg in tokens {
         if arg == "-c" || (arg.starts_with("-c") && arg.len() > 2) {
@@ -443,7 +461,7 @@ fn validate_git_args(args: &[String], workspace: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn validate_cargo_args(args: &[String]) -> anyhow::Result<()> {
+pub fn validate_cargo_args(args: &[String]) -> anyhow::Result<()> {
     let tokens = tokens_before_separator(args);
     for arg in tokens {
         if arg == "--config" || arg.starts_with("--config=") {
@@ -497,7 +515,11 @@ fn validate_cargo_args(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn validate_program_args(program: &str, args: &[String], workspace: &Path) -> anyhow::Result<()> {
+pub fn validate_program_args(
+    program: &str,
+    args: &[String],
+    workspace: &Path,
+) -> anyhow::Result<()> {
     let tokens = tokens_before_separator(args);
     match program {
         "git" => validate_git_args(args, workspace),
