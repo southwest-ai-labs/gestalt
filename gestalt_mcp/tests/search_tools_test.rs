@@ -179,6 +179,15 @@ async fn test_bm25_search_tool() {
 
 #[tokio::test]
 async fn test_search_code_leading_dash_pattern_and_path_not_interpreted_as_flags() {
+    if std::process::Command::new("rg")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("Skipping live ripgrep integration assertions: `rg` is not installed in PATH");
+        return;
+    }
+
     let _guard = ENV_LOCK.lock().unwrap();
     let server = test_server().await;
     let workspace = tempdir().expect("failed to create workspace dir");
