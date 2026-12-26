@@ -43,13 +43,13 @@ jobs:
 
       - name: Calculate Confidence Score
         id: confidence
+        env:
+          PR: ${{ steps.pr-info.outputs.pr_number }}
         run: |
-          PR=${{ steps.pr-info.outputs.pr_number }}
-
           # Factors
           CI_PASSED=true
-          CHANGES_SIZE=$(gh pr view $PR --json additions -q '.additions')
-          HAS_TESTS=$(gh pr view $PR --json files -q '.files | length')
+          CHANGES_SIZE=$(gh pr view "$PR" --json additions -q '.additions')
+          HAS_TESTS=$(gh pr view "$PR" --json files -q '.files | length')
 
           # Calculate (simplified)
           CONFIDENCE=50  # Base
@@ -69,40 +69,41 @@ jobs:
             CONFIDENCE=$((CONFIDENCE + 10))
           fi
 
-          echo "confidence=$CONFIDENCE" >> $GITHUB_OUTPUT
-          echo "ci_passed=$CI_PASSED" >> $GITHUB_OUTPUT
+          echo "confidence=$CONFIDENCE" >> "$GITHUB_OUTPUT"
+          echo "ci_passed=$CI_PASSED" >> "$GITHUB_OUTPUT"
 
       - name: Guardian Decision
         id: decision
+        env:
+          PR: ${{ steps.pr-info.outputs.pr_number }}
+          CONF: ${{ steps.confidence.outputs.confidence }}
+          CI: ${{ steps.confidence.outputs.ci_passed }}
         run: |
-          PR=${{ steps.pr-info.outputs.pr_number }}
-          CONF=${{ steps.confidence.outputs.confidence }}
-          CI=${{ steps.confidence.outputs.ci_passed }}
-
           echo "Guardian Analysis for PR #$PR"
           echo "Confidence Score: $CONF%"
           echo "CI Status: $CI"
 
           # Auto-merge conditions (70% confidence threshold)
           if [ "$CI" = "true" ] && [ "$CONF" -ge 70 ]; then
-            echo "decision=auto-merge" >> $GITHUB_OUTPUT
+            echo "decision=auto-merge" >> "$GITHUB_OUTPUT"
             echo "🤖 Guardian: CONFIDENCE $CONF% - AUTO-MERGE ENABLED"
 
-            # In production: gh pr merge $PR --auto --delete-branch
+            # In production: gh pr merge "$PR" --auto --delete-branch
           else
-            echo "decision=review-required" >> $GITHUB_OUTPUT
+            echo "decision=review-required" >> "$GITHUB_OUTPUT"
             echo "🤖 Guardian: CONFIDENCE $CONF% - MANUAL REVIEW REQUIRED"
           fi
 
       - name: Post Decision
+        env:
+          PR: ${{ steps.pr-info.outputs.pr_number }}
+          DECISION: ${{ steps.decision.outputs.decision }}
+          CONF: ${{ steps.confidence.outputs.confidence }}
         run: |
-          PR=${{ steps.pr-info.outputs.pr_number }}
-          DECISION=${{ steps.decision.outputs.decision }}
-
           if [ "$DECISION" = "auto-merge" ]; then
-            BODY="🤖 **Guardian Decision**: AUTO-MERGE (Confidence: ${{ steps.confidence.outputs.confidence }}%)"
-            gh pr comment $PR --body "$BODY"
+            BODY="🤖 **Guardian Decision**: AUTO-MERGE (Confidence: $CONF%)"
+            gh pr comment "$PR" --body "$BODY"
           else
             BODY="🤖 **Guardian Decision**: Manual review required. CI must pass and confidence must be ≥70%."
-            gh pr comment $PR --body "$BODY"
+            gh pr comment "$PR" --body "$BODY"
           fi
