@@ -11,7 +11,7 @@ CI and automation workflows are **active** in `.github/workflows/`. All 8 `.yml`
 | `jules-auto-merge.yml` | Monitors Jules pull request sessions for automated integration | `pull_request` (`main`) |
 | `planner-agent.yml` | Generates atomic issues from architecture documentation | `workflow_dispatch`, weekly `schedule` |
 | `release.yml` | Runs quality gates and builds release artifacts | `push` (tags `v*.*.*`), `workflow_dispatch` |
-| `swal-agent-runner-ci.yml` | Builds and tests the Node.js `swal-agent-runner` package | `push` (`main`), `pull_request` (`main`), path-filtered |
+| `swal-agent-runner-ci.yml` | Builds and tests the Node.js `swal-agent-runner` package | `push` (`main`, path-filtered), `pull_request` (`main`, job-level change detection) |
 
 ## Legacy Disabled Workflows
 
