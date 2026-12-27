@@ -66,14 +66,11 @@ impl Default for CognitiveConfig {
 
 impl CognitiveConfig {
     pub fn load_from_repo(repo_root: &Path) -> Result<Self, String> {
-        let path = repo_root.join(".gestalt").join("cognitive.toml");
-        if !path.exists() {
+        let Some(parsed) =
+            crate::config_loader::load_optional_gestalt_toml::<Self>(repo_root, "cognitive.toml")?
+        else {
             return Ok(Self::default());
-        }
-        let raw = fs::read_to_string(&path)
-            .map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
-        let parsed: Self =
-            toml::from_str(&raw).map_err(|e| format!("Invalid TOML in {}: {e}", path.display()))?;
+        };
         parsed.validate()?;
         Ok(parsed)
     }
