@@ -51,17 +51,62 @@ Welcome! This document outlines the absolute design non-negotiables (reglas inqu
 
 ## 🛠️ Essential Development Tasks
 
-### Running Router Tests
-Ensure all orchestration router unit and integration tests are passing:
-```bash
-cargo test -p gestalt-router
-```
-
 ### Formatting & Linting
-Enforce style guidelines across the workspace:
+Enforce style guidelines and Clippy lints across the workspace:
 ```bash
 cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
+```
+
+### Workspace, Doc-Test, Router, and `gestalt_swarm` Tests
+Run the full Rust test suites matching CI (or target a single crate when iterating):
+```bash
+# Full workspace unit/integration tests and doc-tests
+cargo test --workspace --all-targets
+cargo test --workspace --doc
+
+# Single-crate fast iteration (e.g., orchestration router)
+cargo test -p gestalt-router
+
+# Standalone legacy nested workspace
+(cd gestalt_swarm && cargo test --all-targets)
+```
+
+### WASM & Release Binary Builds
+Verify the WebAssembly target and release CLI binary:
+```bash
+cargo build -p gestalt-wasm --target wasm32-unknown-unknown
+cargo build --release -p gestalt_cli
+```
+
+### Security Audit
+Audit `Cargo.lock` against the RustSec advisory database (respecting `.cargo/audit_ignore.txt`):
+```bash
+./scripts/audit-cargo.sh
+```
+
+### Skill Lint Tests
+Run the skill frontmatter and coverage lint scripts:
+```bash
+bash skills/gestalt-acp-ide/tests/skill_lint_test.sh
+bash skills/gestalt-agent-mesh/tests/skill_lint_test.sh
+```
+
+### SWAL Agent Runner (Node.js)
+When modifying `swal-agent-runner/**`, run the Node.js CI checks:
+```bash
+cd swal-agent-runner
+npm ci
+npm audit --audit-level=high
+npm run lint
+npm test
+npm run build
+```
+
+### Benchmarks
+When modifying `gestalt_core/**` or root Cargo manifests:
+```bash
+cargo bench -p gestalt_core --bench core_bench
 ```
 
 ### Workflow Security Linting

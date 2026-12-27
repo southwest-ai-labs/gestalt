@@ -3,6 +3,11 @@ name: Benchmarks
 on:
   pull_request:
     branches: [ main ]
+    paths:
+      - 'gestalt_core/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/benchmarks.yml'
 
 concurrency:
   group: benchmarks-${{ github.ref }}
