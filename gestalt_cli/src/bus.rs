@@ -23,7 +23,7 @@
 use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Path, Query, Request, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::IntoResponse,
     routing::{get, post},
@@ -684,6 +684,10 @@ struct InsightDecisionRequest {
     note: Option<String>,
 }
 
+/// Serializes load + modify + save of the insight queue file inside this
+/// process, so two simultaneous decisions cannot overwrite each other.
+static INSIGHT_QUEUE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 type ThinkingActionError = (StatusCode, Json<serde_json::Value>);
 
 fn thinking_action_error(status: StatusCode, error: &str, message: String) -> ThinkingActionError {
@@ -717,12 +721,42 @@ fn parse_insight_decision_note(body: &Bytes) -> Result<Option<String>, ThinkingA
     }))
 }
 
+/// Requires a JSON content type even when the body is empty. Browsers must then
+/// send a CORS preflight, so another website cannot submit a decision to a
+/// loopback bus that runs without a token.
+fn require_json_content_type(headers: &HeaderMap) -> Result<(), ThinkingActionError> {
+    let is_json = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"));
+    if is_json {
+        return Ok(());
+    }
+    Err(thinking_action_error(
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        "Unsupported Media Type",
+        "Expected Content-Type: application/json".to_string(),
+    ))
+}
+
 fn update_dashboard_thinking_status(
     id: &str,
     status: gestalt_router::xavier_cognitive::InsightStatus,
+    headers: &HeaderMap,
     body: &Bytes,
-) -> Result<Json<gestalt_router::dashboard_api::DashboardThinkingResponse>, ThinkingActionError> {
+) -> Result<
+    (
+        gestalt_router::xavier_cognitive::PendingInsight,
+        gestalt_router::dashboard_api::DashboardThinkingResponse,
+    ),
+    ThinkingActionError,
+> {
+    require_json_content_type(headers)?;
     let note = parse_insight_decision_note(body)?;
+    let _guard = INSIGHT_QUEUE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let path = repo_root().join(".gestalt").join("pending-insights.json");
     let mut queue = gestalt_router::xavier_cognitive::InsightApprovalQueue::load_or_default(&path)
         .map_err(|e| {
@@ -732,9 +766,10 @@ fn update_dashboard_thinking_status(
                 e,
             )
         })?;
-    queue
+    let item = queue
         .set_status(id, status, note)
-        .map_err(|e| thinking_action_error(StatusCode::NOT_FOUND, "Not Found", e))?;
+        .map_err(|e| thinking_action_error(StatusCode::NOT_FOUND, "Not Found", e))?
+        .clone();
     queue.save(&path).map_err(|e| {
         thinking_action_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -742,33 +777,49 @@ fn update_dashboard_thinking_status(
             e,
         )
     })?;
-    Ok(Json(
+    Ok((
+        item,
         gestalt_router::dashboard_api::build_thinking_dashboard(&queue),
     ))
 }
 
-/// `POST /api/dashboard/thinking/{id}/approve` — approve a pending insight.
+/// `POST /api/dashboard/thinking/{id}/approve` — approve a pending insight and
+/// promote it to the bus, like `gestalt insights approve`. Promotion is
+/// fail-open: the approval stays saved if the event cannot be stored.
 async fn dashboard_thinking_approve_http(
+    State(state): State<BusState>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<gestalt_router::dashboard_api::DashboardThinkingResponse>, ThinkingActionError> {
-    update_dashboard_thinking_status(
+    let (item, dashboard) = update_dashboard_thinking_status(
         &id,
         gestalt_router::xavier_cognitive::InsightStatus::Approved,
+        &headers,
         &body,
-    )
+    )?;
+    let ev = BusEvent::new("gestalt", "insight_approved", item.content.clone())
+        .with_project(item.project_id.clone())
+        .with_metadata(serde_json::to_value(&item).unwrap_or_default());
+    if let Err((_, e)) = handle_event_http(State(state), Json(ev)).await {
+        warn!(insight_id = %item.id, error = %e, "approved insight was not promoted to the bus");
+    }
+    Ok(Json(dashboard))
 }
 
 /// `POST /api/dashboard/thinking/{id}/reject` — reject a pending insight.
 async fn dashboard_thinking_reject_http(
     Path(id): Path<String>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<gestalt_router::dashboard_api::DashboardThinkingResponse>, ThinkingActionError> {
     update_dashboard_thinking_status(
         &id,
         gestalt_router::xavier_cognitive::InsightStatus::Rejected,
+        &headers,
         &body,
     )
+    .map(|(_, dashboard)| Json(dashboard))
 }
 
 /// `GET /api/dashboard/quota` — today's usage vs `.gestalt/quota.toml` budgets.
