@@ -1,134 +1,1579 @@
 <!doctype html>
-<html lang="es">
+<html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Gestalt 1.0 — Shadow Bus & Thinking Dashboard</title>
+  <title>Gestalt Observability</title>
   <style>
-    :root { --bg: #0f1419; --card: #171e26; --border: #26313d; --text: #e6edf3; --muted: #8b949e; --accent: #3fb950; --warn: #d29922; --danger: #f85149; --blue: #58a6ff; }
-    * { box-sizing: border-box; }
-    body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: var(--bg); color: var(--text); }
-    header { display: flex; justify-content: space-between; align-items: center; padding: 16px 24px; border-bottom: 1px solid var(--border); background: var(--card); }
-    header h1 { margin: 0; font-size: 18px; }
-    .controls { display: flex; gap: 8px; align-items: center; }
-    input, select, button { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; font-size: 13px; }
-    button { cursor: pointer; background: #212b36; }
-    button:hover { border-color: var(--blue); }
-    main { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; padding: 20px 24px; max-width: 1400px; margin: 0 auto; }
-    @media (max-width: 960px) { main { grid-template-columns: 1fr; } }
-    section { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
-    h2 { margin: 0 0 12px; font-size: 15px; color: var(--blue); }
-    table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--border); vertical-align: top; }
-    th { color: var(--muted); font-weight: 600; }
-    .badge { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px; border: 1px solid var(--border); }
-    .ok { color: var(--accent); border-color: var(--accent); }
-    .pending { color: var(--warn); border-color: var(--warn); }
-    .blocked { color: var(--danger); border-color: var(--danger); }
-    .bar { height: 8px; background: var(--bg); border-radius: 4px; overflow: hidden; margin-top: 4px; }
-    .bar > div { height: 100%; background: var(--blue); }
-    .insight { padding: 10px; border: 1px solid var(--border); border-radius: 8px; margin-bottom: 10px; }
-    .muted { color: var(--muted); font-size: 12px; }
+    :root {
+      --bg: #0b1326;
+      --surface-low: #131b2e;
+      --surface: #171f33;
+      --surface-high: #222a3d;
+      --surface-highest: #2d3449;
+      --border: #3e484f;
+      --border-subtle: rgba(62, 72, 79, 0.7);
+      --text: #dae2fd;
+      --muted: #bdc8d1;
+      --primary: #8ed5ff;
+      --primary-container: #38bdf8;
+      --on-primary-fixed: #001e2c;
+      --secondary: #4edea3;
+      --warn: #ffc174;
+      --warn-bar: #f59e0b;
+      --error: #ffb4ab;
+      --error-bg: rgba(147, 0, 10, 0.28);
+      --error-border: rgba(255, 180, 171, 0.45);
+      --radius-sm: 6px;
+      --radius: 8px;
+      --radius-lg: 10px;
+      --radius-full: 9999px;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg);
+      color: var(--text);
+      font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 13px;
+      line-height: 1.4;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
+    }
+
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    .hidden {
+      display: none !important;
+    }
+
+    /* Header */
+    header {
+      width: 100%;
+      background: var(--surface-low);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 24px;
+    }
+
+    .header-inner {
+      max-width: 1440px;
+      margin: 0 auto;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: baseline;
+      flex-wrap: wrap;
+      gap: 12px;
+      padding-bottom: 4px;
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      color: var(--text);
+    }
+
+    .status-meta {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--muted);
+    }
+
+    .loading-indicator {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      color: var(--primary);
+      font-size: 12px;
+    }
+
+    .spinner {
+      width: 12px;
+      height: 12px;
+      border: 2px solid rgba(142, 213, 255, 0.25);
+      border-top-color: var(--primary);
+      border-radius: 50%;
+      animation: spin 0.75s linear infinite;
+    }
+
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      gap: 12px;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .field label {
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+    }
+
+    .input-base,
+    select.input-base {
+      height: 32px;
+      padding: 0 10px;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      font-family: inherit;
+      font-size: 13px;
+      outline: none;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+
+    .input-base::placeholder {
+      color: var(--muted);
+      opacity: 0.75;
+    }
+
+    .input-base:focus,
+    .token-box:focus-within {
+      border-color: var(--primary-container);
+      box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.18);
+    }
+
+    .input-sm {
+      width: 124px;
+    }
+
+    select.input-base {
+      padding-right: 26px;
+      cursor: pointer;
+    }
+
+    .token-box {
+      display: flex;
+      align-items: center;
+      height: 32px;
+      padding: 0 10px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      gap: 6px;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+
+    .token-box input {
+      width: 116px;
+      background: transparent;
+      border: none;
+      padding: 0;
+      color: var(--text);
+      font-family: inherit;
+      font-size: 13px;
+      outline: none;
+    }
+
+    .token-box input::placeholder {
+      color: var(--muted);
+      opacity: 0.75;
+    }
+
+    .token-saved-icon {
+      display: inline-flex;
+      align-items: center;
+      color: var(--secondary);
+      flex-shrink: 0;
+    }
+
+    .clear-btn {
+      background: transparent;
+      border: none;
+      padding: 2px 4px;
+      color: var(--muted);
+      font-family: inherit;
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.03em;
+      cursor: pointer;
+      border-radius: 4px;
+      transition: color 0.15s ease, background 0.15s ease;
+    }
+
+    .clear-btn:hover,
+    .clear-btn:focus-visible {
+      color: var(--text);
+      background: var(--surface-high);
+      outline: none;
+    }
+
+    .auto-refresh-btn {
+      height: 32px;
+      padding: 0 12px;
+      border-radius: var(--radius-full);
+      border: 1px solid rgba(78, 222, 163, 0.4);
+      background: rgba(78, 222, 163, 0.1);
+      color: var(--secondary);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+    }
+
+    .auto-refresh-btn:hover {
+      background: rgba(78, 222, 163, 0.18);
+    }
+
+    .auto-refresh-btn.paused {
+      background: var(--bg);
+      border-color: var(--border);
+      color: var(--muted);
+    }
+
+    .auto-refresh-btn.paused:hover {
+      color: var(--text);
+      border-color: var(--primary-container);
+    }
+
+    .status-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: currentColor;
+      flex-shrink: 0;
+    }
+
+    .refresh-btn {
+      height: 32px;
+      padding: 0 14px;
+      border-radius: var(--radius);
+      border: 1px solid transparent;
+      background: var(--primary-container);
+      color: var(--on-primary-fixed);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+      transition: background 0.15s ease, opacity 0.15s ease;
+    }
+
+    .refresh-btn:hover:not(:disabled) {
+      background: var(--primary);
+    }
+
+    .refresh-btn:disabled {
+      opacity: 0.7;
+      cursor: wait;
+    }
+
+    .refresh-btn:focus-visible,
+    .auto-refresh-btn:focus-visible,
+    .btn-action:focus-visible,
+    .banner-btn:focus-visible {
+      outline: 2px solid var(--primary);
+      outline-offset: 2px;
+    }
+
+    .spin {
+      animation: spin 0.75s linear infinite;
+    }
+
+    /* Auth Recovery Banner */
+    .auth-banner-wrap {
+      max-width: 1440px;
+      width: 100%;
+      margin: 16px auto 0;
+      padding: 0 24px;
+    }
+
+    .auth-banner {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 16px;
+      background: var(--error-bg);
+      border: 1px solid var(--error-border);
+      border-radius: var(--radius);
+      color: #ffdad6;
+    }
+
+    .auth-banner-content {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+    }
+
+    .auth-banner-icon {
+      color: var(--error);
+      flex-shrink: 0;
+      margin-top: 1px;
+    }
+
+    .auth-banner-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: #ffdad6;
+    }
+
+    .auth-banner-msg {
+      font-size: 12px;
+      color: #ffb4ab;
+      margin-top: 2px;
+    }
+
+    .banner-btn {
+      height: 30px;
+      padding: 0 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--error-border);
+      background: rgba(255, 180, 171, 0.14);
+      color: #ffdad6;
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.15s ease;
+    }
+
+    .banner-btn:hover {
+      background: rgba(255, 180, 171, 0.24);
+    }
+
+    /* Main Grid */
+    main {
+      flex: 1;
+      width: 100%;
+      max-width: 1440px;
+      margin: 0 auto;
+      padding: 20px 24px 28px;
+    }
+
+    .dashboard-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 2fr) minmax(300px, 1fr);
+      gap: 16px;
+      align-items: start;
+    }
+
+    .sidebar-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      min-width: 0;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+      min-width: 0;
+    }
+
+    .card-padded {
+      padding: 16px;
+    }
+
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .card-padded .card-header-inline {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+
+    h2 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      color: var(--primary);
+    }
+
+    .card-subtitle {
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+    }
+
+    /* Events Table */
+    .table-scroll {
+      width: 100%;
+      overflow-x: auto;
+      max-height: 680px;
+      overflow-y: auto;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      text-align: left;
+      min-width: 560px;
+    }
+
+    thead th {
+      position: sticky;
+      top: 0;
+      z-index: 1;
+      padding: 10px 16px;
+      background: rgba(19, 27, 46, 0.96);
+      border-bottom: 1px solid var(--border);
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
+    tbody tr {
+      border-bottom: 1px solid var(--border-subtle);
+      transition: background 0.12s ease;
+    }
+
+    tbody tr:last-child {
+      border-bottom: none;
+    }
+
+    tbody tr:hover {
+      background: rgba(34, 42, 61, 0.55);
+    }
+
+    tbody td {
+      padding: 10px 16px;
+      vertical-align: middle;
+      color: var(--text);
+    }
+
+    .col-project {
+      font-weight: 500;
+      white-space: nowrap;
+    }
+
+    .col-event {
+      color: var(--muted);
+      white-space: nowrap;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+    }
+
+    .col-summary {
+      word-break: break-word;
+    }
+
+    .empty-state {
+      padding: 20px 16px;
+      color: var(--muted);
+      font-size: 13px;
+    }
+
+    .panel-error {
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      background: var(--error-bg);
+      border: 1px solid var(--error-border);
+      color: var(--error);
+      font-size: 12px;
+    }
+
+    /* Badges */
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 8px;
+      border-radius: var(--radius-full);
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+      white-space: nowrap;
+      border: 1px solid var(--border);
+      background: rgba(45, 52, 73, 0.5);
+      color: var(--muted);
+    }
+
+    .badge-primary {
+      background: rgba(56, 189, 248, 0.15);
+      color: var(--primary);
+      border-color: rgba(56, 189, 248, 0.32);
+    }
+
+    .badge-secondary {
+      background: rgba(78, 222, 163, 0.15);
+      color: var(--secondary);
+      border-color: rgba(78, 222, 163, 0.32);
+    }
+
+    .badge-warn {
+      background: rgba(245, 158, 11, 0.15);
+      color: var(--warn);
+      border-color: rgba(245, 158, 11, 0.32);
+    }
+
+    .badge-error {
+      background: rgba(255, 180, 171, 0.14);
+      color: var(--error);
+      border-color: rgba(255, 180, 171, 0.35);
+    }
+
+    /* Provider Quotas */
+    .quota-list {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .quota-row-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 5px;
+    }
+
+    .quota-name {
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--text);
+    }
+
+    .quota-pct {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--primary);
+    }
+
+    .quota-pct.warn {
+      color: var(--warn);
+    }
+
+    .quota-pct.danger {
+      color: var(--error);
+    }
+
+    .bar-track {
+      width: 100%;
+      height: 6px;
+      background: var(--surface-highest);
+      border-radius: var(--radius-full);
+      overflow: hidden;
+    }
+
+    .bar-fill {
+      height: 100%;
+      border-radius: var(--radius-full);
+      background: var(--primary-container);
+      transition: width 0.25s ease;
+    }
+
+    .bar-fill.warn {
+      background: var(--warn-bar);
+    }
+
+    .bar-fill.danger {
+      background: var(--error);
+    }
+
+    .quota-meta {
+      margin-top: 4px;
+      display: flex;
+      justify-content: flex-end;
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--muted);
+    }
+
+    /* Thinking Insights */
+    .insights-list {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .insight-card {
+      background: var(--surface-low);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 12px;
+    }
+
+    .insight-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+
+    .insight-category {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .insight-content {
+      margin: 0 0 10px;
+      font-size: 13px;
+      color: var(--muted);
+      line-height: 1.45;
+      word-break: break-word;
+    }
+
+    .insight-note {
+      margin: 0 0 8px;
+      font-size: 11px;
+      color: var(--muted);
+      opacity: 0.9;
+    }
+
+    .insight-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .btn-action {
+      flex: 1;
+      padding: 6px 12px;
+      border-radius: var(--radius);
+      background: transparent;
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.15s ease, opacity 0.15s ease;
+    }
+
+    .btn-action:disabled {
+      opacity: 0.55;
+      cursor: wait;
+    }
+
+    .btn-approve {
+      border: 1px solid rgba(78, 222, 163, 0.5);
+      color: var(--secondary);
+    }
+
+    .btn-approve:hover:not(:disabled) {
+      background: rgba(78, 222, 163, 0.12);
+    }
+
+    .btn-reject {
+      border: 1px solid rgba(255, 180, 171, 0.5);
+      color: var(--error);
+    }
+
+    .btn-reject:hover:not(:disabled) {
+      background: rgba(255, 180, 171, 0.12);
+    }
+
+    .insight-feedback {
+      margin-top: 8px;
+      font-size: 11px;
+      font-weight: 500;
+    }
+
+    .insight-feedback.ok {
+      color: var(--secondary);
+    }
+
+    .insight-feedback.err {
+      color: var(--error);
+    }
+
+    /* System Health */
+    .health-metrics-primary {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .metric-tile {
+      background: var(--surface-low);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 10px 12px;
+    }
+
+    .metric-label {
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.03em;
+      color: var(--muted);
+    }
+
+    .metric-value {
+      margin-top: 2px;
+      font-size: 24px;
+      font-weight: 600;
+      line-height: 1.25;
+      color: var(--text);
+    }
+
+    .health-metrics-secondary {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px;
+      padding-top: 12px;
+    }
+
+    .sub-metric-val {
+      margin-top: 2px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .text-secondary { color: var(--secondary); }
+    .text-warn { color: var(--warn); }
+    .text-muted { color: var(--muted); }
+
+    /* Responsive */
+    @media (max-width: 1024px) {
+      .dashboard-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    @media (max-width: 640px) {
+      header {
+        padding: 12px 16px;
+      }
+      .auth-banner-wrap {
+        padding: 0 16px;
+      }
+      main {
+        padding: 16px;
+      }
+      .controls {
+        width: 100%;
+      }
+      .field {
+        flex: 1 1 130px;
+      }
+      .input-sm,
+      .token-box,
+      select.input-base {
+        width: 100%;
+      }
+      .token-box input {
+        flex: 1;
+        min-width: 80px;
+        width: auto;
+      }
+      .health-metrics-secondary {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 12px;
+      }
+    }
   </style>
 </head>
 <body>
   <header>
-    <h1>Gestalt 1.0 · Shadow Bus &amp; Xavier Thinking</h1>
-    <div class="controls">
-      <input id="token" type="password" placeholder="GESTALT_BUS_TOKEN (opcional)" />
-      <input id="project" type="text" placeholder="Proyecto (ej. gestalt)" />
-      <select id="source">
-        <option value="">Todas las fuentes</option>
-        <option value="claude_code">claude_code</option>
-        <option value="codex">codex</option>
-        <option value="opencode">opencode</option>
-        <option value="gemini_cli">gemini_cli</option>
-        <option value="antigravity">antigravity</option>
-      </select>
-      <button onclick="refreshAll()">Actualizar</button>
+    <div class="header-inner">
+      <div class="brand">
+        <h1>Gestalt Observability</h1>
+        <div class="status-meta">
+          <span id="last-updated" class="tabular-nums" aria-live="polite">Loading…</span>
+          <span id="loading-indicator" class="loading-indicator hidden" aria-live="polite">
+            <span class="spinner" aria-hidden="true"></span>
+            <span>Syncing</span>
+          </span>
+        </div>
+      </div>
+
+      <div class="controls" role="region" aria-label="Dashboard controls and filters">
+        <div class="field">
+          <label for="token">Access Token</label>
+          <div class="token-box">
+            <input
+              id="token"
+              type="password"
+              placeholder="Enter token"
+              autocomplete="off"
+              aria-label="Access Token"
+            />
+            <span
+              id="token-saved-icon"
+              class="token-saved-icon hidden"
+              title="Token saved for this browser session"
+              aria-label="Token saved"
+            >
+              <svg width="15" height="15" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                <path fill-rule="evenodd" d="M10 18a8 8 0 1 0 0-16 8 8 0 0 0 0 16Zm3.707-9.293a1 1 0 0 0-1.414-1.414L9 10.586 7.707 9.293a1 1 0 0 0-1.414 1.414l2 2a1 1 0 0 0 1.414 0l4-4Z" clip-rule="evenodd" />
+              </svg>
+            </span>
+            <button id="clear-token-btn" class="clear-btn" type="button" aria-label="Clear saved access token">Clear</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="project">Project</label>
+          <input
+            id="project"
+            class="input-base input-sm"
+            type="text"
+            placeholder="All projects"
+            aria-label="Filter by project"
+          />
+        </div>
+
+        <div class="field">
+          <label for="source">Source</label>
+          <select id="source" class="input-base" aria-label="Filter by source">
+            <option value="">All Sources</option>
+            <option value="claude_code">Claude Code</option>
+            <option value="codex">Codex</option>
+            <option value="opencode">OpenCode</option>
+            <option value="gemini_cli">Gemini CLI</option>
+            <option value="antigravity">Antigravity</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="event-type">Event Type</label>
+          <input
+            id="event-type"
+            class="input-base input-sm"
+            type="text"
+            placeholder="All events"
+            aria-label="Filter by event type"
+          />
+        </div>
+
+        <button
+          id="auto-refresh-btn"
+          class="auto-refresh-btn tabular-nums"
+          type="button"
+          aria-pressed="true"
+          aria-label="Toggle 10-second automatic refresh"
+        >
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="auto-refresh-label">Auto-refresh: 10s</span>
+        </button>
+
+        <button
+          id="refresh-btn"
+          class="refresh-btn"
+          type="button"
+          aria-label="Refresh dashboard data"
+        >
+          <svg id="refresh-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+            <polyline points="21 3 21 9 15 9" />
+          </svg>
+          <span>Refresh</span>
+        </button>
+      </div>
     </div>
   </header>
+
+  <div id="auth-banner-wrap" class="auth-banner-wrap hidden" role="alert" aria-live="assertive">
+    <div class="auth-banner">
+      <div class="auth-banner-content">
+        <span class="auth-banner-icon" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 20 20" fill="currentColor">
+            <path fill-rule="evenodd" d="M10 2a4 4 0 0 0-4 4v2H5a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6a2 2 0 0 0-2-2h-1V6a4 4 0 0 0-4-4Zm2 6V6a2 2 0 1 0-4 0v2h4Z" clip-rule="evenodd" />
+          </svg>
+        </span>
+        <div>
+          <div class="auth-banner-title">Authentication required</div>
+          <div id="auth-banner-message" class="auth-banner-msg">Invalid or missing access token. Enter your token above and press Enter to load telemetry.</div>
+        </div>
+      </div>
+      <button id="focus-token-btn" class="banner-btn" type="button">Enter Token</button>
+    </div>
+  </div>
+
   <main>
-    <section>
-      <h2>Eventos del Shadow Bus (<span id="ev-count">0</span>)</h2>
-      <table>
-        <thead><tr><th>Fuente</th><th>Proyecto</th><th>Evento</th><th>Resumen</th></tr></thead>
-        <tbody id="events-body"><tr><td colspan="4" class="muted">Cargando eventos...</td></tr></tbody>
-      </table>
-    </section>
-    <div style="display:flex;flex-direction:column;gap:16px;">
-      <section>
-        <h2>Cuotas de Proveedores</h2>
-        <div id="quota-box" class="muted">Cargando cuotas...</div>
+    <div class="dashboard-grid">
+      <section class="card" aria-labelledby="events-heading">
+        <div class="card-header">
+          <h2 id="events-heading" class="tabular-nums">Shadow Bus Events (<span id="ev-count">0</span>)</h2>
+          <span id="stream-state" class="card-subtitle">Live stream</span>
+        </div>
+        <div class="table-scroll" tabindex="0" aria-label="Shadow Bus Events table">
+          <table>
+            <thead>
+              <tr>
+                <th>Source</th>
+                <th>Project</th>
+                <th>Event</th>
+                <th>Summary</th>
+              </tr>
+            </thead>
+            <tbody id="events-body">
+              <tr><td colspan="4" class="empty-state">Loading events…</td></tr>
+            </tbody>
+          </table>
+        </div>
       </section>
-      <section>
-        <h2>Xavier Thinking Insights (<span id="ins-count">0</span>)</h2>
-        <div id="insights-box" class="muted">Cargando insights...</div>
-      </section>
-      <section>
-        <h2>Observabilidad F08</h2>
-        <div id="observe-box" class="muted">Cargando estado...</div>
-      </section>
+
+      <div class="sidebar-stack">
+        <section class="card card-padded" aria-labelledby="quota-heading">
+          <div class="card-header-inline">
+            <h2 id="quota-heading">Provider Quotas</h2>
+            <span id="quota-window" class="card-subtitle tabular-nums">Daily</span>
+          </div>
+          <div id="quota-box" class="text-muted">Loading quotas…</div>
+        </section>
+
+        <section class="card card-padded" aria-labelledby="insights-heading">
+          <div class="card-header-inline">
+            <h2 id="insights-heading" class="tabular-nums">Thinking Insights (<span id="ins-count">0</span> pending)</h2>
+          </div>
+          <div id="insights-box" class="text-muted">Loading insights…</div>
+        </section>
+
+        <section class="card card-padded" aria-labelledby="health-heading">
+          <div class="card-header-inline">
+            <h2 id="health-heading">System Health</h2>
+            <span id="health-pill" class="badge">Checking</span>
+          </div>
+          <div id="observe-box" class="text-muted">Loading status…</div>
+        </section>
+      </div>
     </div>
   </main>
+
   <script>
-    // Every server value is untrusted (agent transcripts): escape before innerHTML.
-    function esc(v) {
-      return String(v ?? "").replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"})[c]);
-    }
-    function authHeaders() {
-      const t = document.getElementById('token').value.trim();
-      return t ? { 'Authorization': 'Bearer ' + t } : {};
-    }
-    async function fetchJson(url) {
-      const res = await fetch(url, { headers: authHeaders() });
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-      return res.json();
-    }
-    async function refreshAll() {
-      const p = encodeURIComponent(document.getElementById('project').value.trim());
-      const s = encodeURIComponent(document.getElementById('source').value.trim());
-      const qs = `?limit=50${p ? '&project=' + p : ''}${s ? '&source=' + s : ''}`;
-      try {
-        const ev = await fetchJson('/api/dashboard/events' + qs);
-        document.getElementById('ev-count').textContent = ev.total_matched ?? 0;
-        const tb = document.getElementById('events-body');
-        tb.innerHTML = (ev.events || []).map(e =>
-          `<tr><td><span class="badge">${esc(e.source)}</span></td><td>${esc(e.project_id)}</td><td>${esc(e.event_type)}</td><td>${esc((e.summary || '').slice(0, 160))}</td></tr>`
-        ).join('') || '<tr><td colspan="4" class="muted">Sin eventos registrados.</td></tr>';
-      } catch (err) {
-        document.getElementById('events-body').innerHTML = `<tr><td colspan="4" class="muted">Error: ${esc(err.message)}</td></tr>`;
+    (function () {
+      const TOKEN_STORAGE_KEY = 'gestalt_bus_token';
+      const AUTO_REFRESH_MS = 10000;
+
+      const tokenInput = document.getElementById('token');
+      const tokenSavedIcon = document.getElementById('token-saved-icon');
+      const clearTokenBtn = document.getElementById('clear-token-btn');
+      const projectInput = document.getElementById('project');
+      const sourceSelect = document.getElementById('source');
+      const eventTypeInput = document.getElementById('event-type');
+      const autoRefreshBtn = document.getElementById('auto-refresh-btn');
+      const autoRefreshLabel = document.getElementById('auto-refresh-label');
+      const refreshBtn = document.getElementById('refresh-btn');
+      const refreshIcon = document.getElementById('refresh-icon');
+      const lastUpdatedEl = document.getElementById('last-updated');
+      const loadingIndicator = document.getElementById('loading-indicator');
+      const streamStateEl = document.getElementById('stream-state');
+      const authBannerWrap = document.getElementById('auth-banner-wrap');
+      const authBannerMessage = document.getElementById('auth-banner-message');
+      const focusTokenBtn = document.getElementById('focus-token-btn');
+
+      const evCountEl = document.getElementById('ev-count');
+      const eventsBodyEl = document.getElementById('events-body');
+      const quotaWindowEl = document.getElementById('quota-window');
+      const quotaBoxEl = document.getElementById('quota-box');
+      const insCountEl = document.getElementById('ins-count');
+      const insightsBoxEl = document.getElementById('insights-box');
+      const healthPillEl = document.getElementById('health-pill');
+      const observeBoxEl = document.getElementById('observe-box');
+
+      let autoRefreshEnabled = true;
+      let autoRefreshTimer = null;
+      let lastUpdatedAt = null;
+      let isRefreshing = false;
+      let authBlocked = false;
+      let recentDecisionFeedback = {};
+
+      // Every server value is untrusted (agent transcripts): escape before innerHTML.
+      function esc(v) {
+        return String(v ?? '').replace(/[&<>"']/g, (c) => ({
+          '&': '&amp;',
+          '<': '&lt;',
+          '>': '&gt;',
+          '"': '&quot;',
+          "'": '&#39;'
+        })[c]);
       }
-      try {
-        const q = await fetchJson('/api/dashboard/quota');
-        document.getElementById('quota-box').innerHTML = (q.providers || []).map(row =>
-          `<div style="margin-bottom:10px;"><div><strong>${esc(row.provider)}</strong> · ${Number(row.usage_pct).toFixed(1)}% (${Number(row.tokens_used)} tok)</div><div class="bar"><div style="width:${Math.min(100, Number(row.usage_pct) || 0)}%"></div></div></div>`
-        ).join('') || '<span class="muted">Sin presupuestos configurados.</span>';
-      } catch (err) {
-        document.getElementById('quota-box').textContent = 'Error: ' + err.message;
+
+      function safeReadToken() {
+        try {
+          return sessionStorage.getItem(TOKEN_STORAGE_KEY) || '';
+        } catch (_) {
+          return '';
+        }
       }
-      try {
-        const th = await fetchJson('/api/dashboard/thinking');
-        document.getElementById('ins-count').textContent = th.pending_count ?? 0;
-        document.getElementById('insights-box').innerHTML = (th.insights || []).map(i =>
-          `<div class="insight"><div><span class="badge ${i.status === 'approved' ? 'ok' : i.status === 'rejected' ? 'blocked' : 'pending'}">${esc(i.status)}</span> <strong>${esc(i.category)}</strong></div><p style="margin:6px 0 0;font-size:13px;">${esc(i.content)}</p><div class="muted">ID: ${esc(i.id)}</div></div>`
-        ).join('') || '<span class="muted">Sin insights pendientes.</span>';
-      } catch (err) {
-        document.getElementById('insights-box').textContent = 'Error: ' + err.message;
+
+      function safeSaveToken(value) {
+        const trimmed = (value || '').trim();
+        try {
+          if (trimmed) {
+            sessionStorage.setItem(TOKEN_STORAGE_KEY, trimmed);
+          } else {
+            sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+          }
+        } catch (_) {
+          // Ignore storage restrictions in private contexts.
+        }
+        updateTokenIndicator();
       }
-      try {
-        const ob = await fetchJson('/api/observe/status');
-        const sh = ob.shadow || {};
+
+      function updateTokenIndicator() {
+        const hasToken = tokenInput.value.trim().length > 0;
+        tokenSavedIcon.classList.toggle('hidden', !hasToken);
+      }
+
+      function authHeaders(extra) {
+        const t = tokenInput.value.trim();
+        const headers = Object.assign({}, extra || {});
+        if (t) {
+          headers['Authorization'] = 'Bearer ' + t;
+        }
+        return headers;
+      }
+
+      function formatSourceLabel(raw) {
+        const key = String(raw || '').trim().toLowerCase();
+        const map = {
+          claude_code: 'Claude Code',
+          codex: 'Codex',
+          opencode: 'OpenCode',
+          gemini_cli: 'Gemini CLI',
+          antigravity: 'Antigravity'
+        };
+        if (map[key]) return map[key];
+        if (!key) return 'Unknown';
+        return key
+          .replace(/[_-]+/g, ' ')
+          .replace(/\b\w/g, (m) => m.toUpperCase());
+      }
+
+      function sourceBadgeClass(raw) {
+        const key = String(raw || '').trim().toLowerCase();
+        if (key === 'claude_code') return 'badge-primary';
+        if (key === 'codex' || key === 'opencode') return 'badge-secondary';
+        if (key === 'gemini_cli' || key === 'antigravity') return 'badge-warn';
+        return '';
+      }
+
+      function formatProviderLabel(raw) {
+        const key = String(raw || '').trim().toLowerCase();
+        const map = {
+          anthropic: 'Anthropic',
+          openai: 'OpenAI',
+          google: 'Google',
+          local: 'Local'
+        };
+        if (map[key]) return map[key];
+        if (!key) return 'Provider';
+        return key.charAt(0).toUpperCase() + key.slice(1);
+      }
+
+      function formatCategoryLabel(raw) {
+        const text = String(raw || '').trim();
+        if (!text) return 'Insight';
+        return text
+          .replace(/[_-]+/g, ' ')
+          .replace(/\b\w/g, (m) => m.toUpperCase());
+      }
+
+      function formatStatusLabel(raw) {
+        const key = String(raw || '').trim().toLowerCase();
+        if (key === 'approved') return 'Approved';
+        if (key === 'rejected') return 'Rejected';
+        if (key === 'pending') return 'Pending';
+        return key ? key.charAt(0).toUpperCase() + key.slice(1) : 'Pending';
+      }
+
+      function formatNumber(n) {
+        const num = Number(n);
+        return Number.isFinite(num) ? num.toLocaleString('en-US') : '0';
+      }
+
+      function updateRelativeTimestamp() {
+        if (!lastUpdatedAt) return;
+        const elapsedSec = Math.max(0, Math.floor((Date.now() - lastUpdatedAt) / 1000));
+        if (elapsedSec < 2) {
+          lastUpdatedEl.textContent = 'Updated just now';
+        } else if (elapsedSec < 60) {
+          lastUpdatedEl.textContent = `Updated ${elapsedSec}s ago`;
+        } else {
+          const mins = Math.floor(elapsedSec / 60);
+          lastUpdatedEl.textContent = `Updated ${mins}m ago`;
+        }
+      }
+
+      function setLoading(loading) {
+        isRefreshing = loading;
+        refreshBtn.disabled = loading;
+        refreshBtn.setAttribute('aria-busy', loading ? 'true' : 'false');
+        refreshIcon.classList.toggle('spin', loading);
+        loadingIndicator.classList.toggle('hidden', !loading);
+      }
+
+      function showAuthBanner(message, shouldFocus) {
+        const wasBlocked = authBlocked;
+        authBlocked = true;
+        const rawMsg = (message && String(message).trim())
+          ? String(message).trim()
+          : 'Invalid or missing Bearer token';
+        const cleanMsg = /[.!?]$/.test(rawMsg) ? rawMsg : `${rawMsg}.`;
+        authBannerMessage.textContent = `${cleanMsg} Enter your access token above and press Enter to reconnect.`;
+        authBannerWrap.classList.remove('hidden');
+
+        if (shouldFocus && !wasBlocked && document.activeElement !== tokenInput) {
+          tokenInput.focus();
+          tokenInput.select();
+        }
+      }
+
+      function hideAuthBanner() {
+        authBlocked = false;
+        authBannerWrap.classList.add('hidden');
+      }
+
+      async function fetchJson(url, options) {
+        const opts = Object.assign({}, options || {});
+        opts.headers = authHeaders(opts.headers);
+        const res = await fetch(url, opts);
+        const contentType = res.headers.get('content-type') || '';
+        let payload = null;
+        if (contentType.includes('application/json')) {
+          try {
+            payload = await res.json();
+          } catch (_) {
+            payload = null;
+          }
+        } else {
+          try {
+            const text = await res.text();
+            if (text && text.trim().startsWith('{')) {
+              payload = JSON.parse(text);
+            } else if (text && text.trim()) {
+              payload = { message: text.trim() };
+            }
+          } catch (_) {
+            payload = null;
+          }
+        }
+
+        if (!res.ok) {
+          const serverError = payload && typeof payload.error === 'string' ? payload.error : '';
+          const serverMessage = payload && typeof payload.message === 'string' ? payload.message : '';
+          const msg = serverMessage || serverError || `HTTP ${res.status}`;
+          const err = new Error(msg);
+          err.status = res.status;
+          err.errorCode = serverError;
+          err.serverMessage = serverMessage || msg;
+          throw err;
+        }
+        return payload;
+      }
+
+      function renderEvents(ev) {
+        const count = Number(ev && ev.total_matched);
+        evCountEl.textContent = Number.isFinite(count) ? String(count) : '0';
+        const rows = (ev && Array.isArray(ev.events)) ? ev.events : [];
+        if (rows.length === 0) {
+          eventsBodyEl.innerHTML = '<tr><td colspan="4" class="empty-state">No matching events recorded yet.</td></tr>';
+          return;
+        }
+        eventsBodyEl.innerHTML = rows.map((e) => {
+          const sourceLabel = formatSourceLabel(e.source);
+          const badgeCls = sourceBadgeClass(e.source);
+          const summary = (e.summary || '').slice(0, 160);
+          return (
+            '<tr>' +
+              `<td><span class="badge ${badgeCls}">${esc(sourceLabel)}</span></td>` +
+              `<td class="col-project">${esc(e.project_id || '—')}</td>` +
+              `<td class="col-event">${esc(e.event_type || '—')}</td>` +
+              `<td class="col-summary">${esc(summary || '—')}</td>` +
+            '</tr>'
+          );
+        }).join('');
+      }
+
+      function renderQuota(q) {
+        if (q && q.window_date) {
+          quotaWindowEl.textContent = `Daily · ${q.window_date}`;
+        } else {
+          quotaWindowEl.textContent = 'Daily';
+        }
+        const providers = (q && Array.isArray(q.providers)) ? q.providers : [];
+        if (providers.length === 0) {
+          quotaBoxEl.innerHTML = '<div class="text-muted">No provider budgets configured.</div>';
+          return;
+        }
+        quotaBoxEl.innerHTML = '<div class="quota-list">' + providers.map((row) => {
+          const rawPct = Number(row.usage_pct);
+          const safePct = Number.isFinite(rawPct) ? Math.max(0, rawPct) : 0;
+          const clampedWidth = Math.min(100, safePct);
+          const severity = safePct >= 95 ? 'danger' : safePct >= 80 ? 'warn' : '';
+          const used = formatNumber(row.tokens_used);
+          const limitNum = Number(row.daily_token_limit);
+          const limitText = Number.isFinite(limitNum) && limitNum > 0
+            ? `${used} / ${formatNumber(limitNum)} tokens`
+            : `${used} tokens`;
+          return (
+            '<div>' +
+              '<div class="quota-row-top">' +
+                `<span class="quota-name">${esc(formatProviderLabel(row.provider))}</span>` +
+                `<span class="quota-pct tabular-nums ${severity}">${safePct.toFixed(1)}%</span>` +
+              '</div>' +
+              '<div class="bar-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" ' +
+                `aria-valuenow="${clampedWidth.toFixed(1)}" aria-label="${esc(formatProviderLabel(row.provider))} quota usage">` +
+                `<div class="bar-fill ${severity}" style="width:${clampedWidth.toFixed(1)}%"></div>` +
+              '</div>' +
+              `<div class="quota-meta tabular-nums">${esc(limitText)}</div>` +
+            '</div>'
+          );
+        }).join('') + '</div>';
+      }
+
+      function renderThinking(th) {
+        const pending = Number(th && th.pending_count);
+        insCountEl.textContent = Number.isFinite(pending) ? String(pending) : '0';
+        const insights = (th && Array.isArray(th.insights)) ? th.insights : [];
+        if (insights.length === 0) {
+          insightsBoxEl.innerHTML = '<div class="text-muted">No pending insights to review.</div>';
+          return;
+        }
+        insightsBoxEl.innerHTML = '<div class="insights-list">' + insights.map((item) => {
+          const status = String(item.status || 'pending').toLowerCase();
+          const badgeCls = status === 'approved'
+            ? 'badge-secondary'
+            : status === 'rejected'
+              ? 'badge-error'
+              : 'badge-warn';
+          const isPending = status === 'pending';
+          const noteHtml = item.reviewer_note
+            ? `<p class="insight-note">Note: ${esc(item.reviewer_note)}</p>`
+            : '';
+          const actionsHtml = isPending
+            ? (
+                '<div class="insight-actions">' +
+                  `<button class="btn-action btn-approve" type="button" data-action="approve" data-insight-id="${esc(item.id)}" aria-label="Approve insight in ${esc(formatCategoryLabel(item.category))}">Approve</button>` +
+                  `<button class="btn-action btn-reject" type="button" data-action="reject" data-insight-id="${esc(item.id)}" aria-label="Reject insight in ${esc(formatCategoryLabel(item.category))}">Reject</button>` +
+                '</div>'
+              )
+            : '';
+          const recentMsg = recentDecisionFeedback[item.id];
+          const feedbackHtml = recentMsg
+            ? `<div class="insight-feedback ok" role="status">${esc(recentMsg)}</div>`
+            : '<div class="insight-feedback hidden" role="status"></div>';
+
+          return (
+            `<article class="insight-card" data-card-id="${esc(item.id)}">` +
+              '<div class="insight-top">' +
+                `<span class="insight-category">${esc(formatCategoryLabel(item.category))}</span>` +
+                `<span class="badge ${badgeCls}">${esc(formatStatusLabel(status))}</span>` +
+              '</div>' +
+              `<p class="insight-content">${esc(item.content)}</p>` +
+              noteHtml +
+              actionsHtml +
+              feedbackHtml +
+            '</article>'
+          );
+        }).join('') + '</div>';
+      }
+
+      function renderObserve(ob) {
+        const sh = (ob && ob.shadow) || {};
         const xv = sh.xavier || {};
-        const badge = sh.healthy ? 'ok' : 'pending';
-        document.getElementById('observe-box').innerHTML =
-          `<div><span class="badge ${badge}">${esc(sh.health || 'degraded')}</span> · receipts: <strong>${Number(sh.receipts_count) || 0}</strong> · timeline: <strong>${Number(ob.timeline_count) || 0}</strong></div>` +
-          `<div class="muted" style="margin-top:6px;">Xavier verified: ${Number(xv.verified) || 0} · retry: ${Number(xv.retry) || 0} · pending: ${Number(xv.pending) || 0} · sink: ${ob.sink_configured ? 'on' : 'off'}</div>`;
-      } catch (err) {
-        document.getElementById('observe-box').textContent = 'Error: ' + err.message;
+        const isHealthy = Boolean(sh.healthy);
+        const healthLabel = isHealthy ? 'Healthy' : 'Degraded';
+
+        healthPillEl.className = `badge ${isHealthy ? 'badge-secondary' : 'badge-warn'}`;
+        healthPillEl.innerHTML = `<span class="status-dot" aria-hidden="true"></span><span>${esc(healthLabel)}</span>`;
+
+        const receipts = formatNumber(sh.receipts_count);
+        const timeline = formatNumber(ob && ob.timeline_count);
+        const verified = formatNumber(xv.verified);
+        const retryNum = Number(xv.retry) || 0;
+        const retry = formatNumber(retryNum);
+        const pending = formatNumber(xv.pending);
+        const sinkActive = Boolean(ob && ob.sink_configured);
+
+        observeBoxEl.innerHTML =
+          '<div class="health-metrics-primary">' +
+            '<div class="metric-tile">' +
+              '<div class="metric-label">Receipts</div>' +
+              `<div class="metric-value tabular-nums">${esc(receipts)}</div>` +
+            '</div>' +
+            '<div class="metric-tile">' +
+              '<div class="metric-label">Timeline</div>' +
+              `<div class="metric-value tabular-nums">${esc(timeline)}</div>` +
+            '</div>' +
+          '</div>' +
+          '<div class="health-metrics-secondary">' +
+            '<div>' +
+              '<div class="metric-label">Xavier Verified</div>' +
+              `<div class="sub-metric-val tabular-nums">${esc(verified)}</div>` +
+            '</div>' +
+            '<div>' +
+              '<div class="metric-label">Retry</div>' +
+              `<div class="sub-metric-val tabular-nums ${retryNum > 0 ? 'text-warn' : ''}">${esc(retry)}</div>` +
+            '</div>' +
+            '<div>' +
+              '<div class="metric-label">Pending</div>' +
+              `<div class="sub-metric-val tabular-nums">${esc(pending)}</div>` +
+            '</div>' +
+            '<div>' +
+              '<div class="metric-label">Sink</div>' +
+              `<div class="sub-metric-val ${sinkActive ? 'text-secondary' : 'text-muted'}">${sinkActive ? 'Active' : 'Inactive'}</div>` +
+            '</div>' +
+          '</div>';
       }
-    }
-    refreshAll();
+
+      function renderAuthWaitingStates() {
+        eventsBodyEl.innerHTML = '<tr><td colspan="4" class="empty-state">Waiting for authentication…</td></tr>';
+        quotaBoxEl.innerHTML = '<div class="text-muted">Waiting for authentication…</div>';
+        insightsBoxEl.innerHTML = '<div class="text-muted">Waiting for authentication…</div>';
+        healthPillEl.className = 'badge badge-error';
+        healthPillEl.innerHTML = '<span class="status-dot" aria-hidden="true"></span><span>Locked</span>';
+        observeBoxEl.innerHTML = '<div class="text-muted">Waiting for authentication…</div>';
+      }
+
+      async function handleInsightDecision(button) {
+        const id = button.getAttribute('data-insight-id');
+        const action = button.getAttribute('data-action');
+        if (!id || (action !== 'approve' && action !== 'reject')) return;
+
+        const card = button.closest('.insight-card');
+        const buttons = card ? Array.from(card.querySelectorAll('.btn-action')) : [button];
+        const feedbackEl = card ? card.querySelector('.insight-feedback') : null;
+        const originalText = button.textContent;
+
+        buttons.forEach((b) => { b.disabled = true; });
+        button.textContent = action === 'approve' ? 'Approving…' : 'Rejecting…';
+        if (feedbackEl) {
+          feedbackEl.className = 'insight-feedback hidden';
+          feedbackEl.textContent = '';
+        }
+
+        try {
+          const url = `/api/dashboard/thinking/${encodeURIComponent(id)}/${action}`;
+          const updated = await fetchJson(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({})
+          });
+          hideAuthBanner();
+          recentDecisionFeedback[id] = action === 'approve'
+            ? 'Insight approved and saved.'
+            : 'Insight rejected and saved.';
+          renderThinking(updated);
+          lastUpdatedAt = Date.now();
+          updateRelativeTimestamp();
+        } catch (err) {
+          buttons.forEach((b) => { b.disabled = false; });
+          button.textContent = originalText;
+          if (err && err.status === 401) {
+            showAuthBanner(err.serverMessage || err.message, true);
+          } else if (feedbackEl) {
+            feedbackEl.className = 'insight-feedback err';
+            feedbackEl.textContent = `Action failed: ${err.message || 'Unknown error'}`;
+          }
+        }
+      }
+
+      async function refreshAll(options) {
+        if (isRefreshing) return;
+        const focusOnAuthError = !options || options.focusOnAuthError !== false;
+        setLoading(true);
+
+        const p = encodeURIComponent(projectInput.value.trim());
+        const s = encodeURIComponent(sourceSelect.value.trim());
+        const et = encodeURIComponent(eventTypeInput.value.trim());
+        const qs = `?limit=50${p ? '&project=' + p : ''}${s ? '&source=' + s : ''}${et ? '&event_type=' + et : ''}`;
+
+        try {
+          const [evRes, quotaRes, thinkingRes, observeRes] = await Promise.allSettled([
+            fetchJson('/api/dashboard/events' + qs),
+            fetchJson('/api/dashboard/quota'),
+            fetchJson('/api/dashboard/thinking'),
+            fetchJson('/api/observe/status')
+          ]);
+
+          const results = [evRes, quotaRes, thinkingRes, observeRes];
+          const unauthorizedErr = results.find(
+            (r) => r.status === 'rejected' && r.reason && r.reason.status === 401
+          );
+
+          if (unauthorizedErr) {
+            showAuthBanner(
+              unauthorizedErr.reason.serverMessage || unauthorizedErr.reason.message,
+              focusOnAuthError
+            );
+            renderAuthWaitingStates();
+            lastUpdatedAt = Date.now();
+            updateRelativeTimestamp();
+            return;
+          }
+
+          hideAuthBanner();
+
+          if (evRes.status === 'fulfilled') {
+            renderEvents(evRes.value);
+          } else {
+            eventsBodyEl.innerHTML = `<tr><td colspan="4" class="empty-state"><div class="panel-error">Failed to load events: ${esc(evRes.reason.message)}</div></td></tr>`;
+          }
+
+          if (quotaRes.status === 'fulfilled') {
+            renderQuota(quotaRes.value);
+          } else {
+            quotaBoxEl.innerHTML = `<div class="panel-error">Failed to load quotas: ${esc(quotaRes.reason.message)}</div>`;
+          }
+
+          if (thinkingRes.status === 'fulfilled') {
+            renderThinking(thinkingRes.value);
+          } else {
+            insightsBoxEl.innerHTML = `<div class="panel-error">Failed to load insights: ${esc(thinkingRes.reason.message)}</div>`;
+          }
+
+          if (observeRes.status === 'fulfilled') {
+            renderObserve(observeRes.value);
+          } else {
+            healthPillEl.className = 'badge badge-error';
+            healthPillEl.innerHTML = '<span class="status-dot" aria-hidden="true"></span><span>Unavailable</span>';
+            observeBoxEl.innerHTML = `<div class="panel-error">Failed to load system health: ${esc(observeRes.reason.message)}</div>`;
+          }
+
+          lastUpdatedAt = Date.now();
+          updateRelativeTimestamp();
+        } finally {
+          setLoading(false);
+        }
+      }
+
+      function syncAutoRefreshUI() {
+        autoRefreshBtn.setAttribute('aria-pressed', autoRefreshEnabled ? 'true' : 'false');
+        autoRefreshBtn.classList.toggle('paused', !autoRefreshEnabled);
+        autoRefreshLabel.textContent = autoRefreshEnabled ? 'Auto-refresh: 10s' : 'Auto-refresh: Off';
+        streamStateEl.textContent = autoRefreshEnabled ? 'Live stream' : 'Paused';
+      }
+
+      function startAutoRefresh() {
+        if (autoRefreshTimer) {
+          clearInterval(autoRefreshTimer);
+          autoRefreshTimer = null;
+        }
+        if (autoRefreshEnabled) {
+          autoRefreshTimer = setInterval(() => {
+            if (!document.hidden) {
+              refreshAll({ focusOnAuthError: false });
+            }
+          }, AUTO_REFRESH_MS);
+        }
+      }
+
+      // Initialize token from sessionStorage only.
+      tokenInput.value = safeReadToken();
+      updateTokenIndicator();
+
+      tokenInput.addEventListener('input', () => {
+        safeSaveToken(tokenInput.value);
+      });
+
+      tokenInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          safeSaveToken(tokenInput.value);
+          refreshAll({ focusOnAuthError: true });
+        }
+      });
+
+      clearTokenBtn.addEventListener('click', () => {
+        tokenInput.value = '';
+        safeSaveToken('');
+        tokenInput.focus();
+        refreshAll({ focusOnAuthError: false });
+      });
+
+      focusTokenBtn.addEventListener('click', () => {
+        tokenInput.focus();
+        tokenInput.select();
+      });
+
+      [projectInput, eventTypeInput].forEach((input) => {
+        input.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            refreshAll({ focusOnAuthError: true });
+          }
+        });
+      });
+
+      sourceSelect.addEventListener('change', () => {
+        refreshAll({ focusOnAuthError: true });
+      });
+
+      autoRefreshBtn.addEventListener('click', () => {
+        autoRefreshEnabled = !autoRefreshEnabled;
+        syncAutoRefreshUI();
+        startAutoRefresh();
+      });
+
+      refreshBtn.addEventListener('click', () => {
+        safeSaveToken(tokenInput.value);
+        refreshAll({ focusOnAuthError: true });
+      });
+
+      insightsBoxEl.addEventListener('click', (e) => {
+        const btn = e.target.closest('button[data-action][data-insight-id]');
+        if (btn) {
+          handleInsightDecision(btn);
+        }
+      });
+
+      syncAutoRefreshUI();
+      startAutoRefresh();
+      setInterval(updateRelativeTimestamp, 1000);
+      refreshAll({ focusOnAuthError: true });
+    })();
   </script>
 </body>
 </html>
