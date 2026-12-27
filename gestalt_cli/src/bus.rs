@@ -189,6 +189,12 @@ pub fn build_router(state: BusState) -> Router {
             post(dashboard_thinking_reject_http),
         )
         .route("/api/dashboard/quota", get(dashboard_quota_http))
+        .route("/api/dashboard/runs", get(dashboard_runs_http))
+        .route(
+            "/api/dashboard/runs/{id}/diff",
+            get(dashboard_run_diff_http),
+        )
+        .route("/api/dashboard/runs/{id}/pr", post(dashboard_run_pr_http))
         .route("/api/health/providers", get(providers_health_http))
         .route(
             "/api/observe/status",
@@ -862,6 +868,194 @@ async fn dashboard_quota_http(
     Ok(Json(gestalt_router::dashboard_api::build_quota_dashboard(
         &state, &cfg,
     )))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RunsQuery {
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RunDiffQuery {
+    agent: Option<String>,
+}
+
+/// `GET /api/dashboard/runs?limit=20` — recent orchestration runs with diff/conflict metadata.
+async fn dashboard_runs_http(
+    State(state): State<BusState>,
+    Query(q): Query<RunsQuery>,
+) -> Result<
+    Json<gestalt_router::dashboard_api::DashboardRunsResponse>,
+    (StatusCode, Json<serde_json::Value>),
+> {
+    let limit = q.limit.unwrap_or(20).clamp(1, 100);
+    let runs = state.db.list_runs(limit).map_err(|e| {
+        thinking_action_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal Server Error",
+            e.to_string(),
+        )
+    })?;
+    let summaries = runs
+        .iter()
+        .map(gestalt_router::dashboard_api::run_record_to_summary)
+        .collect();
+    Ok(Json(gestalt_router::dashboard_api::DashboardRunsResponse {
+        runs: summaries,
+    }))
+}
+
+/// `GET /api/dashboard/runs/{id}/diff?agent=` — structured unified diff for a run.
+async fn dashboard_run_diff_http(
+    State(state): State<BusState>,
+    Path(id): Path<String>,
+    Query(q): Query<RunDiffQuery>,
+) -> Result<Json<gestalt_router::dashboard_api::DashboardRunDiffResponse>, ThinkingActionError> {
+    let run = state
+        .db
+        .resolve_run(&id)
+        .map_err(|e| thinking_action_error(StatusCode::BAD_REQUEST, "Bad Request", e.to_string()))?
+        .ok_or_else(|| {
+            thinking_action_error(
+                StatusCode::NOT_FOUND,
+                "Not Found",
+                format!("Run '{id}' not found"),
+            )
+        })?;
+
+    let fallback_root = repo_root();
+    let repo_dir = gestalt_router::git_review::effective_repo_dir(&run, &fallback_root);
+    let agent = q.agent.clone();
+
+    let diff = tokio::task::spawn_blocking(move || {
+        gestalt_router::git_review::compute_dashboard_run_diff(
+            &run,
+            agent.as_deref(),
+            &repo_dir,
+            gestalt_router::git_review::DEFAULT_MAX_FILE_DIFF_BYTES,
+            gestalt_router::git_review::DEFAULT_MAX_FILE_DIFF_LINES,
+            gestalt_router::git_review::DEFAULT_MAX_TOTAL_DIFF_BYTES,
+        )
+    })
+    .await
+    .map_err(|e| {
+        thinking_action_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal Server Error",
+            format!("Diff worker failed: {e}"),
+        )
+    })?
+    .map_err(review_error_to_http)?;
+
+    Ok(Json(diff))
+}
+
+/// `POST /api/dashboard/runs/{id}/pr` — push integration branch and create a GitHub PR via `gh`.
+async fn dashboard_run_pr_http(
+    State(state): State<BusState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<gestalt_router::dashboard_api::CreatePrResponse>, ThinkingActionError> {
+    require_json_content_type(&headers)?;
+
+    let payload: gestalt_router::dashboard_api::CreatePrRequest =
+        if body.iter().all(|b| b.is_ascii_whitespace()) {
+            Default::default()
+        } else {
+            serde_json::from_slice(&body).map_err(|e| {
+                thinking_action_error(
+                    StatusCode::BAD_REQUEST,
+                    "Bad Request",
+                    format!("Invalid JSON payload: {e}"),
+                )
+            })?
+        };
+
+    let run = state
+        .db
+        .resolve_run(&id)
+        .map_err(|e| thinking_action_error(StatusCode::BAD_REQUEST, "Bad Request", e.to_string()))?
+        .ok_or_else(|| {
+            thinking_action_error(
+                StatusCode::NOT_FOUND,
+                "Not Found",
+                format!("Run '{id}' not found"),
+            )
+        })?;
+
+    let fallback_root = repo_root();
+    let repo_dir = gestalt_router::git_review::effective_repo_dir(&run, &fallback_root);
+    let db = Arc::clone(&state.db);
+
+    let response = tokio::task::spawn_blocking(move || {
+        gestalt_router::git_review::push_and_create_pr(
+            &db,
+            &run,
+            &repo_dir,
+            payload.title.as_deref(),
+            payload.base_branch.as_deref(),
+            payload.draft,
+        )
+    })
+    .await
+    .map_err(|e| {
+        thinking_action_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal Server Error",
+            format!("PR worker failed: {e}"),
+        )
+    })?
+    .map_err(review_error_to_http)?;
+
+    Ok(Json(response))
+}
+
+fn review_error_to_http(err: gestalt_router::git_review::ReviewError) -> ThinkingActionError {
+    use gestalt_router::git_review::ReviewError;
+    match err {
+        ReviewError::NotFound(msg) => {
+            thinking_action_error(StatusCode::NOT_FOUND, "Not Found", msg)
+        },
+        ReviewError::MergeConflicts {
+            conflicts,
+            preserved_branches,
+        } => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "MergeConflicts",
+                "message": format!(
+                    "Run has {} unresolved merge conflict(s); resolve conflicts before pushing or opening a pull request.",
+                    conflicts.len()
+                ),
+                "conflicts": conflicts,
+                "preserved_branches": preserved_branches,
+            })),
+        ),
+        ReviewError::ProtectedBranch(msg) => {
+            thinking_action_error(StatusCode::CONFLICT, "ProtectedBranch", msg)
+        },
+        ReviewError::InvalidRef(msg) => {
+            thinking_action_error(StatusCode::BAD_REQUEST, "InvalidRef", msg)
+        },
+        ReviewError::GhError {
+            message,
+            auth_required,
+        } => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({
+                "error": if auth_required { "GhAuthRequired" } else { "GhError" },
+                "message": message,
+                "auth_required": auth_required,
+            })),
+        ),
+        ReviewError::GitError(msg) => {
+            thinking_action_error(StatusCode::INTERNAL_SERVER_ERROR, "GitError", msg)
+        },
+        ReviewError::StateError(msg) => {
+            thinking_action_error(StatusCode::INTERNAL_SERVER_ERROR, "StateError", msg)
+        },
+    }
 }
 
 /// `GET /healthz` — liveness probe.

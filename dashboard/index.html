@@ -780,7 +780,438 @@
 
     .text-secondary { color: var(--secondary); }
     .text-warn { color: var(--warn); }
+    .text-error { color: var(--error); }
     .text-muted { color: var(--muted); }
+
+    /* Workspace Tabs */
+    .workspace-col {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      min-width: 0;
+    }
+
+    .view-tabs {
+      display: flex;
+      align-items: center;
+      gap: 24px;
+      padding: 0 4px;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .view-tab {
+      background: transparent;
+      border: none;
+      border-bottom: 2px solid transparent;
+      margin-bottom: -1px;
+      padding: 6px 2px 10px;
+      color: var(--muted);
+      font-family: inherit;
+      font-size: 14px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      transition: color 0.15s ease, border-color 0.15s ease;
+    }
+
+    .view-tab:hover {
+      color: var(--text);
+    }
+
+    .view-tab.active {
+      color: var(--primary);
+      font-weight: 600;
+      border-bottom-color: var(--primary);
+    }
+
+    .view-tab:focus-visible {
+      outline: 2px solid var(--primary);
+      outline-offset: 2px;
+      border-radius: 4px;
+    }
+
+    .tab-count {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 1px 7px;
+      border-radius: var(--radius-full);
+      background: var(--surface-high);
+      color: var(--muted);
+    }
+
+    .view-tab.active .tab-count {
+      background: rgba(56, 189, 248, 0.15);
+      color: var(--primary);
+    }
+
+    /* Run Diffs & PRs Panel */
+    .run-selector-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 16px;
+      background: var(--surface-low);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .run-selector-left {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .run-status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--secondary);
+      flex-shrink: 0;
+    }
+
+    .run-status-dot.conflict {
+      background: var(--error);
+    }
+
+    .run-select {
+      max-width: 100%;
+      min-width: 220px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+    }
+
+    .run-meta-sep {
+      color: var(--border);
+    }
+
+    .run-branch-pill {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+      color: var(--primary);
+      white-space: nowrap;
+    }
+
+    .run-duration {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
+    .conflict-callout {
+      padding: 12px 16px;
+      background: var(--error-bg);
+      border-bottom: 1px solid var(--error-border);
+      color: #ffdad6;
+      font-size: 12px;
+    }
+
+    .conflict-callout-title {
+      font-weight: 600;
+      margin-bottom: 6px;
+      color: #ffdad6;
+    }
+
+    .conflict-list {
+      margin: 4px 0 0;
+      padding-left: 18px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+      color: var(--error);
+    }
+
+    .pr-action-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 16px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .pr-field-title {
+      flex: 1 1 260px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .pr-field-base {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex: 0 0 auto;
+    }
+
+    .pr-inline-label {
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
+    .pr-title-input {
+      width: 100%;
+      min-width: 0;
+    }
+
+    .pr-base-input {
+      width: 110px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+    }
+
+    .pr-controls-right {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      flex-shrink: 0;
+    }
+
+    .draft-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      color: var(--muted);
+      font-size: 12px;
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .draft-toggle input {
+      accent-color: var(--primary-container);
+      width: 15px;
+      height: 15px;
+      cursor: pointer;
+    }
+
+    .pr-feedback-bar {
+      padding: 10px 16px;
+      border-bottom: 1px solid var(--border);
+      font-size: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .pr-feedback-bar.ok {
+      background: rgba(78, 222, 163, 0.1);
+      border-bottom-color: rgba(78, 222, 163, 0.35);
+      color: var(--secondary);
+    }
+
+    .pr-feedback-bar.err {
+      background: var(--error-bg);
+      border-bottom-color: var(--error-border);
+      color: var(--error);
+    }
+
+    .pr-link {
+      color: var(--primary);
+      text-decoration: underline;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      word-break: break-all;
+    }
+
+    .diff-split {
+      display: flex;
+      min-height: 460px;
+      max-height: 640px;
+    }
+
+    .diff-files-pane {
+      width: 270px;
+      flex-shrink: 0;
+      background: var(--surface-low);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .diff-files-header {
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+
+    .diff-files-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      overflow-y: auto;
+      flex: 1;
+    }
+
+    .diff-file-btn {
+      width: 100%;
+      text-align: left;
+      padding: 10px 14px;
+      background: transparent;
+      border: none;
+      border-left: 2px solid transparent;
+      border-bottom: 1px solid rgba(62, 72, 79, 0.45);
+      color: var(--muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      cursor: pointer;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+
+    .diff-file-btn:hover {
+      background: var(--surface-high);
+      color: var(--text);
+    }
+
+    .diff-file-btn.active {
+      background: var(--surface-high);
+      border-left-color: var(--primary);
+      color: var(--text);
+    }
+
+    .diff-file-path {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+
+    .diff-file-stats {
+      flex-shrink: 0;
+      display: inline-flex;
+      gap: 6px;
+      font-size: 11px;
+    }
+
+    .diff-code-pane {
+      flex: 1;
+      min-width: 0;
+      background: #080e1d;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .diff-code-header {
+      padding: 9px 14px;
+      background: rgba(19, 27, 46, 0.85);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+      color: var(--text);
+    }
+
+    .diff-truncation-notice {
+      padding: 8px 14px;
+      background: rgba(245, 158, 11, 0.12);
+      border-bottom: 1px solid rgba(245, 158, 11, 0.35);
+      color: var(--warn);
+      font-size: 12px;
+    }
+
+    .diff-code-scroll {
+      flex: 1;
+      overflow: auto;
+      padding: 6px 0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+      line-height: 1.55;
+    }
+
+    .diff-hunk-header {
+      padding: 4px 14px;
+      background: rgba(56, 189, 248, 0.1);
+      color: var(--primary);
+      white-space: pre;
+      min-width: max-content;
+    }
+
+    .diff-line {
+      display: flex;
+      min-width: max-content;
+    }
+
+    .diff-line:hover {
+      background: rgba(34, 42, 61, 0.35);
+    }
+
+    .diff-line.add {
+      background: rgba(78, 222, 163, 0.1);
+      color: var(--secondary);
+    }
+
+    .diff-line.del {
+      background: rgba(255, 180, 171, 0.1);
+      color: var(--error);
+    }
+
+    .diff-line.context {
+      color: var(--muted);
+    }
+
+    .diff-line.meta {
+      color: var(--warn);
+    }
+
+    .diff-ln {
+      width: 44px;
+      padding: 0 8px;
+      text-align: right;
+      color: rgba(189, 200, 209, 0.55);
+      user-select: none;
+      flex-shrink: 0;
+    }
+
+    .diff-ln.new {
+      border-right: 1px solid rgba(62, 72, 79, 0.45);
+    }
+
+    .diff-code-text {
+      padding: 0 12px;
+      white-space: pre;
+    }
+
+    @media (max-width: 900px) {
+      .diff-split {
+        flex-direction: column;
+        max-height: none;
+      }
+      .diff-files-pane {
+        width: 100%;
+        max-height: 220px;
+        border-right: none;
+        border-bottom: 1px solid var(--border);
+      }
+    }
 
     /* Responsive */
     @media (max-width: 1024px) {
@@ -941,27 +1372,129 @@
 
   <main>
     <div class="dashboard-grid">
-      <section class="card" aria-labelledby="events-heading">
-        <div class="card-header">
-          <h2 id="events-heading" class="tabular-nums">Shadow Bus Events (<span id="ev-count">0</span>)</h2>
-          <span id="stream-state" class="card-subtitle">Live stream</span>
+      <div class="workspace-col">
+        <div class="view-tabs" role="tablist" aria-label="Workspace view">
+          <button
+            id="tab-events"
+            class="view-tab active"
+            type="button"
+            role="tab"
+            aria-selected="true"
+            aria-controls="events-panel"
+          >
+            <span>Shadow Bus Events</span>
+            <span id="ev-tab-count" class="tab-count tabular-nums">0</span>
+          </button>
+          <button
+            id="tab-runs"
+            class="view-tab"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            aria-controls="runs-panel"
+          >
+            <span>Run Diffs &amp; PRs</span>
+            <span id="runs-tab-count" class="tab-count tabular-nums">0</span>
+          </button>
         </div>
-        <div class="table-scroll" tabindex="0" aria-label="Shadow Bus Events table">
-          <table>
-            <thead>
-              <tr>
-                <th>Source</th>
-                <th>Project</th>
-                <th>Event</th>
-                <th>Summary</th>
-              </tr>
-            </thead>
-            <tbody id="events-body">
-              <tr><td colspan="4" class="empty-state">Loading events…</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </section>
+
+        <section id="events-panel" class="card" role="tabpanel" aria-labelledby="tab-events">
+          <div class="card-header">
+            <h2 id="events-heading" class="tabular-nums">Shadow Bus Events (<span id="ev-count">0</span>)</h2>
+            <span id="stream-state" class="card-subtitle">Live stream</span>
+          </div>
+          <div class="table-scroll" tabindex="0" aria-label="Shadow Bus Events table">
+            <table>
+              <thead>
+                <tr>
+                  <th>Source</th>
+                  <th>Project</th>
+                  <th>Event</th>
+                  <th>Summary</th>
+                </tr>
+              </thead>
+              <tbody id="events-body">
+                <tr><td colspan="4" class="empty-state">Loading events…</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="runs-panel" class="card hidden" role="tabpanel" aria-labelledby="tab-runs">
+          <div class="run-selector-bar">
+            <div class="run-selector-left">
+              <span id="run-status-dot" class="run-status-dot" aria-hidden="true"></span>
+              <label for="run-selector" class="sr-only">Select run</label>
+              <select id="run-selector" class="input-base run-select" aria-label="Select run">
+                <option value="">Loading runs…</option>
+              </select>
+              <span id="run-branch-summary" class="run-branch-pill hidden"></span>
+              <span id="run-files-summary" class="card-subtitle tabular-nums hidden"></span>
+              <span id="run-conflicts-badge" class="badge badge-secondary tabular-nums hidden">0 conflicts</span>
+            </div>
+            <span id="run-duration-label" class="run-duration tabular-nums"></span>
+          </div>
+
+          <div id="run-conflict-banner" class="conflict-callout hidden" role="alert"></div>
+
+          <div id="pr-action-bar" class="pr-action-bar">
+            <div class="pr-field-title">
+              <label for="pr-title-input" class="pr-inline-label">PR Title</label>
+              <input
+                id="pr-title-input"
+                class="input-base pr-title-input"
+                type="text"
+                placeholder="Pull request title"
+                aria-label="Pull Request Title"
+              />
+            </div>
+            <div class="pr-field-base">
+              <label for="pr-base-input" class="pr-inline-label">Base</label>
+              <input
+                id="pr-base-input"
+                class="input-base pr-base-input"
+                type="text"
+                placeholder="main"
+                aria-label="Base Branch"
+              />
+            </div>
+            <div class="pr-controls-right">
+              <label class="draft-toggle">
+                <input id="pr-draft-checkbox" type="checkbox" />
+                <span>Draft PR</span>
+              </label>
+              <button id="create-pr-btn" class="refresh-btn" type="button">
+                Create Pull Request
+              </button>
+            </div>
+          </div>
+
+          <div id="pr-feedback-bar" class="pr-feedback-bar hidden" role="status" aria-live="polite"></div>
+
+          <div class="diff-split">
+            <aside class="diff-files-pane" aria-label="Changed files">
+              <div class="diff-files-header">
+                <span id="diff-files-title" class="tabular-nums">Changed Files (0)</span>
+                <span id="diff-total-stats" class="tabular-nums"></span>
+              </div>
+              <ul id="diff-files-list" class="diff-files-list">
+                <li class="empty-state">Select a run to view changed files.</li>
+              </ul>
+            </aside>
+
+            <div class="diff-code-pane" aria-label="Unified diff viewer">
+              <div class="diff-code-header">
+                <span id="active-file-header">No file selected</span>
+                <span id="active-file-meta" class="card-subtitle"></span>
+              </div>
+              <div id="diff-truncation-notice" class="diff-truncation-notice hidden"></div>
+              <div id="diff-code-scroll" class="diff-code-scroll" tabindex="0">
+                <div class="empty-state">Select a run to inspect its unified diff.</div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
 
       <div class="sidebar-stack">
         <section class="card card-padded" aria-labelledby="quota-heading">
@@ -1013,6 +1546,31 @@
       const focusTokenBtn = document.getElementById('focus-token-btn');
 
       const evCountEl = document.getElementById('ev-count');
+      const evTabCountEl = document.getElementById('ev-tab-count');
+      const runsTabCountEl = document.getElementById('runs-tab-count');
+      const tabEventsBtn = document.getElementById('tab-events');
+      const tabRunsBtn = document.getElementById('tab-runs');
+      const eventsPanelEl = document.getElementById('events-panel');
+      const runsPanelEl = document.getElementById('runs-panel');
+      const runSelectorEl = document.getElementById('run-selector');
+      const runStatusDotEl = document.getElementById('run-status-dot');
+      const runBranchSummaryEl = document.getElementById('run-branch-summary');
+      const runFilesSummaryEl = document.getElementById('run-files-summary');
+      const runConflictsBadgeEl = document.getElementById('run-conflicts-badge');
+      const runDurationLabelEl = document.getElementById('run-duration-label');
+      const runConflictBannerEl = document.getElementById('run-conflict-banner');
+      const prTitleInputEl = document.getElementById('pr-title-input');
+      const prBaseInputEl = document.getElementById('pr-base-input');
+      const prDraftCheckboxEl = document.getElementById('pr-draft-checkbox');
+      const createPrBtnEl = document.getElementById('create-pr-btn');
+      const prFeedbackBarEl = document.getElementById('pr-feedback-bar');
+      const diffFilesTitleEl = document.getElementById('diff-files-title');
+      const diffTotalStatsEl = document.getElementById('diff-total-stats');
+      const diffFilesListEl = document.getElementById('diff-files-list');
+      const activeFileHeaderEl = document.getElementById('active-file-header');
+      const activeFileMetaEl = document.getElementById('active-file-meta');
+      const diffTruncationNoticeEl = document.getElementById('diff-truncation-notice');
+      const diffCodeScrollEl = document.getElementById('diff-code-scroll');
       const eventsBodyEl = document.getElementById('events-body');
       const quotaWindowEl = document.getElementById('quota-window');
       const quotaBoxEl = document.getElementById('quota-box');
@@ -1027,6 +1585,13 @@
       let isRefreshing = false;
       let authBlocked = false;
       let recentDecisionFeedback = {};
+      let activeTab = 'events';
+      let loadedRuns = [];
+      let selectedRunId = null;
+      let currentDiffData = null;
+      let selectedFilePath = null;
+      let prFormDirtyForRun = null;
+      let isCreatingPr = false;
 
       // Every server value is untrusted (agent transcripts): escape before innerHTML.
       function esc(v) {
@@ -1215,7 +1780,9 @@
 
       function renderEvents(ev) {
         const count = Number(ev && ev.total_matched);
-        evCountEl.textContent = Number.isFinite(count) ? String(count) : '0';
+        const countText = Number.isFinite(count) ? String(count) : '0';
+        evCountEl.textContent = countText;
+        evTabCountEl.textContent = countText;
         const rows = (ev && Array.isArray(ev.events)) ? ev.events : [];
         if (rows.length === 0) {
           eventsBodyEl.innerHTML = '<tr><td colspan="4" class="empty-state">No matching events recorded yet.</td></tr>';
@@ -1375,6 +1942,332 @@
         healthPillEl.className = 'badge badge-error';
         healthPillEl.innerHTML = '<span class="status-dot" aria-hidden="true"></span><span>Locked</span>';
         observeBoxEl.innerHTML = '<div class="text-muted">Waiting for authentication…</div>';
+        diffFilesListEl.innerHTML = '<li class="empty-state">Waiting for authentication…</li>';
+        diffCodeScrollEl.innerHTML = '<div class="empty-state">Waiting for authentication…</div>';
+      }
+
+      function setActiveTab(tabName) {
+        activeTab = tabName === 'runs' ? 'runs' : 'events';
+        const isRuns = activeTab === 'runs';
+        tabEventsBtn.classList.toggle('active', !isRuns);
+        tabEventsBtn.setAttribute('aria-selected', !isRuns ? 'true' : 'false');
+        tabRunsBtn.classList.toggle('active', isRuns);
+        tabRunsBtn.setAttribute('aria-selected', isRuns ? 'true' : 'false');
+        eventsPanelEl.classList.toggle('hidden', isRuns);
+        runsPanelEl.classList.toggle('hidden', !isRuns);
+        if (isRuns && selectedRunId && (!currentDiffData || currentDiffData.run_id !== selectedRunId)) {
+          loadRunDiff(selectedRunId);
+        }
+      }
+
+      function isProtectedBranchName(branch) {
+        if (!branch) return true;
+        const norm = String(branch).trim().replace(/^refs\/heads\//, '').toLowerCase();
+        return !norm || norm === 'main' || norm === 'master';
+      }
+
+      function isSafeHttpUrl(url) {
+        return typeof url === 'string' && /^https?:\/\//i.test(url.trim());
+      }
+
+      function showPrFeedback(kind, htmlContent) {
+        prFeedbackBarEl.className = `pr-feedback-bar ${kind}`;
+        prFeedbackBarEl.innerHTML = htmlContent;
+        prFeedbackBarEl.classList.remove('hidden');
+      }
+
+      function hidePrFeedback() {
+        prFeedbackBarEl.className = 'pr-feedback-bar hidden';
+        prFeedbackBarEl.innerHTML = '';
+      }
+
+      function formatDuration(ms) {
+        const n = Number(ms);
+        if (!Number.isFinite(n) || n < 0) return '';
+        return `Duration: ${(n / 1000).toFixed(1)}s`;
+      }
+
+      function renderSelectedRunHeader(run) {
+        if (!run) {
+          runBranchSummaryEl.classList.add('hidden');
+          runFilesSummaryEl.classList.add('hidden');
+          runConflictsBadgeEl.classList.add('hidden');
+          runDurationLabelEl.textContent = '';
+          runConflictBannerEl.classList.add('hidden');
+          createPrBtnEl.disabled = true;
+          hidePrFeedback();
+          return;
+        }
+
+        const hasConflicts = Number(run.conflict_count) > 0;
+        runStatusDotEl.classList.toggle('conflict', hasConflicts);
+
+        const headBranch = run.integration_branch || '(no integration branch)';
+        const baseRef = run.base_ref || 'main';
+        runBranchSummaryEl.textContent = `${headBranch} -> ${baseRef}`;
+        runBranchSummaryEl.classList.remove('hidden');
+
+        const filesCount = Number(run.changed_files_count) || 0;
+        runFilesSummaryEl.textContent = `${filesCount} file${filesCount === 1 ? '' : 's'} changed`;
+        runFilesSummaryEl.classList.remove('hidden');
+
+        const conflictsCount = Number(run.conflict_count) || 0;
+        runConflictsBadgeEl.className = `badge tabular-nums ${hasConflicts ? 'badge-error' : 'badge-secondary'}`;
+        runConflictsBadgeEl.textContent = `${conflictsCount} conflict${conflictsCount === 1 ? '' : 's'}`;
+        runConflictsBadgeEl.classList.remove('hidden');
+
+        runDurationLabelEl.textContent = formatDuration(run.duration_ms);
+
+        if (prFormDirtyForRun !== run.run_id) {
+          prTitleInputEl.value = run.task || `Gestalt run ${run.short_id || run.run_id.slice(0, 6)}`;
+          prBaseInputEl.value = baseRef;
+          prFormDirtyForRun = run.run_id;
+        }
+
+        if (hasConflicts) {
+          const conflicts = Array.isArray(run.conflicts) ? run.conflicts : [];
+          const branches = Array.isArray(run.preserved_branches) ? run.preserved_branches : [];
+          let html = `<div class="conflict-callout-title">Pull request blocked: ${esc(String(conflictsCount))} unresolved merge conflict(s).</div>`;
+          if (conflicts.length > 0) {
+            html += '<ul class="conflict-list">' + conflicts.map((c) =>
+              `<li>[${esc(c.agent_id || 'agent')}] ${esc(c.path || '')}</li>`
+            ).join('') + '</ul>';
+          }
+          if (branches.length > 0) {
+            html += `<div style="margin-top:8px;color:var(--muted)">Preserved agent branches: ${branches.map((b) => `<code>${esc(b)}</code>`).join(', ')}</div>`;
+          }
+          runConflictBannerEl.innerHTML = html;
+          runConflictBannerEl.classList.remove('hidden');
+        } else {
+          runConflictBannerEl.classList.add('hidden');
+          runConflictBannerEl.innerHTML = '';
+        }
+
+        const blockedByBranch = isProtectedBranchName(run.integration_branch);
+        createPrBtnEl.disabled = isCreatingPr || hasConflicts || blockedByBranch;
+        if (hasConflicts) {
+          createPrBtnEl.title = 'Resolve merge conflicts before creating a pull request.';
+        } else if (blockedByBranch) {
+          createPrBtnEl.title = 'Cannot open a pull request from a protected default branch (main/master).';
+        } else {
+          createPrBtnEl.title = 'Push integration branch and create a GitHub pull request.';
+        }
+
+        if (run.pr_url && isSafeHttpUrl(run.pr_url)) {
+          showPrFeedback(
+            'ok',
+            `<span>Pull Request created: <a class="pr-link" href="${esc(run.pr_url)}" target="_blank" rel="noopener noreferrer">${esc(run.pr_url)}</a></span>`
+          );
+        } else if (blockedByBranch && !hasConflicts) {
+          showPrFeedback(
+            'err',
+            `<span>PR creation disabled: run has no non-default integration branch (<code>${esc(headBranch)}</code>). Re-run with <code>--integration-branch &lt;branch&gt;</code>.</span>`
+          );
+        } else {
+          hidePrFeedback();
+        }
+      }
+
+      function renderRuns(payload) {
+        const runs = (payload && Array.isArray(payload.runs)) ? payload.runs : [];
+        loadedRuns = runs;
+        runsTabCountEl.textContent = String(runs.length);
+
+        if (runs.length === 0) {
+          selectedRunId = null;
+          currentDiffData = null;
+          runSelectorEl.innerHTML = '<option value="">No recorded runs yet</option>';
+          renderSelectedRunHeader(null);
+          diffFilesTitleEl.textContent = 'Changed Files (0)';
+          diffTotalStatsEl.textContent = '';
+          diffFilesListEl.innerHTML = '<li class="empty-state">Run <code>gestalt run</code> to inspect diffs here.</li>';
+          activeFileHeaderEl.textContent = 'No runs available';
+          activeFileMetaEl.textContent = '';
+          diffTruncationNoticeEl.classList.add('hidden');
+          diffCodeScrollEl.innerHTML = '<div class="empty-state">No completed runs recorded in StateDb yet.</div>';
+          return;
+        }
+
+        if (!selectedRunId || !runs.some((r) => r.run_id === selectedRunId)) {
+          selectedRunId = runs[0].run_id;
+        }
+
+        runSelectorEl.innerHTML = runs.map((r) => {
+          const shortId = r.short_id || String(r.run_id || '').slice(0, 6);
+          const branch = r.integration_branch || r.base_ref || 'main';
+          const conflictTag = Number(r.conflict_count) > 0 ? ` (${r.conflict_count} conflicts)` : '';
+          const selectedAttr = r.run_id === selectedRunId ? ' selected' : '';
+          return `<option value="${esc(r.run_id)}"${selectedAttr}>Run ${esc(shortId)} · ${esc(branch)}${esc(conflictTag)}</option>`;
+        }).join('');
+
+        const activeRun = runs.find((r) => r.run_id === selectedRunId) || runs[0];
+        renderSelectedRunHeader(activeRun);
+        if (activeTab === 'runs' && (!currentDiffData || currentDiffData.run_id !== activeRun.run_id)) {
+          loadRunDiff(activeRun.run_id);
+        }
+      }
+
+      function renderActiveFileDiff(file, responseNotice) {
+        if (!file) {
+          activeFileHeaderEl.textContent = 'No changed files';
+          activeFileMetaEl.textContent = '';
+          if (responseNotice) {
+            diffTruncationNoticeEl.textContent = responseNotice;
+            diffTruncationNoticeEl.classList.remove('hidden');
+          } else {
+            diffTruncationNoticeEl.classList.add('hidden');
+          }
+          diffCodeScrollEl.innerHTML = '<div class="empty-state">No file diffs between base ref and integration branch.</div>';
+          return;
+        }
+
+        activeFileHeaderEl.textContent = file.path || 'unknown';
+        const statusLabel = file.is_binary ? 'Binary' : (file.status || 'modified');
+        activeFileMetaEl.textContent = `${statusLabel} · +${file.additions || 0} -${file.deletions || 0}`;
+
+        const notice = file.truncation_notice || responseNotice || '';
+        if (notice) {
+          diffTruncationNoticeEl.textContent = notice;
+          diffTruncationNoticeEl.classList.remove('hidden');
+        } else {
+          diffTruncationNoticeEl.classList.add('hidden');
+        }
+
+        if (file.is_binary) {
+          diffCodeScrollEl.innerHTML = '<div class="empty-state">Binary file diff omitted.</div>';
+          return;
+        }
+
+        const hunks = Array.isArray(file.hunks) ? file.hunks : [];
+        if (hunks.length === 0) {
+          diffCodeScrollEl.innerHTML = '<div class="empty-state">No textual diff hunks for this file.</div>';
+          return;
+        }
+
+        const html = hunks.map((hunk) => {
+          const headerHtml = `<div class="diff-hunk-header">${esc(hunk.header || '')}</div>`;
+          const lines = Array.isArray(hunk.lines) ? hunk.lines : [];
+          const linesHtml = lines.map((ln) => {
+            const kind = ln.kind === 'add' || ln.kind === 'del' || ln.kind === 'meta' ? ln.kind : 'context';
+            const prefix = kind === 'add' ? '+' : kind === 'del' ? '-' : kind === 'context' ? ' ' : '';
+            const oldNo = ln.old_line != null ? String(ln.old_line) : '';
+            const newNo = ln.new_line != null ? String(ln.new_line) : '';
+            return (
+              `<div class="diff-line ${kind}">` +
+                `<span class="diff-ln tabular-nums">${esc(oldNo)}</span>` +
+                `<span class="diff-ln new tabular-nums">${esc(newNo)}</span>` +
+                `<span class="diff-code-text">${esc(prefix + (ln.content ?? ''))}</span>` +
+              '</div>'
+            );
+          }).join('');
+          return headerHtml + linesHtml;
+        }).join('');
+
+        diffCodeScrollEl.innerHTML = html;
+      }
+
+      function renderRunDiff(diff) {
+        currentDiffData = diff;
+        const files = (diff && Array.isArray(diff.files)) ? diff.files : [];
+        diffFilesTitleEl.textContent = `Changed Files (${files.length})`;
+        diffTotalStatsEl.innerHTML =
+          `<span class="text-secondary">+${esc(String(diff.total_additions || 0))}</span> ` +
+          `<span class="text-error">-${esc(String(diff.total_deletions || 0))}</span>`;
+
+        if (files.length === 0) {
+          selectedFilePath = null;
+          diffFilesListEl.innerHTML = '<li class="empty-state">No changed files in this run.</li>';
+          renderActiveFileDiff(null, diff && diff.truncation_notice);
+          return;
+        }
+
+        if (!selectedFilePath || !files.some((f) => f.path === selectedFilePath)) {
+          selectedFilePath = files[0].path;
+        }
+
+        diffFilesListEl.innerHTML = files.map((f) => {
+          const isActive = f.path === selectedFilePath;
+          const statsHtml = f.is_binary
+            ? '<span class="badge">BIN</span>'
+            : `<span class="diff-file-stats tabular-nums"><span class="text-secondary">+${esc(String(f.additions || 0))}</span><span class="text-error">-${esc(String(f.deletions || 0))}</span></span>`;
+          return (
+            '<li>' +
+              `<button class="diff-file-btn${isActive ? ' active' : ''}" type="button" data-file-path="${esc(f.path)}">` +
+                `<span class="diff-file-path" title="${esc(f.path)}">${esc(f.path)}</span>` +
+                statsHtml +
+              '</button>' +
+            '</li>'
+          );
+        }).join('');
+
+        const activeFile = files.find((f) => f.path === selectedFilePath) || files[0];
+        renderActiveFileDiff(activeFile, diff.truncation_notice);
+      }
+
+      async function loadRunDiff(runId) {
+        if (!runId) return;
+        diffFilesListEl.innerHTML = '<li class="empty-state">Loading diff…</li>';
+        diffCodeScrollEl.innerHTML = '<div class="empty-state">Loading unified diff…</div>';
+        diffTruncationNoticeEl.classList.add('hidden');
+        try {
+          const diff = await fetchJson(`/api/dashboard/runs/${encodeURIComponent(runId)}/diff`);
+          hideAuthBanner();
+          if (selectedRunId === runId) {
+            renderRunDiff(diff);
+          }
+        } catch (err) {
+          if (err && err.status === 401) {
+            showAuthBanner(err.serverMessage || err.message, true);
+            renderAuthWaitingStates();
+          } else {
+            diffFilesListEl.innerHTML = `<li class="empty-state"><div class="panel-error">Failed to load diff: ${esc(err.message || 'Unknown error')}</div></li>`;
+            diffCodeScrollEl.innerHTML = `<div class="empty-state"><div class="panel-error">${esc(err.message || 'Failed to load diff')}</div></div>`;
+          }
+        }
+      }
+
+      async function handleCreatePullRequest() {
+        if (!selectedRunId || isCreatingPr) return;
+        const run = loadedRuns.find((r) => r.run_id === selectedRunId);
+        if (!run) return;
+
+        isCreatingPr = true;
+        const originalText = createPrBtnEl.textContent;
+        createPrBtnEl.disabled = true;
+        createPrBtnEl.textContent = 'Creating PR…';
+        hidePrFeedback();
+
+        try {
+          const res = await fetchJson(`/api/dashboard/runs/${encodeURIComponent(selectedRunId)}/pr`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              title: prTitleInputEl.value.trim() || null,
+              base_branch: prBaseInputEl.value.trim() || null,
+              draft: Boolean(prDraftCheckboxEl.checked)
+            })
+          });
+          hideAuthBanner();
+          run.pr_url = res.pr_url;
+          if (isSafeHttpUrl(res.pr_url)) {
+            showPrFeedback(
+              'ok',
+              `<span>Pull Request created: <a class="pr-link" href="${esc(res.pr_url)}" target="_blank" rel="noopener noreferrer">${esc(res.pr_url)}</a></span>`
+            );
+          } else {
+            showPrFeedback('ok', `<span>Pull Request created: ${esc(res.pr_url || '')}</span>`);
+          }
+        } catch (err) {
+          if (err && err.status === 401) {
+            showAuthBanner(err.serverMessage || err.message, true);
+          } else {
+            showPrFeedback('err', `<span>${esc(err.serverMessage || err.message || 'Failed to create pull request')}</span>`);
+          }
+        } finally {
+          isCreatingPr = false;
+          createPrBtnEl.textContent = originalText;
+          renderSelectedRunHeader(run);
+        }
       }
 
       async function handleInsightDecision(button) {
@@ -1431,14 +2324,15 @@
         const qs = `?limit=50${p ? '&project=' + p : ''}${s ? '&source=' + s : ''}${et ? '&event_type=' + et : ''}`;
 
         try {
-          const [evRes, quotaRes, thinkingRes, observeRes] = await Promise.allSettled([
+          const [evRes, quotaRes, thinkingRes, observeRes, runsRes] = await Promise.allSettled([
             fetchJson('/api/dashboard/events' + qs),
             fetchJson('/api/dashboard/quota'),
             fetchJson('/api/dashboard/thinking'),
-            fetchJson('/api/observe/status')
+            fetchJson('/api/observe/status'),
+            fetchJson('/api/dashboard/runs?limit=20')
           ]);
 
-          const results = [evRes, quotaRes, thinkingRes, observeRes];
+          const results = [evRes, quotaRes, thinkingRes, observeRes, runsRes];
           const unauthorizedErr = results.find(
             (r) => r.status === 'rejected' && r.reason && r.reason.status === 401
           );
@@ -1480,6 +2374,12 @@
             healthPillEl.className = 'badge badge-error';
             healthPillEl.innerHTML = '<span class="status-dot" aria-hidden="true"></span><span>Unavailable</span>';
             observeBoxEl.innerHTML = `<div class="panel-error">Failed to load system health: ${esc(observeRes.reason.message)}</div>`;
+          }
+
+          if (runsRes.status === 'fulfilled') {
+            renderRuns(runsRes.value);
+          } else {
+            diffFilesListEl.innerHTML = `<li class="empty-state"><div class="panel-error">Failed to load runs: ${esc(runsRes.reason.message)}</div></li>`;
           }
 
           lastUpdatedAt = Date.now();
@@ -1569,9 +2469,38 @@
         }
       });
 
+      tabEventsBtn.addEventListener('click', () => setActiveTab('events'));
+      tabRunsBtn.addEventListener('click', () => setActiveTab('runs'));
+
+      runSelectorEl.addEventListener('change', () => {
+        selectedRunId = runSelectorEl.value || null;
+        selectedFilePath = null;
+        currentDiffData = null;
+        prFormDirtyForRun = null;
+        const run = loadedRuns.find((r) => r.run_id === selectedRunId) || null;
+        renderSelectedRunHeader(run);
+        if (selectedRunId) {
+          loadRunDiff(selectedRunId);
+        }
+      });
+
+      diffFilesListEl.addEventListener('click', (e) => {
+        const btn = e.target.closest('button[data-file-path]');
+        if (!btn || !currentDiffData) return;
+        selectedFilePath = btn.getAttribute('data-file-path');
+        renderRunDiff(currentDiffData);
+      });
+
+      createPrBtnEl.addEventListener('click', () => {
+        handleCreatePullRequest();
+      });
+
       syncAutoRefreshUI();
       startAutoRefresh();
       setInterval(updateRelativeTimestamp, 1000);
+      if (window.location.hash === '#runs' || new URLSearchParams(window.location.search).get('tab') === 'runs') {
+        setActiveTab('runs');
+      }
       refreshAll({ focusOnAuthError: true });
     })();
   </script>

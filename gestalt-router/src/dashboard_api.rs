@@ -3,9 +3,15 @@
 //! Pure data/filter helpers for serving Bus Events, Thinking Insights, and Quota
 //! telemetry from Gestalt's local HTTP Bus (`:8081`) without external runtime deps.
 
+use crate::git_review::{
+    effective_base_ref, effective_integration_branch, parse_run_report, parse_run_spec,
+    preserved_agent_branches,
+};
 use crate::quota_tracker::{QuotaConfig, QuotaState};
+use crate::run::ConflictInfo;
 use crate::shadow_collector::NormalizedShadowEvent;
 use crate::xavier_cognitive::{InsightApprovalQueue, InsightStatus, PendingInsight};
+use gestalt_state::RunRecord;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -44,6 +50,152 @@ pub struct DashboardQuotaResponse {
     pub window_date: String,
     pub fallback_provider: String,
     pub providers: Vec<ProviderQuotaRow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DashboardRunSummary {
+    pub run_id: String,
+    pub short_id: String,
+    pub task: String,
+    pub status: String,
+    pub base_ref: String,
+    pub integration_branch: Option<String>,
+    pub merged_commit_sha: Option<String>,
+    pub pr_url: Option<String>,
+    pub created_at: String,
+    pub completed_at: Option<String>,
+    pub duration_ms: Option<u64>,
+    pub changed_files_count: usize,
+    pub conflict_count: usize,
+    pub conflicts: Vec<ConflictInfo>,
+    pub preserved_branches: Vec<String>,
+    pub agents_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DashboardRunsResponse {
+    pub runs: Vec<DashboardRunSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiffLine {
+    pub kind: String,
+    pub old_line: Option<u32>,
+    pub new_line: Option<u32>,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiffHunk {
+    pub header: String,
+    pub old_start: u32,
+    pub old_count: u32,
+    pub new_start: u32,
+    pub new_count: u32,
+    pub lines: Vec<DiffLine>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiffFileEntry {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub status: String,
+    pub additions: usize,
+    pub deletions: usize,
+    pub is_binary: bool,
+    pub truncated: bool,
+    pub truncation_notice: Option<String>,
+    pub hunks: Vec<DiffHunk>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DashboardRunDiffResponse {
+    pub run_id: String,
+    pub base_ref: String,
+    pub integration_branch: Option<String>,
+    pub merged_commit_sha: Option<String>,
+    pub total_files: usize,
+    pub total_additions: usize,
+    pub total_deletions: usize,
+    pub truncated: bool,
+    pub truncation_notice: Option<String>,
+    pub files: Vec<DiffFileEntry>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreatePrRequest {
+    pub title: Option<String>,
+    pub base_branch: Option<String>,
+    #[serde(default)]
+    pub draft: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreatePrResponse {
+    pub pr_url: String,
+    pub head_branch: String,
+    pub base_branch: String,
+    pub title: String,
+    pub draft: bool,
+}
+
+/// Maps a persisted `RunRecord` into a `DashboardRunSummary` for `GET /api/dashboard/runs`.
+pub fn run_record_to_summary(run: &RunRecord) -> DashboardRunSummary {
+    let report = parse_run_report(run);
+    let spec = parse_run_spec(run);
+
+    let short_id = run.run_id.chars().take(6).collect::<String>();
+    let task = report
+        .as_ref()
+        .map(|r| r.task.clone())
+        .or_else(|| spec.as_ref().map(|s| s.task.clone()))
+        .unwrap_or_default();
+
+    let mut changed_files: Vec<String> = report
+        .as_ref()
+        .map(|r| {
+            r.agents
+                .iter()
+                .flat_map(|a| a.changed_files.iter().cloned())
+                .collect()
+        })
+        .unwrap_or_default();
+    changed_files.sort();
+    changed_files.dedup();
+
+    let conflicts = report
+        .as_ref()
+        .map(|r| r.conflicts.clone())
+        .unwrap_or_default();
+    let preserved_branches = preserved_agent_branches(run, report.as_ref());
+    let duration_ms = report.as_ref().map(|r| r.duration_ms).or_else(|| {
+        run.completed_at
+            .map(|done| (done - run.created_at).num_milliseconds().max(0) as u64)
+    });
+    let agents_count = report
+        .as_ref()
+        .map(|r| r.agents.len())
+        .or_else(|| spec.as_ref().map(|s| s.agents.len()))
+        .unwrap_or(0);
+
+    DashboardRunSummary {
+        run_id: run.run_id.clone(),
+        short_id,
+        task,
+        status: run.status.clone(),
+        base_ref: effective_base_ref(run),
+        integration_branch: effective_integration_branch(run),
+        merged_commit_sha: run.merged_commit_sha.clone(),
+        pr_url: run.pr_url.clone(),
+        created_at: run.created_at.to_rfc3339(),
+        completed_at: run.completed_at.map(|t| t.to_rfc3339()),
+        duration_ms,
+        changed_files_count: changed_files.len(),
+        conflict_count: conflicts.len(),
+        conflicts,
+        preserved_branches,
+        agents_count,
+    }
 }
 
 /// Filters and slices shadow/bus events for `/api/dashboard/events` (`FEAT-GT-031`).

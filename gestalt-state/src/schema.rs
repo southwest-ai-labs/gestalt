@@ -62,6 +62,18 @@ pub struct RunRecord {
     pub status: String,
     pub created_at: DateTime<Utc>,
     pub completed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub base_ref: Option<String>,
+    #[serde(default)]
+    pub integration_branch: Option<String>,
+    #[serde(default)]
+    pub merged_commit_sha: Option<String>,
+    #[serde(default)]
+    pub pr_url: Option<String>,
+    #[serde(default)]
+    pub report_json: Option<String>,
+    #[serde(default)]
+    pub repo_path: Option<String>,
 }
 
 /// An agent's execution record within a run.
