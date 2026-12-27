@@ -345,7 +345,9 @@ impl Router {
 
     /// Resolves the base_ref to a git commit SHA.
     pub fn resolve_base_sha(&self, base_ref: &str) -> Result<String, RouterError> {
+        let repo_dir = self.worktrees.repo_dir()?;
         let output = Command::new("git")
+            .current_dir(&repo_dir)
             .args(["rev-parse", "--verify", &format!("{}^{{commit}}", base_ref)])
             .output()
             .map_err(|e| RouterError::GitError(format!("Failed to spawn git rev-parse: {}", e)))?;
@@ -502,7 +504,10 @@ impl Router {
 
         // 3b. FEAT-GT-024: `xavier recall` (CLI, 5s, fail-open) overrides the
         // legacy XAVIER_CONTEXT with a bounded, embedding-free summary.
-        let repo_root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let repo_root = self
+            .worktrees
+            .repo_dir()
+            .unwrap_or_else(|_| std::path::PathBuf::from("."));
         let cognitive = crate::xavier_cognitive::CognitiveConfig::load_from_repo(&repo_root)
             .unwrap_or_else(|e| {
                 tracing::warn!("cognitive.toml ignored (fail-open): {e}");
@@ -959,7 +964,9 @@ impl Router {
                     );
 
                     // Optional pre-merge cross-model review (`.gestalt/review.toml`).
-                    let review_gate = match std::env::current_dir()
+                    let review_gate = match self
+                        .worktrees
+                        .repo_dir()
                         .map_err(|e| e.to_string())
                         .and_then(|d| {
                             crate::cross_model_review::CrossModelReviewConfig::load_active_gate(&d)
@@ -2036,17 +2043,21 @@ mod retry_tests {
             (MockOutcome::SuccessResult, true, "Success"),
             (MockOutcome::PermanentResult, false, "Failed"),
         ] {
-            let repo_dir = std::env::temp_dir()
+            let temp_root = std::env::temp_dir()
                 .join(format!("gestalt_router_status_{}", uuid::Uuid::new_v4()));
+            let repo_dir = temp_root.join("repo");
+            let worktrees_dir = temp_root.join("worktrees");
             std::fs::create_dir_all(&repo_dir).unwrap();
+            std::fs::create_dir_all(&worktrees_dir).unwrap();
             setup_router_test_repo(&repo_dir);
 
-            let db_path = repo_dir.join("state.db");
+            let db_path = temp_root.join("state.db");
             let state_db = Arc::new(StateDb::open(&db_path).unwrap());
             let runner = Arc::new(MockRunner::with_outcomes(vec![outcome]));
             let mut router =
                 Router::new(None, runner, state_db.clone(), MemState::new(), None, None);
-            router.worktrees = Arc::new(WorktreeManager::new(repo_dir.clone()));
+            router.worktrees =
+                Arc::new(WorktreeManager::new(worktrees_dir).with_repo_dir(repo_dir.clone()));
 
             let spec = RunSpec {
                 base_ref: "main".to_string(),
@@ -2082,7 +2093,7 @@ mod retry_tests {
             }
             assert_eq!(found_state.as_deref(), Some(expected_bus_state));
 
-            let _ = std::fs::remove_dir_all(&repo_dir);
+            let _ = std::fs::remove_dir_all(&temp_root);
         }
     }
 }

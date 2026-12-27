@@ -193,6 +193,7 @@ pub struct WorktreeManager {
     pub write_set_allowed_paths:
         std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>>,
     pub hook_trust_policy: HookTrustPolicy,
+    repo_dir: Option<PathBuf>,
 }
 
 fn sha256_hex(content: &str) -> String {
@@ -215,6 +216,24 @@ impl WorktreeManager {
                 std::collections::HashMap::new(),
             )),
             hook_trust_policy: HookTrustPolicy::from_env(),
+            repo_dir: None,
+        }
+    }
+
+    /// Override the git repository root used by worktree and router git commands
+    /// (defaults to `std::env::current_dir()` when unset).
+    pub fn with_repo_dir(mut self, repo_dir: PathBuf) -> Self {
+        self.repo_dir = Some(repo_dir);
+        self
+    }
+
+    /// Resolve the git repository root for this manager, falling back to
+    /// `std::env::current_dir()` when no explicit `repo_dir` was configured.
+    pub fn repo_dir(&self) -> Result<PathBuf, RouterError> {
+        match &self.repo_dir {
+            Some(dir) => Ok(dir.clone()),
+            None => std::env::current_dir()
+                .map_err(|e| RouterError::GitError(format!("Failed to get current dir: {e}"))),
         }
     }
 
@@ -259,8 +278,7 @@ impl WorktreeManager {
         let branch = format!("gestalt/{}/{}", run_id, agent_id);
         let wt_path = self.base_dir.join(format!("{}-{}", run_id, agent_id));
 
-        let repo_dir = std::env::current_dir()
-            .map_err(|e| RouterError::GitError(format!("Failed to get current dir: {0}", e)))?;
+        let repo_dir = self.repo_dir()?;
 
         // Idempotency: cleanup existing worktree at wt_path if registered
         if let Ok(list) = self.list_worktrees(&repo_dir).await {
@@ -293,8 +311,7 @@ impl WorktreeManager {
 
     /// Cleanup a worktree by path.
     pub async fn cleanup_worktree(&self, path: &Path) -> Result<(), RouterError> {
-        let repo_dir = std::env::current_dir()
-            .map_err(|e| RouterError::GitError(format!("Failed to get current dir: {0}", e)))?;
+        let repo_dir = self.repo_dir()?;
         self.remove_worktree(&repo_dir, path).await
     }
 
