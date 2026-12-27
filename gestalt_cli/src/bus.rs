@@ -21,7 +21,8 @@
 //! (agent, llm, provider, decision, requested_by) across all agents.
 
 use axum::{
-    extract::{DefaultBodyLimit, Query, Request, State},
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::StatusCode,
     middleware::{self, Next},
     response::IntoResponse,
@@ -179,6 +180,14 @@ pub fn build_router(state: BusState) -> Router {
         .route("/dashboard", get(dashboard_html))
         .route("/api/dashboard/events", get(dashboard_events_http))
         .route("/api/dashboard/thinking", get(dashboard_thinking_http))
+        .route(
+            "/api/dashboard/thinking/{id}/approve",
+            post(dashboard_thinking_approve_http),
+        )
+        .route(
+            "/api/dashboard/thinking/{id}/reject",
+            post(dashboard_thinking_reject_http),
+        )
         .route("/api/dashboard/quota", get(dashboard_quota_http))
         .route("/api/health/providers", get(providers_health_http))
         .route(
@@ -670,6 +679,98 @@ async fn dashboard_thinking_http(
     ))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct InsightDecisionRequest {
+    note: Option<String>,
+}
+
+type ThinkingActionError = (StatusCode, Json<serde_json::Value>);
+
+fn thinking_action_error(status: StatusCode, error: &str, message: String) -> ThinkingActionError {
+    (
+        status,
+        Json(serde_json::json!({
+            "error": error,
+            "message": message,
+        })),
+    )
+}
+
+fn parse_insight_decision_note(body: &Bytes) -> Result<Option<String>, ThinkingActionError> {
+    if body.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(None);
+    }
+    let payload: InsightDecisionRequest = serde_json::from_slice(body).map_err(|e| {
+        thinking_action_error(
+            StatusCode::BAD_REQUEST,
+            "Bad Request",
+            format!("Invalid JSON payload: {e}"),
+        )
+    })?;
+    Ok(payload.note.and_then(|n| {
+        let trimmed = n.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }))
+}
+
+fn update_dashboard_thinking_status(
+    id: &str,
+    status: gestalt_router::xavier_cognitive::InsightStatus,
+    body: &Bytes,
+) -> Result<Json<gestalt_router::dashboard_api::DashboardThinkingResponse>, ThinkingActionError> {
+    let note = parse_insight_decision_note(body)?;
+    let path = repo_root().join(".gestalt").join("pending-insights.json");
+    let mut queue = gestalt_router::xavier_cognitive::InsightApprovalQueue::load_or_default(&path)
+        .map_err(|e| {
+            thinking_action_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal Server Error",
+                e,
+            )
+        })?;
+    queue
+        .set_status(id, status, note)
+        .map_err(|e| thinking_action_error(StatusCode::NOT_FOUND, "Not Found", e))?;
+    queue.save(&path).map_err(|e| {
+        thinking_action_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal Server Error",
+            e,
+        )
+    })?;
+    Ok(Json(
+        gestalt_router::dashboard_api::build_thinking_dashboard(&queue),
+    ))
+}
+
+/// `POST /api/dashboard/thinking/{id}/approve` — approve a pending insight.
+async fn dashboard_thinking_approve_http(
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Json<gestalt_router::dashboard_api::DashboardThinkingResponse>, ThinkingActionError> {
+    update_dashboard_thinking_status(
+        &id,
+        gestalt_router::xavier_cognitive::InsightStatus::Approved,
+        &body,
+    )
+}
+
+/// `POST /api/dashboard/thinking/{id}/reject` — reject a pending insight.
+async fn dashboard_thinking_reject_http(
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Json<gestalt_router::dashboard_api::DashboardThinkingResponse>, ThinkingActionError> {
+    update_dashboard_thinking_status(
+        &id,
+        gestalt_router::xavier_cognitive::InsightStatus::Rejected,
+        &body,
+    )
+}
+
 /// `GET /api/dashboard/quota` — today's usage vs `.gestalt/quota.toml` budgets.
 async fn dashboard_quota_http(
 ) -> Result<Json<gestalt_router::dashboard_api::DashboardQuotaResponse>, (StatusCode, String)> {
@@ -773,6 +874,7 @@ pub async fn serve(
     println!("   POST /api/event  — push a BusEvent");
     println!("   GET  /api/events — tail recent events");
     println!("   GET  /healthz    — liveness");
+    println!("   GET  /dashboard  — observability dashboard (http://{addr}/dashboard)");
     println!("   GET  /api/health/providers — provider CLI health (?force=true)");
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
