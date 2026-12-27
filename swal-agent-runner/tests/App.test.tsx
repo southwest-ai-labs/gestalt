@@ -102,6 +102,15 @@ describe("SWAL Agent Runner Universal Dashboard", () => {
 
     const initLog = await screen.findByText(/Gestalt WASM Engine initialized successfully\./);
     expect(initLog).toBeTruthy();
+
+    const wasmStatus = screen.getByTestId("wasm-engine-status");
+    expect(wasmStatus.textContent).toContain("Ready");
+    const wasmSvg = wasmStatus.querySelector("svg");
+    expect(wasmSvg?.getAttribute("aria-hidden")).toBe("true");
+
+    const busLabel = screen.getByText("Ecosystem Bus Active");
+    const busDot = busLabel.previousElementSibling;
+    expect(busDot?.getAttribute("aria-hidden")).toBe("true");
   });
 
   it("should render the 6 prioritized features on the roadmap tab", async () => {
@@ -111,6 +120,8 @@ describe("SWAL Agent Runner Universal Dashboard", () => {
     fireEvent.click(screen.getByRole("button", { name: /Feature Roadmap/i }));
 
     expect(screen.getByText("Declared Features Implementation Status")).toBeTruthy();
+    expect(screen.getAllByText("Complete").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("Pending").length).toBeGreaterThan(0);
 
     const expectedFeatureIds = [
       "feat-ar-001",
@@ -170,5 +181,24 @@ describe("SWAL Agent Runner Universal Dashboard", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /Control Dashboard/i }));
     expect(document.title).toBe("Control Dashboard - SWAL Agent Runner");
+  });
+
+  it("should dismiss the mobile sidebar overlay on Escape and mark backdrop aria-hidden", async () => {
+    const { container } = render(<App />);
+    await screen.findByText(/Gestalt WASM Engine initialized successfully\./);
+
+    expect(screen.queryByTestId("mobile-sidebar-backdrop")).toBeNull();
+
+    // Open mobile sidebar using the header menu button
+    const headerMenuButton = container.querySelector("header button");
+    expect(headerMenuButton).not.toBeNull();
+    fireEvent.click(headerMenuButton as HTMLButtonElement);
+
+    const backdrop = screen.getByTestId("mobile-sidebar-backdrop");
+    expect(backdrop.getAttribute("aria-hidden")).toBe("true");
+
+    // Pressing Escape closes the mobile sidebar overlay
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByTestId("mobile-sidebar-backdrop")).toBeNull();
   });
 });
