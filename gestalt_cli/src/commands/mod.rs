@@ -1,5 +1,4 @@
 pub mod acp_serve;
-pub mod bus_replay_daemon;
 pub mod bus_subscribe;
 pub mod cognitive;
 pub mod doctor;
