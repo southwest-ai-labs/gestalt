@@ -102,6 +102,15 @@ describe("SWAL Agent Runner Universal Dashboard", () => {
 
     const initLog = await screen.findByText(/Gestalt WASM Engine initialized successfully\./);
     expect(initLog).toBeTruthy();
+
+    const wasmStatus = screen.getByTestId("wasm-engine-status");
+    expect(wasmStatus.textContent).toContain("Ready");
+    const wasmSvg = wasmStatus.querySelector("svg");
+    expect(wasmSvg?.getAttribute("aria-hidden")).toBe("true");
+
+    const busLabel = screen.getByText("Ecosystem Bus Active");
+    const busDot = busLabel.previousElementSibling;
+    expect(busDot?.getAttribute("aria-hidden")).toBe("true");
   });
 
   it("should render the 6 prioritized features on the roadmap tab", async () => {
@@ -111,6 +120,8 @@ describe("SWAL Agent Runner Universal Dashboard", () => {
     fireEvent.click(screen.getByRole("button", { name: /Feature Roadmap/i }));
 
     expect(screen.getByText("Declared Features Implementation Status")).toBeTruthy();
+    expect(screen.getAllByText("Complete").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("Pending").length).toBeGreaterThan(0);
 
     const expectedFeatureIds = [
       "feat-ar-001",
