@@ -16,10 +16,10 @@ The REPL (Read-Eval-Print Loop) provides a stateful command-line interface for i
 
 ```bash
 # From project root
-cargo run --bin gestalt-cli -- repl
+cargo run -p gestalt_cli --bin gestalt_cli -- repl
 
 # Or with config
-gestalt-cli repl --config gestalt.toml
+gestalt_cli repl --config gestalt.toml
 ```
 
 ## Commands
@@ -164,10 +164,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ```bash
 # Build
-cargo build --bin gestalt-repl
+cargo build -p gestalt_cli --bin gestalt_cli
 
 # Run
-./target/debug/gestalt-repl
+./target/debug/gestalt_cli repl
 ```
 
 ## Troubleshooting

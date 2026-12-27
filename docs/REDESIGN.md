@@ -234,7 +234,7 @@ similar = "2"                   # diff línea fallback
 
 ---
 
-*Este diseño reemplaza los conceptos anteriores de timeline/SurrealDB/FUSE. Ver docs/guides/ARCHITECTURE.md para diagrama del sistema.*
+*Este diseño reemplaza los conceptos anteriores de timeline/SurrealDB/FUSE. Ver ARCHITECTURE.md para diagrama del sistema.*
 
 ## Refinamientos
 
