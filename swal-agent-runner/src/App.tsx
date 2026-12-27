@@ -13,10 +13,13 @@ import {
   Menu,
   X,
   AlertTriangle,
+  CheckCircle2,
+  MinusCircle,
   Play,
   Layers,
   Wifi,
-  WifiOff
+  WifiOff,
+  XCircle
 } from "lucide-react";
 
 // Inlined features definition for UI representation
@@ -227,12 +230,25 @@ export default function App() {
         </nav>
 
         <div className="p-4 border-t border-slate-800 bg-slate-900/30">
-          <div className="flex items-center space-x-3 text-xs">
-            <span className={`w-2.5 h-2.5 rounded-full ${wasminited ? "bg-emerald-500 animate-pulse" : "bg-red-500"}`} />
+          <div className="flex items-center justify-between gap-2 text-xs">
             <span className="text-slate-400">Gestalt WASM Engine</span>
+            <span
+              className={`inline-flex items-center gap-1 font-medium ${wasminited ? "text-emerald-400" : "text-red-400"}`}
+              data-testid="wasm-engine-status"
+            >
+              {wasminited ? (
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              ) : (
+                <XCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              )}
+              <span>{wasminited ? "Ready" : "Error"}</span>
+            </span>
           </div>
           <div className="flex items-center space-x-3 text-xs mt-2">
-            <span className={`w-2.5 h-2.5 rounded-full ${stats.isOnline ? "bg-emerald-500" : "bg-amber-500"}`} />
+            <span
+              aria-hidden="true"
+              className={`w-2.5 h-2.5 rounded-full ${stats.isOnline ? "bg-emerald-500" : "bg-amber-500"}`}
+            />
             <span className="text-slate-400">{stats.isOnline ? "Ecosystem Bus Active" : "Offline Cache Mode"}</span>
           </div>
         </div>
@@ -351,12 +367,26 @@ export default function App() {
                       <div className="text-[11px] space-y-1">
                         <div className="text-slate-500 font-medium">Core Steps Check:</div>
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-slate-400 font-mono">
-                          {feat.steps.map((step, idx) => (
-                            <div key={idx} className="flex items-center space-x-2">
-                              <span className={`w-1.5 h-1.5 rounded-full ${idx < (feat.progress_pct / 25) ? "bg-cyan-400" : "bg-slate-700"}`} />
-                              <span>{step}</span>
-                            </div>
-                          ))}
+                          {feat.steps.map((step, idx) => {
+                            const isComplete = idx < (feat.progress_pct / 25);
+                            return (
+                              <div key={idx} className="flex items-center justify-between gap-2">
+                                <div className="flex items-center space-x-2 min-w-0">
+                                  {isComplete ? (
+                                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-cyan-400" aria-hidden="true" />
+                                  ) : (
+                                    <MinusCircle className="w-3.5 h-3.5 shrink-0 text-slate-500" aria-hidden="true" />
+                                  )}
+                                  <span className="truncate">{step}</span>
+                                </div>
+                                <span
+                                  className={`text-[10px] font-medium shrink-0 ${isComplete ? "text-cyan-400" : "text-slate-500"}`}
+                                >
+                                  {isComplete ? "Complete" : "Pending"}
+                                </span>
+                              </div>
+                            );
+                          })}
                         </div>
                       </div>
                     </div>
