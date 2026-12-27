@@ -18,6 +18,7 @@ mod observe;
 mod repl;
 mod shutdown;
 pub mod task_api;
+mod vfs_overlay;
 pub mod xavier_plugin;
 
 use crate::config::CliConfig;
@@ -1839,13 +1840,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                         info!("Copying VFS base '{}' to overlay '{}'", src, dst);
                         println!("📁 Copying '{}' → '{}'", src, dst);
-                        let cp_status = std::process::Command::new("cp")
-                            .args(["-a", src, dst])
-                            .status()
-                            .map_err(|e| format!("Failed to copy: {}", e))?;
-
-                        if !cp_status.success() {
-                            eprintln!("❌ Failed to copy VFS directory to overlay");
+                        if let Err(e) = vfs_overlay::copy_dir_recursive(src_path, dst_path) {
+                            eprintln!("❌ Failed to copy VFS directory to overlay: {}", e);
                             std::process::exit(1);
                         }
                         println!("✅ VFS overlay ready: {} → {}", src, dst);
@@ -1994,34 +1990,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let src = vfs_dir.as_ref().unwrap();
                         let dst = overlay_dir.as_ref().unwrap();
 
-                        match std::process::Command::new("diff")
-                            .args(["-ruN", src, dst])
-                            .output()
-                        {
-                            Ok(output) => {
-                                if output.status.success() {
-                                    vfs_diff = "No changes detected between VFS base and overlay"
-                                        .to_string();
-                                } else {
-                                    let diff_text =
-                                        String::from_utf8_lossy(&output.stdout).to_string();
-                                    let truncated = if diff_text.len() > 10000 {
-                                        format!(
-                                            "{}...\n[diff truncated at 10000 chars]",
-                                            &diff_text[..10000]
-                                        )
-                                    } else {
-                                        diff_text
-                                    };
-                                    vfs_diff = truncated;
+                        match vfs_overlay::format_overlay_diff(Path::new(src), Path::new(dst)) {
+                            Ok((formatted, has_changes)) => {
+                                vfs_diff = formatted;
+                                if has_changes {
                                     println!(
                                         "📊 VFS Diff:\n{}",
-                                        &vfs_diff[..vfs_diff.len().min(2000)]
+                                        vfs_overlay::preview_chars(&vfs_diff, 2000)
                                     );
                                 }
                             },
                             Err(e) => {
-                                vfs_diff = format!("(diff command unavailable: {})", e);
+                                vfs_diff = format!("(failed to compute VFS diff: {})", e);
                                 eprintln!("⚠️ Could not compute VFS diff: {}", e);
                             },
                         }

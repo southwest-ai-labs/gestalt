@@ -94,12 +94,24 @@ pub struct WorktreeInfo {
     pub is_active: bool,
 }
 
-fn normalize_path_simple(path: &Path) -> PathBuf {
+/// Returns the cross-platform default base directory for Gestalt Git worktrees.
+pub fn default_worktree_base_dir() -> PathBuf {
+    std::env::temp_dir().join("gestalt")
+}
+
+pub fn normalize_path_simple(path: &Path) -> PathBuf {
     use std::path::Component;
+    let mut prefix = None;
+    let mut has_root = false;
     let mut components = Vec::new();
-    let mut is_absolute = path.is_absolute();
     for component in path.components() {
         match component {
+            Component::Prefix(p) => {
+                prefix = Some(p.as_os_str());
+            },
+            Component::RootDir => {
+                has_root = true;
+            },
             Component::ParentDir => {
                 components.pop();
             },
@@ -107,15 +119,14 @@ fn normalize_path_simple(path: &Path) -> PathBuf {
             Component::Normal(c) => {
                 components.push(c);
             },
-            Component::RootDir => {
-                is_absolute = true;
-            },
-            _ => {},
         }
     }
     let mut result = PathBuf::new();
-    if is_absolute {
-        result.push("/");
+    if let Some(p) = prefix {
+        result.push(p);
+    }
+    if has_root {
+        result.push(Component::RootDir.as_os_str());
     }
     for c in components {
         result.push(c);
@@ -169,10 +180,15 @@ impl WriteSetValidator {
                 }
             }
 
-            // 3. Simple component-based subsequence match
+            // 3. Simple component-based subsequence match (only for relative allowed paths)
             let target_comps: Vec<_> = norm_target.components().collect();
             let allowed_comps: Vec<_> = norm_allowed.components().collect();
-            if target_comps.len() >= allowed_comps.len() {
+            let allowed_is_relative = !allowed_comps.is_empty()
+                && !matches!(
+                    allowed_comps[0],
+                    std::path::Component::Prefix(_) | std::path::Component::RootDir
+                );
+            if allowed_is_relative && target_comps.len() >= allowed_comps.len() {
                 for window in target_comps.windows(allowed_comps.len()) {
                     if window == allowed_comps.as_slice() {
                         return Ok(());
@@ -203,7 +219,7 @@ fn sha256_hex(content: &str) -> String {
 
 impl Default for WorktreeManager {
     fn default() -> Self {
-        Self::new(PathBuf::from("/tmp/gestalt"))
+        Self::new(default_worktree_base_dir())
     }
 }
 
@@ -983,5 +999,57 @@ args = ["status", "--short"]
             .remove_worktree(&repo_dir.path, &wt_trusted)
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn test_default_worktree_base_dir_and_normalize_path_simple() {
+        let expected = std::env::temp_dir().join("gestalt");
+        assert_eq!(default_worktree_base_dir(), expected);
+        assert_eq!(WorktreeManager::default().base_dir, expected);
+
+        assert_eq!(
+            normalize_path_simple(Path::new("src/./nested/../lib.rs")),
+            PathBuf::from("src/lib.rs")
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let nested = tmp.path().join("a").join("b").join("..").join("file.rs");
+        assert_eq!(normalize_path_simple(&nested), tmp.path().join("a/file.rs"));
+
+        let c_norm = normalize_path_simple(Path::new("C:/repo/src/../src/main.rs"));
+        let d_norm = normalize_path_simple(Path::new("D:/repo/src/../src/main.rs"));
+        assert_eq!(c_norm, PathBuf::from("C:/repo/src/main.rs"));
+        assert_eq!(d_norm, PathBuf::from("D:/repo/src/main.rs"));
+        assert_ne!(c_norm, d_norm);
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                normalize_path_simple(Path::new(r"C:\repo\src\..\src\main.rs")),
+                PathBuf::from(r"C:\repo\src\main.rs")
+            );
+            assert_ne!(
+                normalize_path_simple(Path::new(r"C:\repo\src")),
+                normalize_path_simple(Path::new(r"D:\repo\src"))
+            );
+        }
+    }
+
+    #[test]
+    fn test_write_set_validator_distinguishes_drives_and_temp_subdir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let allowed = tmp.path().join("allowed");
+        let validator = WriteSetValidator::new(Some(vec![allowed.to_string_lossy().into_owned()]));
+        assert!(validator
+            .validate(&allowed.join("mod.rs").to_string_lossy())
+            .is_ok());
+        assert!(validator
+            .validate(&tmp.path().join("other/mod.rs").to_string_lossy())
+            .is_err());
+
+        let drive_validator = WriteSetValidator::new(Some(vec!["C:/repo/src".to_string()]));
+        assert!(drive_validator.validate("C:/repo/src/main.rs").is_ok());
+        assert!(drive_validator.validate("D:/repo/src/main.rs").is_err());
+
+        let win_validator = WriteSetValidator::new(Some(vec![r"C:\repo\src".to_string()]));
+        assert!(win_validator.validate(r"D:\repo\src\main.rs").is_err());
     }
 }

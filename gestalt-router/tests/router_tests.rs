@@ -1098,7 +1098,7 @@ fn test_worktree_manager_new() {
 #[test]
 fn test_worktree_manager_default() {
     let manager = WorktreeManager::default();
-    assert_eq!(manager.base_dir, PathBuf::from("/tmp/gestalt"));
+    assert_eq!(manager.base_dir, std::env::temp_dir().join("gestalt"));
 }
 
 #[test]
