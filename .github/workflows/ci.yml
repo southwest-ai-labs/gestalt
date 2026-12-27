@@ -2,6 +2,7 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   push:
     branches: ["main"]
 
@@ -274,6 +275,26 @@ jobs:
       - name: Run public repository hygiene check
         run: python3 scripts/check-public-hygiene.py
 
+  pr-size-gate:
+    name: PR Size Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check PR diff size (blocking)
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: python3 scripts/check-pr-size.py
+
   ci-gate:
     name: CI Gate
     runs-on: ubuntu-latest
@@ -292,20 +313,27 @@ jobs:
       - skill-lint
       - workflow-lint
       - public-hygiene
+      - pr-size-gate
     steps:
       - name: Verify all required CI jobs passed or skipped
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           python3 - <<'PY'
           import json, os, sys
 
           needs = json.loads(os.environ["NEEDS_JSON"])
+          event_name = os.environ.get("EVENT_NAME", "")
+          always_required = {"changes", "public-hygiene"}
+          if event_name == "pull_request":
+              always_required.add("pr-size-gate")
+
           failed = []
           for job, info in sorted(needs.items()):
               result = info.get("result", "unknown")
               print(f"{job}: {result}")
-              if job in ("changes", "public-hygiene"):
+              if job in always_required:
                   if result != "success":
                       failed.append((job, result))
               elif result not in ("success", "skipped"):

@@ -46,31 +46,64 @@ jobs:
         env:
           PR: ${{ steps.pr-info.outputs.pr_number }}
         run: |
-          # Factors
-          CI_PASSED=true
-          CHANGES_SIZE=$(gh pr view "$PR" --json additions -q '.additions')
-          HAS_TESTS=$(gh pr view "$PR" --json files -q '.files | length')
+          PR_JSON=$(gh pr view "$PR" --json statusCheckRollup,labels,files)
+          PR_JSON="$PR_JSON" python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          import os
 
-          # Calculate (simplified)
-          CONFIDENCE=50  # Base
+          LOCKFILES = {"Cargo.lock", "package-lock.json", "pnpm-lock.yaml", "yarn.lock"}
+          SELF_CHECKS = {"guardian", "guardian agent"}
 
-          # CI checks +30
-          if [ "$CI_PASSED" = "true" ]; then
-            CONFIDENCE=$((CONFIDENCE + 30))
-          fi
+          data = json.loads(os.environ["PR_JSON"])
+          rollup = data.get("statusCheckRollup") or []
+          labels = {
+              (lbl.get("name") or "").strip().lower()
+              for lbl in (data.get("labels") or [])
+              if isinstance(lbl, dict)
+          }
+          files = data.get("files") or []
 
-          # Small changes +10
-          if [ "$CHANGES_SIZE" -lt 500 ]; then
-            CONFIDENCE=$((CONFIDENCE + 10))
-          fi
+          non_lockfile_lines = 0
+          for f in files:
+              path = (f.get("path") or "").replace("\\", "/")
+              if os.path.basename(path) in LOCKFILES:
+                  continue
+              non_lockfile_lines += int(f.get("additions") or 0) + int(f.get("deletions") or 0)
 
-          # Has tests +10
-          if [ "$HAS_TESTS" -gt 0 ]; then
-            CONFIDENCE=$((CONFIDENCE + 10))
-          fi
+          has_size_exempt = "size-exempt" in labels
+          size_ok = non_lockfile_lines <= 500 or has_size_exempt
 
-          echo "confidence=$CONFIDENCE" >> "$GITHUB_OUTPUT"
-          echo "ci_passed=$CI_PASSED" >> "$GITHUB_OUTPUT"
+          external_checks = []
+          all_checks_passed = True
+          for check in rollup:
+              name = (check.get("name") or check.get("context") or "").strip().lower()
+              if name in SELF_CHECKS:
+                  continue
+              external_checks.append(check)
+              if "status" in check:
+                  status = (check.get("status") or "").upper()
+                  conclusion = (check.get("conclusion") or "").upper()
+                  if status != "COMPLETED" or conclusion not in ("SUCCESS", "NEUTRAL", "SKIPPED"):
+                      all_checks_passed = False
+              else:
+                  state = (check.get("state") or "").upper()
+                  if state != "SUCCESS":
+                      all_checks_passed = False
+
+          ci_passed = bool(external_checks) and all_checks_passed and size_ok
+
+          confidence = 50  # Base
+          if ci_passed:
+              confidence += 30
+          if non_lockfile_lines <= 500:
+              confidence += 10
+          if len(files) > 0:
+              confidence += 10
+
+          print(f"confidence={confidence}")
+          print(f"ci_passed={'true' if ci_passed else 'false'}")
+          print(f"non_lockfile_lines={non_lockfile_lines}")
+          PY
 
       - name: Guardian Decision
         id: decision
