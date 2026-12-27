@@ -104,8 +104,21 @@ pub fn discover_agents_with(
 pub async fn run_daemon_loop_until(
     shutdown: Option<&crate::shutdown::ShutdownCoordinator>,
 ) -> Result<(), String> {
+    let monitor = proc_monitor::ProcMonitor::new(Vec::new());
+    run_daemon_loop_with_monitor(monitor, shutdown).await
+}
+
+/// Testable core of [`run_daemon_loop_until`] that accepts an explicit
+/// [`proc_monitor::ProcMonitor`].
+///
+/// Fails fast before printing the startup banner or entering the tick loop if
+/// procfs is unavailable.
+pub async fn run_daemon_loop_with_monitor(
+    mut monitor: proc_monitor::ProcMonitor,
+    shutdown: Option<&crate::shutdown::ShutdownCoordinator>,
+) -> Result<(), String> {
+    monitor.check_available()?;
     println!("[Daemon] Starting observation daemon loop (ticking every 5s)...");
-    let mut monitor = proc_monitor::ProcMonitor::new(Vec::new());
     let tick = || tokio::time::sleep(tokio::time::Duration::from_secs(5));
 
     loop {
@@ -214,5 +227,40 @@ mod tests {
 
         assert_eq!(results.orca_hooks.len(), 1);
         assert!(results.orca_hooks[0].ends_with("hook1"));
+    }
+
+    #[tokio::test]
+    async fn test_run_daemon_loop_with_monitor_fails_fast_when_proc_missing() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let missing_proc = temp_dir.path().join("no-proc");
+        let monitor = proc_monitor::ProcMonitor::new(Vec::new()).with_proc_path(missing_proc);
+
+        let err = run_daemon_loop_with_monitor(monitor, None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("Linux"),
+            "expected Linux guidance in error, got: {err}"
+        );
+        assert!(
+            err.contains("gestalt observe collect"),
+            "expected `gestalt observe collect` guidance, got: {err}"
+        );
+        assert!(
+            err.contains("gestalt observe install-hooks"),
+            "expected `gestalt observe install-hooks` guidance, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_run_daemon_loop_with_monitor_starts_with_mock_proc_and_exits_on_shutdown() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let monitor = proc_monitor::ProcMonitor::new(Vec::new())
+            .with_proc_path(temp_dir.path().to_path_buf());
+        let shutdown = crate::shutdown::ShutdownCoordinator::new();
+        shutdown.trigger(crate::shutdown::ShutdownReason::Programmatic);
+
+        let result = run_daemon_loop_with_monitor(monitor, Some(&shutdown)).await;
+        assert!(result.is_ok());
     }
 }

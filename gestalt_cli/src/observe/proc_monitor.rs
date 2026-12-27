@@ -69,6 +69,24 @@ impl ProcMonitor {
         self
     }
 
+    /// Validates that `self.proc_path` exists and is readable.
+    ///
+    /// Returns an actionable error message on non-Linux hosts or restricted
+    /// environments where `/proc` cannot be scanned.
+    pub fn check_available(&self) -> Result<(), String> {
+        std::fs::read_dir(&self.proc_path)
+            .map(|_| ())
+            .map_err(|err| {
+                format!(
+                    "Process monitoring via '{}' is unavailable ({err}). \
+                 `/proc` process monitoring requires Linux with readable procfs. \
+                 On macOS, Windows, or restricted Linux hosts, use \
+                 `gestalt observe collect` or `gestalt observe install-hooks` instead.",
+                    self.proc_path.display()
+                )
+            })
+    }
+
     /// Scan /proc and update tracked PID state, returning start/finish BusEvents.
     pub fn poll(&mut self) -> Vec<BusEvent> {
         let mut events = Vec::new();
@@ -172,5 +190,64 @@ impl ProcMonitor {
         }
 
         events
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_check_available_succeeds_for_existing_dir() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let monitor = ProcMonitor::new(Vec::new()).with_proc_path(temp_dir.path().to_path_buf());
+        assert!(monitor.check_available().is_ok());
+    }
+
+    #[test]
+    fn test_check_available_returns_guidance_for_missing_proc_path() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let missing_path = temp_dir.path().join("missing-proc");
+        let monitor = ProcMonitor::new(Vec::new()).with_proc_path(missing_path);
+
+        let err = monitor.check_available().unwrap_err();
+        assert!(
+            err.contains("Linux"),
+            "expected Linux platform guidance, got: {err}"
+        );
+        assert!(
+            err.contains("gestalt observe collect"),
+            "expected `gestalt observe collect` guidance, got: {err}"
+        );
+        assert!(
+            err.contains("gestalt observe install-hooks"),
+            "expected `gestalt observe install-hooks` guidance, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_poll_mock_procfs_lifecycle() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut monitor =
+            ProcMonitor::new(Vec::new()).with_proc_path(temp_dir.path().to_path_buf());
+
+        assert!(monitor.check_available().is_ok());
+        assert!(monitor.poll().is_empty());
+
+        let pid_dir = temp_dir.path().join("4242");
+        std::fs::create_dir_all(&pid_dir).unwrap();
+        std::fs::write(pid_dir.join("cmdline"), b"claude\0--version\0").unwrap();
+
+        let started = monitor.poll();
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0].agent, "claude");
+        assert_eq!(started[0].event_type, "run_started");
+
+        std::fs::remove_dir_all(&pid_dir).unwrap();
+
+        let finished = monitor.poll();
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0].agent, "claude");
+        assert_eq!(finished[0].event_type, "run_finished");
     }
 }
