@@ -43,6 +43,9 @@ pub const SHADOW_DEFAULT_RETENTION_DAYS: i64 = 30;
 /// become claimable again instead of being stuck forever.
 pub const SHADOW_CLAIM_LEASE_SECS: i64 = 60;
 
+/// Maximum number of `event_id` bind parameters per SQLite `IN (...)` batch query.
+const XAVIER_DELIVERY_STATE_BATCH_CHUNK_SIZE: usize = 500;
+
 /// Maximum number of `event_id` bind parameters per chunked `IN (...)` query
 /// in [`ShadowStore::get_receipts_batch`], kept well below SQLite's parameter
 /// limit.
@@ -1254,6 +1257,44 @@ impl ShadowStore {
         .context("failed to read Xavier delivery")
     }
 
+    /// Fetch Xavier delivery states for a batch of event ids.
+    ///
+    /// Splits `event_ids` into chunks of at most 500 parameters to stay well
+    /// below SQLite's bind variable limit across all builds. Missing ids are
+    /// omitted from the returned map.
+    pub fn get_xavier_delivery_states(
+        &self,
+        event_ids: &[String],
+    ) -> Result<HashMap<String, String>> {
+        if event_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let mut states = HashMap::new();
+        for chunk in event_ids.chunks(XAVIER_DELIVERY_STATE_BATCH_CHUNK_SIZE) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT event_id, state FROM xavier_deliveries WHERE event_id IN ({placeholders})"
+            );
+            let conn = self.db.conn()?;
+            let mut stmt = conn
+                .prepare(&sql)
+                .context("failed to prepare get_xavier_delivery_states")?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .context("failed to query Xavier delivery states")?;
+            for row in rows {
+                let (event_id, state) = row.context("failed to read Xavier delivery state")?;
+                states.insert(event_id, state);
+            }
+        }
+        Ok(states)
+    }
+
     /// List deliveries that still need work (`pending`, `retry`, `claimed`).
     pub fn list_pending_xavier_deliveries(&self, limit: i64) -> Result<Vec<XavierDelivery>> {
         let conn = self.db.conn()?;
@@ -1971,6 +2012,139 @@ mod tests {
             store.list_aggregates("src", 10).expect("aggregates").len(),
             0
         );
+    }
+
+    #[test]
+    fn get_xavier_delivery_states_handles_empty_missing_duplicates_and_chunks() {
+        use std::sync::atomic::Ordering;
+
+        let temp = TempDb::new("xavier_batch_states");
+        let store = temp.store();
+
+        // Empty slice returns empty map without locking StateDb.
+        let locks_before = store.db.metrics().conn_lock_count.load(Ordering::Relaxed);
+        let empty = store
+            .get_xavier_delivery_states(&[])
+            .expect("empty batch query");
+        assert!(empty.is_empty());
+        assert_eq!(
+            store.db.metrics().conn_lock_count.load(Ordering::Relaxed),
+            locks_before,
+            "empty input should not acquire DB lock"
+        );
+
+        // Seed deliveries across all states.
+        store
+            .enqueue_xavier_delivery("evt-pending", "src", ts(0), ts(0))
+            .expect("enqueue pending");
+        store
+            .enqueue_xavier_delivery("evt-claimed", "src", ts(0), ts(0))
+            .expect("enqueue claimed");
+        store
+            .enqueue_xavier_delivery("evt-retry", "src", ts(0), ts(0))
+            .expect("enqueue retry");
+        store
+            .enqueue_xavier_delivery("evt-sent", "src", ts(0), ts(0))
+            .expect("enqueue sent");
+        store
+            .enqueue_xavier_delivery("evt-verified", "src", ts(0), ts(0))
+            .expect("enqueue verified");
+
+        store
+            .claim_due_xavier_deliveries(ts(1), 5)
+            .expect("claim all");
+        // Re-enqueue a fresh pending row after claiming the first batch.
+        store
+            .enqueue_xavier_delivery("evt-pending-2", "src", ts(2), ts(2))
+            .expect("enqueue pending 2");
+        store
+            .mark_xavier_retry("evt-retry", ts(30), "err", ts(2))
+            .expect("mark retry");
+        store
+            .mark_xavier_sent("evt-sent", "rem-1", Some("ok"), ts(2))
+            .expect("mark sent");
+        store
+            .mark_xavier_sent("evt-verified", "rem-2", Some("ok"), ts(2))
+            .expect("mark sent for verified");
+        store
+            .mark_xavier_verified("evt-verified", ts(3))
+            .expect("mark verified");
+
+        // Missing IDs and duplicate IDs.
+        let query_ids = vec![
+            "evt-pending-2".to_string(),
+            "evt-claimed".to_string(),
+            "evt-retry".to_string(),
+            "evt-sent".to_string(),
+            "evt-verified".to_string(),
+            "evt-verified".to_string(), // duplicate
+            "evt-missing-1".to_string(),
+            "evt-missing-2".to_string(),
+        ];
+        let states = store
+            .get_xavier_delivery_states(&query_ids)
+            .expect("mixed batch query");
+        assert_eq!(states.len(), 5);
+        assert_eq!(
+            states.get("evt-pending-2").map(String::as_str),
+            Some("pending")
+        );
+        assert_eq!(
+            states.get("evt-claimed").map(String::as_str),
+            Some("claimed")
+        );
+        assert_eq!(states.get("evt-retry").map(String::as_str), Some("retry"));
+        assert_eq!(states.get("evt-sent").map(String::as_str), Some("sent"));
+        assert_eq!(
+            states.get("evt-verified").map(String::as_str),
+            Some("verified")
+        );
+        assert!(!states.contains_key("evt-missing-1"));
+        assert!(!states.contains_key("evt-missing-2"));
+
+        // Inputs larger than 500 IDs (1,150 IDs -> 3 chunks of 500, 500, 150).
+        let total_ids = 1_150usize;
+        let mut large_ids = Vec::with_capacity(total_ids);
+        for i in 0..total_ids {
+            let id = format!("evt-bulk-{i:04}");
+            if i % 3 != 0 {
+                store
+                    .enqueue_xavier_delivery(&id, "src", ts(10), ts(10))
+                    .expect("enqueue bulk");
+                if i % 3 == 2 {
+                    store
+                        .mark_xavier_sent(&id, &format!("rem-{i}"), Some("ok"), ts(11))
+                        .expect("mark bulk sent");
+                    store
+                        .mark_xavier_verified(&id, ts(12))
+                        .expect("mark bulk verified");
+                }
+            }
+            large_ids.push(id);
+        }
+
+        let locks_before = store.db.metrics().conn_lock_count.load(Ordering::Relaxed);
+        let bulk_states = store
+            .get_xavier_delivery_states(&large_ids)
+            .expect("large batch query");
+        let locks_used = store.db.metrics().conn_lock_count.load(Ordering::Relaxed) - locks_before;
+        assert_eq!(locks_used, 3, "1,150 IDs should require exactly 3 chunks");
+
+        let mut expected_present = 0usize;
+        for (i, id) in large_ids.iter().enumerate() {
+            match i % 3 {
+                0 => assert!(!bulk_states.contains_key(id), "missing id {id}"),
+                1 => {
+                    expected_present += 1;
+                    assert_eq!(bulk_states.get(id).map(String::as_str), Some("pending"));
+                },
+                _ => {
+                    expected_present += 1;
+                    assert_eq!(bulk_states.get(id).map(String::as_str), Some("verified"));
+                },
+            }
+        }
+        assert_eq!(bulk_states.len(), expected_present);
     }
 
     #[test]

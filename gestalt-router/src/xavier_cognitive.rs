@@ -485,4 +485,19 @@ mod tests {
         assert_eq!(canonical_provider_key("Claude_Code"), "anthropic");
         assert_eq!(canonical_provider_key("antigravity"), "google");
     }
+
+    #[test]
+    fn parses_xavier_recall_cli_json_contract() {
+        let raw = r#"{"query":"event bus","count":2,"offline":false,"results":[{"id":"mem-1","kind":"decision","content":"Use xavier add --kind decision","score":0.94,"path":"gestalt/decision/1","metadata":{"kind":"decision"}},{"id":"mem-2","kind":"insight","content":"Verify XAVIER_TOKEN in doctor","score":0.81}]}"#;
+        let items = parse_xavier_recall_json(raw, 6);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].id, "mem-1");
+        assert_eq!(items[0].kind, "decision");
+        assert_eq!(items[0].summary, "Use xavier add --kind decision");
+        assert_eq!(items[1].id, "mem-2");
+        assert_eq!(items[1].kind, "insight");
+        let ctx = format_xavier_context(&items, 400).unwrap();
+        assert!(ctx.contains("[decision|mem-1] Use xavier add --kind decision"));
+        assert!(ctx.contains("[insight|mem-2] Verify XAVIER_TOKEN in doctor"));
+    }
 }

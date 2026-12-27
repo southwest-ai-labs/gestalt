@@ -28,21 +28,26 @@ Welcome! This document outlines the absolute design non-negotiables (reglas inqu
 
 ### 5. Workspace Crate Exclusion
 - **`gestalt_swarm` is already excluded** from the Cargo workspace (`Cargo.toml` `members`) — done in PR #457. Do not re-add it; the crate remains on disk as legacy-only and is not built by workspace/`cargo check --workspace`.
-- Active workspace members: `gestalt_core`, `gestalt_cli`, `gestalt-router`, `gestalt-merge`, `gestalt-state`, `gestalt-ws`, `synapse-agentic`.
+- Active workspace members (12 crates; workspace version `1.0.0`, MSRV `1.89`): `gestalt_core`, `gestalt_cli`, `gestalt_mcp`, `synapse-agentic`, `gestalt-router`, `gestalt-merge`, `gestalt-state`, `gestalt-ws`, `gestalt-search`, `gestalt-proto`, `gestalt-wasm`, `gestalt_acp`.
 
 ---
 
 ## 🚀 Key Framework Packages
 
-|| Package | Purpose | Path |
-||---------|---------|------|
-|| `gestalt_core` | Core domain, VFS, LLM adapters, registry | `gestalt_core/` |
-|| `gestalt_cli` | CLI REPL and agent commands | `gestalt_cli/` |
-|| `gestalt-router` | Orchestration specs, routing, run states | `gestalt-router/` |
-|| `gestalt-merge` | Isolated branch merging and conflict resolution | `gestalt-merge/` |
-|| `gestalt-state` | SQLite StateDB + DashMap MemState | `gestalt-state/` |
-|| `gestalt-ws` | WebSocket event broadcasting | `gestalt-ws/` |
-|| `synapse-agentic` | Primitive agent tools and provider clients | `synapse-agentic/` |
+| Package | Purpose | Path |
+|---------|---------|------|
+| `gestalt_core` | Core domain, VFS, LLM adapters, registry | `gestalt_core/` |
+| `gestalt_cli` | CLI binary (`gestalt_cli`): REPL, tasks, bus/server commands | `gestalt_cli/` |
+| `gestalt_mcp` | Standalone MCP server (HTTP/SSE + stdio) exposing Gestalt tools | `gestalt_mcp/` |
+| `synapse-agentic` | Primitive agent tools and provider clients | `synapse-agentic/` |
+| `gestalt-router` | Orchestration specs, routing, run states | `gestalt-router/` |
+| `gestalt-merge` | Isolated branch merging and conflict resolution | `gestalt-merge/` |
+| `gestalt-state` | SQLite StateDB + DashMap MemState | `gestalt-state/` |
+| `gestalt-ws` | WebSocket event broadcasting | `gestalt-ws/` |
+| `gestalt-search` | Local Tantivy BM25 full-text search (offline) | `gestalt-search/` |
+| `gestalt-proto` | Shared protocol types | `gestalt-proto/` |
+| `gestalt-wasm` | WebAssembly interface/utilities (`wasm32-unknown-unknown`) | `gestalt-wasm/` |
+| `gestalt_acp` | Agent Client Protocol (ACP) for IDE integration | `gestalt_acp/` |
 
 ## 🛠️ Essential Development Tasks
 
