@@ -1665,6 +1665,21 @@ impl Tool for AskAiTool {
     }
 }
 
+fn current_workspace_root() -> anyhow::Result<PathBuf> {
+    let cwd = std::env::current_dir()
+        .map_err(|e| anyhow::anyhow!("Failed to determine current workspace directory: {}", e))?;
+    Ok(canonical_workspace(&cwd))
+}
+
+fn resolve_workspace_file_path(path: &str, workspace: &Path) -> anyhow::Result<PathBuf> {
+    if path.is_empty() {
+        anyhow::bail!("path cannot be empty");
+    }
+    let workspace = canonical_workspace(workspace);
+    validate_path_candidate(path, &workspace)?;
+    Ok(resolve_path(Path::new(path), &workspace, 0))
+}
+
 pub struct ReadFileTool;
 
 #[async_trait]
@@ -1673,13 +1688,13 @@ impl Tool for ReadFileTool {
         "read_file"
     }
     fn description(&self) -> &str {
-        "Read the contents of a file from the host filesystem."
+        "Read the contents of a file within the current workspace."
     }
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "The absolute or relative path to the file" }
+                "path": { "type": "string", "description": "The workspace-relative or in-workspace path to the file" }
             },
             "required": ["path"]
         })
@@ -1691,7 +1706,10 @@ impl Tool for ReadFileTool {
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow::anyhow!("Missing 'path' parameter"))?;
 
-        match tokio::fs::read_to_string(path).await {
+        let workspace = current_workspace_root()?;
+        let resolved = resolve_workspace_file_path(path, &workspace)?;
+
+        match tokio::fs::read_to_string(&resolved).await {
             Ok(content) => Ok(json!({ "content": content })),
             Err(e) => Err(anyhow::anyhow!("Failed to read file '{}': {}", path, e)),
         }
@@ -1706,13 +1724,13 @@ impl Tool for WriteFileTool {
         "write_file"
     }
     fn description(&self) -> &str {
-        "Write content to a file on the host filesystem."
+        "Write content to a file within the current workspace."
     }
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "The path to the file to create or overwrite" },
+                "path": { "type": "string", "description": "The path to the file to create or overwrite inside the workspace" },
                 "content": { "type": "string", "description": "The string content to write" }
             },
             "required": ["path", "content"]
@@ -1729,11 +1747,16 @@ impl Tool for WriteFileTool {
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow::anyhow!("Missing 'content' parameter"))?;
 
-        if let Some(parent) = std::path::Path::new(path).parent() {
-            tokio::fs::create_dir_all(parent).await?;
+        let workspace = current_workspace_root()?;
+        let resolved = resolve_workspace_file_path(path, &workspace)?;
+
+        if let Some(parent) = resolved.parent() {
+            if !parent.as_os_str().is_empty() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
         }
 
-        match tokio::fs::write(path, content).await {
+        match tokio::fs::write(&resolved, content).await {
             Ok(_) => Ok(json!({ "success": true, "bytes_written": content.len() })),
             Err(e) => Err(anyhow::anyhow!("Failed to write file '{}': {}", path, e)),
         }
@@ -1756,21 +1779,68 @@ fn validate_branch_name(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn validate_git_path(path: &str) -> anyhow::Result<()> {
-    if path.is_empty() {
-        anyhow::bail!("path cannot be empty");
+fn validate_git_remote(remote: &str) -> anyhow::Result<()> {
+    if remote.is_empty() {
+        anyhow::bail!("git remote cannot be empty");
     }
-    if path.starts_with('/') || path.starts_with('\\') || path.contains("..") {
-        anyhow::bail!("unsafe git path '{}'", path);
+    if remote.starts_with('-') {
+        anyhow::bail!(
+            "invalid git remote '{}': leading '-' is not allowed",
+            remote
+        );
+    }
+    if remote.to_ascii_lowercase().starts_with("ext::") {
+        anyhow::bail!(
+            "invalid git remote '{}': ext:: transport is not allowed",
+            remote
+        );
+    }
+    if remote.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        anyhow::bail!(
+            "invalid git remote '{}': whitespace and control characters are not allowed",
+            remote
+        );
+    }
+    if remote.contains("..")
+        || remote.starts_with('.')
+        || remote.ends_with('.')
+        || !remote
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        anyhow::bail!("invalid git remote '{}'", remote);
     }
     Ok(())
 }
 
-async fn run_git(args: &[String]) -> anyhow::Result<Value> {
+fn validate_git_path_in_workspace(path: &str, workspace: &Path) -> anyhow::Result<()> {
+    if path.is_empty() {
+        anyhow::bail!("path cannot be empty");
+    }
+    if path.starts_with('-') {
+        anyhow::bail!("unsafe git path '{}': leading '-' is not allowed", path);
+    }
+    if path.starts_with('/') || path.starts_with('\\') || path.contains("..") || is_tilde_path(path)
+    {
+        anyhow::bail!("unsafe git path '{}'", path);
+    }
+    let workspace = canonical_workspace(workspace);
+    validate_path_candidate(path, &workspace)?;
+    Ok(())
+}
+
+fn validate_git_path(path: &str) -> anyhow::Result<()> {
+    let workspace = current_workspace_root()?;
+    validate_git_path_in_workspace(path, &workspace)
+}
+
+async fn run_git_in_workspace(args: &[String], workspace: &Path) -> anyhow::Result<Value> {
     let mut cmd = tokio::process::Command::new("git");
     apply_git_hardening_args(&mut cmd, args);
     harden_command_env(&mut cmd);
-    let output = cmd.args(args).output().await?;
+    cmd.args(args).current_dir(workspace);
+    cmd.kill_on_drop(true);
+    let output = cmd.output().await?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -1782,6 +1852,11 @@ async fn run_git(args: &[String]) -> anyhow::Result<Value> {
         "stderr": stderr,
         "success": exit_code == 0
     }))
+}
+
+async fn run_git(args: &[String]) -> anyhow::Result<Value> {
+    let workspace = current_workspace_root()?;
+    run_git_in_workspace(args, &workspace).await
 }
 
 pub struct GitStatusTool;
@@ -1941,16 +2016,17 @@ impl Tool for GitAddTool {
             anyhow::bail!("paths cannot be empty");
         }
 
-        let mut argv = vec![String::from("add")];
+        let workspace = current_workspace_root()?;
+        let mut argv = vec![String::from("add"), String::from("--")];
         for p in paths {
             let path = p
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("paths must contain strings"))?;
-            validate_git_path(path)?;
+            validate_git_path_in_workspace(path, &workspace)?;
             argv.push(path.to_string());
         }
 
-        run_git(&argv).await
+        run_git_in_workspace(&argv, &workspace).await
     }
 }
 
@@ -2027,9 +2103,21 @@ impl Tool for GitPushTool {
             .and_then(|v| v.as_str())
             .unwrap_or("main");
 
+        validate_git_remote(remote)?;
         validate_branch_name(branch)?;
 
-        run_git(&[String::from("push"), remote.to_string(), branch.to_string()]).await
+        let workspace = current_workspace_root()?;
+
+        run_git_in_workspace(
+            &[
+                String::from("push"),
+                String::from("--"),
+                remote.to_string(),
+                branch.to_string(),
+            ],
+            &workspace,
+        )
+        .await
     }
 }
 
@@ -2328,5 +2416,345 @@ mod tests {
         assert!(validate_git_path("../secret").is_err());
         assert!(validate_git_path("/etc/passwd").is_err());
         assert!(validate_git_path("\\\\server\\share").is_err());
+        assert!(validate_git_path("-f").is_err());
+        assert!(validate_git_path("--all").is_err());
+        assert!(validate_git_path("~/secret.txt").is_err());
+        assert!(validate_git_path("").is_err());
+    }
+
+    #[test]
+    fn git_remote_validation_rejects_unsafe_remotes() {
+        use super::validate_git_remote;
+
+        for ok in ["origin", "upstream", "my-remote", "fork_2", "mirror.eu"] {
+            assert!(
+                validate_git_remote(ok).is_ok(),
+                "expected valid remote: {}",
+                ok
+            );
+        }
+        for bad in [
+            "",
+            "-u",
+            "--receive-pack=/path/to/marker.sh",
+            "--upload-pack=evil",
+            "ext::sh -c id",
+            "EXT::sh -c id",
+            "origin main",
+            "origin\tmain",
+            "../bare_repo",
+            "/tmp/bare_repo",
+            "file:///tmp/bare_repo",
+            "https://example.com/repo.git",
+            ".hidden",
+            "trailing.",
+            "a..b",
+        ] {
+            assert!(
+                validate_git_remote(bad).is_err(),
+                "expected rejection for remote: {}",
+                bad
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_and_git_path_validation_rejects_escapes_and_symlinks() {
+        use super::{resolve_workspace_file_path, validate_git_path_in_workspace};
+
+        let unique = format!(
+            "gestalt-file-git-confinement-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let base = std::env::temp_dir().join(unique);
+        let workspace = base.join("ws");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "secret").unwrap();
+        std::fs::write(workspace.join("inside.txt"), "inside").unwrap();
+
+        std::os::unix::fs::symlink(outside.join("secret.txt"), workspace.join("escape_link"))
+            .unwrap();
+        std::os::unix::fs::symlink(
+            outside.join("missing.txt"),
+            workspace.join("broken_escape_link"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside, workspace.join("escape_dir")).unwrap();
+        std::os::unix::fs::symlink(workspace.join("inside.txt"), workspace.join("inside_link"))
+            .unwrap();
+
+        // File path resolution rejects outside paths, tilde, empty, and symlink escapes.
+        for bad in [
+            "",
+            "../outside/secret.txt",
+            "sub/../../outside/secret.txt",
+            "~/secret.txt",
+            "~",
+            outside.join("secret.txt").to_str().unwrap(),
+            "escape_link",
+            "broken_escape_link",
+            "escape_dir/secret.txt",
+            "escape_dir/new_dir/new_file.txt",
+        ] {
+            assert!(
+                resolve_workspace_file_path(bad, &workspace).is_err(),
+                "expected file path rejection: {}",
+                bad
+            );
+        }
+
+        // Legitimate workspace-relative paths, new nested subdirs, and in-workspace symlinks succeed.
+        let canon_ws = workspace.canonicalize().unwrap();
+        assert_eq!(
+            resolve_workspace_file_path("inside.txt", &workspace).unwrap(),
+            canon_ws.join("inside.txt")
+        );
+        assert_eq!(
+            resolve_workspace_file_path("nested/new_dir/file.txt", &workspace).unwrap(),
+            canon_ws.join("nested/new_dir/file.txt")
+        );
+        assert_eq!(
+            resolve_workspace_file_path("inside_link", &workspace).unwrap(),
+            canon_ws.join("inside.txt")
+        );
+
+        // Git path validation rejects flags, traversal, and symlink escapes.
+        for bad in [
+            "-f",
+            "--all",
+            "../outside/secret.txt",
+            "~/secret.txt",
+            outside.join("secret.txt").to_str().unwrap(),
+            "escape_link",
+            "broken_escape_link",
+            "escape_dir/secret.txt",
+        ] {
+            assert!(
+                validate_git_path_in_workspace(bad, &workspace).is_err(),
+                "expected git path rejection: {}",
+                bad
+            );
+        }
+        assert!(validate_git_path_in_workspace("inside.txt", &workspace).is_ok());
+        assert!(validate_git_path_in_workspace("nested/new_file.txt", &workspace).is_ok());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn tools_reject_proof_harness_escape_and_injection_payloads() {
+        use super::{GitAddTool, GitPushTool, ReadFileTool, WriteFileTool};
+        use synapse_agentic::prelude::{EmptyContext, Tool};
+
+        let ctx = EmptyContext {};
+
+        assert!(ReadFileTool
+            .call(
+                &ctx,
+                serde_json::json!({ "path": "../outside/canary_read.txt" })
+            )
+            .await
+            .is_err());
+
+        assert!(WriteFileTool
+            .call(
+                &ctx,
+                serde_json::json!({ "path": "../outside/canary_written.txt", "content": "CANARY" })
+            )
+            .await
+            .is_err());
+
+        assert!(GitAddTool
+            .call(
+                &ctx,
+                serde_json::json!({ "paths": ["-f", "ignored_marker.txt"] })
+            )
+            .await
+            .is_err());
+
+        assert!(GitPushTool
+            .call(
+                &ctx,
+                serde_json::json!({ "remote": "--receive-pack=/path/to/marker.sh", "branch": "local_bare_repo" })
+            )
+            .await
+            .is_err());
+
+        assert!(GitPushTool
+            .call(
+                &ctx,
+                serde_json::json!({ "remote": "ext::sh -c id", "branch": "main" })
+            )
+            .await
+            .is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_and_git_tools_end_to_end_workspace_confinement_and_normal_ops() {
+        use super::{run_git_in_workspace, GitAddTool, GitPushTool, ReadFileTool, WriteFileTool};
+        use synapse_agentic::prelude::{EmptyContext, Tool};
+        use tokio::sync::Mutex;
+
+        static CWD_LOCK: Mutex<()> = Mutex::const_new(());
+
+        struct CwdGuard(std::path::PathBuf);
+        impl Drop for CwdGuard {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+
+        let unique = format!(
+            "gestalt-tools-e2e-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let base = std::env::temp_dir().join(unique);
+        let workspace = base.join("ws");
+        let outside = base.join("outside");
+        let bare_remote = base.join("bare.git");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&bare_remote).unwrap();
+        std::fs::write(outside.join("canary_read.txt"), "TOP_SECRET").unwrap();
+
+        // Initialize bare remote and workspace repo.
+        let init_bare = std::process::Command::new("git")
+            .args(["init", "--bare", bare_remote.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(init_bare.status.success());
+
+        for git_args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "user.name", "Test User"],
+            vec!["remote", "add", "origin", bare_remote.to_str().unwrap()],
+        ] {
+            let out = std::process::Command::new("git")
+                .args(&git_args)
+                .current_dir(&workspace)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {:?} failed", git_args);
+        }
+
+        std::fs::write(workspace.join(".gitignore"), "ignored_marker.txt\n").unwrap();
+        std::fs::write(workspace.join("ignored_marker.txt"), "ignored").unwrap();
+        std::os::unix::fs::symlink(
+            outside.join("canary_read.txt"),
+            workspace.join("symlink_read.txt"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            outside.join("canary_broken.txt"),
+            workspace.join("broken_write.txt"),
+        )
+        .unwrap();
+
+        let _lock = CWD_LOCK.lock().await;
+        let original_cwd = std::env::current_dir().unwrap();
+        let _guard = CwdGuard(original_cwd);
+        std::env::set_current_dir(&workspace).unwrap();
+
+        let ctx = EmptyContext {};
+
+        // 1. WriteFileTool creates a new file inside a non-existent subdirectory, ReadFileTool reads it.
+        let write_res = WriteFileTool
+            .call(
+                &ctx,
+                serde_json::json!({ "path": "nested/dir/hello.txt", "content": "hello workspace" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(write_res["success"], true);
+
+        let read_res = ReadFileTool
+            .call(&ctx, serde_json::json!({ "path": "nested/dir/hello.txt" }))
+            .await
+            .unwrap();
+        assert_eq!(read_res["content"], "hello workspace");
+
+        // 2. ReadFileTool and WriteFileTool reject outside paths and symlinks (including broken symlinks).
+        assert!(ReadFileTool
+            .call(
+                &ctx,
+                serde_json::json!({ "path": "../outside/canary_read.txt" })
+            )
+            .await
+            .is_err());
+        assert!(ReadFileTool
+            .call(&ctx, serde_json::json!({ "path": "symlink_read.txt" }))
+            .await
+            .is_err());
+        assert!(WriteFileTool
+            .call(
+                &ctx,
+                serde_json::json!({ "path": "broken_write.txt", "content": "CANARY" })
+            )
+            .await
+            .is_err());
+        assert!(!outside.join("canary_broken.txt").exists());
+
+        // 3. GitAddTool stages normal workspace files and rejects `-f` and symlink escapes.
+        assert!(GitAddTool
+            .call(
+                &ctx,
+                serde_json::json!({ "paths": ["-f", "ignored_marker.txt"] })
+            )
+            .await
+            .is_err());
+        assert!(GitAddTool
+            .call(&ctx, serde_json::json!({ "paths": ["symlink_read.txt"] }))
+            .await
+            .is_err());
+        let add_res = GitAddTool
+            .call(
+                &ctx,
+                serde_json::json!({ "paths": ["nested/dir/hello.txt", ".gitignore"] }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(add_res["success"], true);
+
+        // Commit and verify GitPushTool pushes to named remote `origin` with `--`.
+        let commit_res = run_git_in_workspace(
+            &[
+                String::from("commit"),
+                String::from("-m"),
+                String::from("initial commit"),
+            ],
+            &workspace,
+        )
+        .await
+        .unwrap();
+        assert_eq!(commit_res["success"], true);
+
+        let push_res = GitPushTool
+            .call(
+                &ctx,
+                serde_json::json!({ "remote": "origin", "branch": "main" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            push_res["success"], true,
+            "push stderr: {}",
+            push_res["stderr"]
+        );
+
+        drop(_guard);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
