@@ -7,8 +7,8 @@ on:
     branches: [ main ]
 
 concurrency:
-  group: rust-ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.event_name == 'pull_request' && format('rust-ci-pr-{0}', github.event.pull_request.number) || format('rust-ci-{0}', github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
