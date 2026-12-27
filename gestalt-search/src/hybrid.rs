@@ -164,17 +164,29 @@ impl HybridSearchEngine {
     async fn search_remote(&self, query: &str, limit: usize) -> Vec<SearchResult> {
         match &self.remote {
             Some(client) => {
-                // Xavier returns mode="hybrid" results by default
-                match client.search(query, limit, "hybrid").await {
+                // Request `snippet` mode explicitly: hybrid ranking needs `path`,
+                // `snippet`, and non-zero `score`. Xavier's `full` mode (and
+                // unknown modes such as `hybrid`) omits `score`, while `snippet`
+                // mode omits `memory` and `metadata`, so we populate `content`
+                // via `r.text()`.
+                match client.search(query, limit, "snippet").await {
                     Ok(resp) => resp
                         .results
                         .into_iter()
-                        .map(|r| SearchResult {
-                            id: r.id,
-                            path: r.path,
-                            content: r.content,
-                            snippet: r.snippet,
-                            score: r.score,
+                        .map(|r| {
+                            let content = r.text();
+                            let snippet = if r.snippet.is_empty() {
+                                content.clone()
+                            } else {
+                                r.snippet
+                            };
+                            SearchResult {
+                                id: r.id,
+                                path: r.path,
+                                content,
+                                snippet,
+                                score: r.score,
+                            }
                         })
                         .collect(),
                     Err(e) => {
@@ -607,5 +619,193 @@ mod tests {
         // The lowest score is last, it should have score 0.0 (0.0 * local_weight).
         assert_eq!(results[1].id, "1");
         assert!((results[1].score - 0.0).abs() < 0.001);
+    }
+
+    async fn spawn_mock_xavier_snippet_server(
+        response_body: String,
+    ) -> (
+        String,
+        tokio::sync::oneshot::Receiver<String>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                let mut expected_total: Option<usize> = None;
+                loop {
+                    match socket.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&tmp[..n]);
+                            if expected_total.is_none() {
+                                if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                {
+                                    let headers = String::from_utf8_lossy(&req_buf[..pos]);
+                                    let content_len = headers
+                                        .lines()
+                                        .find_map(|line| {
+                                            let (k, v) = line.split_once(':')?;
+                                            if k.eq_ignore_ascii_case("content-length") {
+                                                v.trim().parse::<usize>().ok()
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .unwrap_or(0);
+                                    expected_total = Some(pos + 4 + content_len);
+                                }
+                            }
+                            if let Some(total) = expected_total {
+                                if req_buf.len() >= total {
+                                    break;
+                                }
+                            }
+                        },
+                    }
+                }
+                let _ = tx.send(String::from_utf8_lossy(&req_buf).into_owned());
+                let wire = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response_body.len(),
+                    response_body
+                );
+                let _ = socket.write_all(wire.as_bytes()).await;
+                let _ = socket.flush().await;
+            }
+        });
+        (format!("http://{}", addr), rx, handle)
+    }
+
+    fn xavier_snippet_fixture() -> String {
+        // Matches Xavier V1MemorySearchSnippetResponse: includes `count`, `path`,
+        // `snippet`, and `score`, omits `memory` and `metadata`.
+        r#"{
+            "count": 2,
+            "results": [
+                {
+                    "id": "remote-1",
+                    "snippet": "Remote decision about Tantivy scoring",
+                    "score": 0.92,
+                    "path": "gestalt/decision/dec-10",
+                    "kind": "decision",
+                    "title": "Tantivy scoring"
+                },
+                {
+                    "id": "remote-2",
+                    "snippet": "Remote execution log for search benchmark",
+                    "score": 0.42,
+                    "path": "gestalt/run/run-55",
+                    "kind": "run_result",
+                    "title": "Search benchmark"
+                }
+            ],
+            "workspace_id": "default",
+            "mode": "snippet",
+            "degraded": false
+        }"#
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn test_search_remote_uses_snippet_mode_with_scores_and_kind_filter() {
+        let mock_local = Arc::new(MockLocalSearchEngine { results: vec![] });
+
+        // Unfiltered remote search verifies snippet mode, scores, paths, and populated content.
+        let (url, rx, handle) = spawn_mock_xavier_snippet_server(xavier_snippet_fixture()).await;
+        let xavier = XavierClient::new(url, "test-token".into()).unwrap();
+        let engine = HybridSearchEngine::new(
+            mock_local.clone(),
+            Some(xavier),
+            SearchMode::Remote,
+            0.5,
+            0.5,
+        );
+
+        let results = engine.search("Tantivy", 10).await.unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].id, "remote-1");
+        assert_eq!(results[0].path, "gestalt/decision/dec-10");
+        assert_eq!(results[0].content, "Remote decision about Tantivy scoring");
+        assert_eq!(results[0].snippet, "Remote decision about Tantivy scoring");
+        assert!((results[0].score - 0.92).abs() < 1e-6);
+        assert!((results[1].score - 0.42).abs() < 1e-6);
+
+        let raw_req = rx.await.unwrap();
+        assert!(
+            raw_req.contains(r#""mode":"snippet""#),
+            "HybridSearchEngine::search_remote must request mode=snippet, got: {raw_req}"
+        );
+        handle.abort();
+
+        // Kind-filtered remote search filters by path prefix cleanly.
+        let (url, _rx, handle) = spawn_mock_xavier_snippet_server(xavier_snippet_fixture()).await;
+        let xavier = XavierClient::new(url, "test-token".into()).unwrap();
+        let engine =
+            HybridSearchEngine::new(mock_local, Some(xavier), SearchMode::Remote, 0.5, 0.5);
+
+        let filtered = engine
+            .search_filtered("Tantivy", Some("decision"), 10)
+            .await
+            .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, "remote-1");
+        assert!(filtered[0].score > 0.0);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_search_hybrid_merges_local_and_remote_snippet_scores() {
+        let mock_local = Arc::new(MockLocalSearchEngine {
+            results: vec![
+                SearchResult {
+                    id: "local-1".to_string(),
+                    path: "gestalt/decision/local-1".to_string(),
+                    content: "Local high match".to_string(),
+                    snippet: "Local high match".to_string(),
+                    score: 10.0,
+                },
+                SearchResult {
+                    id: "remote-2".to_string(),
+                    path: "gestalt/run/run-55".to_string(),
+                    content: "Local lower match".to_string(),
+                    snippet: "Local lower match".to_string(),
+                    score: 2.0,
+                },
+            ],
+        });
+
+        let (url, rx, handle) = spawn_mock_xavier_snippet_server(xavier_snippet_fixture()).await;
+        let xavier = XavierClient::new(url, "test-token".into()).unwrap();
+        let engine =
+            HybridSearchEngine::new(mock_local, Some(xavier), SearchMode::Hybrid, 0.4, 0.8);
+
+        let merged = engine.search_hybrid("Tantivy", None, 10).await.unwrap();
+        assert_eq!(merged.len(), 3);
+
+        // Remote scores (0.92, 0.42) normalize to (1.0, 0.0) * 0.8 = (0.8, 0.0).
+        // Local scores (10.0, 2.0) normalize to (1.0, 0.0) * 0.4 = (0.4, 0.0).
+        assert_eq!(merged[0].id, "remote-1");
+        assert!((merged[0].score - 0.8).abs() < 1e-6);
+        assert_eq!(merged[0].content, "Remote decision about Tantivy scoring");
+
+        assert_eq!(merged[1].id, "local-1");
+        assert!((merged[1].score - 0.4).abs() < 1e-6);
+
+        assert_eq!(merged[2].id, "remote-2");
+        assert!((merged[2].score - 0.0).abs() < 1e-6);
+
+        let raw_req = rx.await.unwrap();
+        assert!(
+            raw_req.contains(r#""mode":"snippet""#),
+            "search_hybrid must query Xavier in snippet mode, got: {raw_req}"
+        );
+        handle.abort();
     }
 }
