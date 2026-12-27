@@ -391,3 +391,183 @@ async fn observe_endpoints_require_auth_when_token_configured() {
     assert_eq!(unauth_status, StatusCode::UNAUTHORIZED);
     assert_eq!(auth_status, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn observe_sessions_preserves_duplicate_event_id_counts_and_handles_missing_shadow_store() {
+    let db = Arc::new(StateDb::open(":memory:").expect("db"));
+    let store = ShadowStore::new((*db).clone()).expect("shadow store");
+    let now = Utc::now();
+    let recent_ts = now.to_rfc3339_opts(SecondsFormat::Millis, true);
+
+    // Two timeline rows in the same session sharing one event_id must both be counted.
+    for i in 0..2 {
+        let ev = BusEvent::new("shadow-opencode", "activity", format!("dup-{i}"))
+            .with_project("gestalt")
+            .with_ts(recent_ts.clone())
+            .with_metadata(json!({
+                "event_id": "evt-shared",
+                "session_alias": "oc_dup",
+                "model": "deepseek-v4",
+            }));
+        let _ = persist(&db, &ev);
+    }
+    store
+        .enqueue_xavier_delivery("evt-shared", "opencode", now, now)
+        .expect("enqueue shared");
+    store
+        .mark_xavier_sent("evt-shared", "rem-shared", Some("ok"), now)
+        .expect("sent shared");
+    store
+        .mark_xavier_verified("evt-shared", now)
+        .expect("verified shared");
+
+    let app = app_with(&db, Some(store), None);
+    let (status, body) = get_json(app, "/api/observe/sessions").await;
+    assert_eq!(status, StatusCode::OK);
+    let sessions = body["sessions"].as_array().expect("sessions array");
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["session_alias"], "oc_dup");
+    assert_eq!(sessions[0]["events"], 2);
+    assert_eq!(sessions[0]["xavier_states"]["verified"], 2);
+    assert_eq!(sessions[0]["xavier_states"]["pending"], 0);
+
+    // With shadow_store = None, active sessions are still returned with zeroed xavier_states.
+    let app_no_store = app_with(&db, None, None);
+    let (status, body_no_store) = get_json(app_no_store, "/api/observe/sessions").await;
+    assert_eq!(status, StatusCode::OK);
+    let sessions_no_store = body_no_store["sessions"]
+        .as_array()
+        .expect("sessions array");
+    assert_eq!(sessions_no_store.len(), 1);
+    assert_eq!(sessions_no_store[0]["session_alias"], "oc_dup");
+    assert_eq!(sessions_no_store[0]["events"], 2);
+    assert_eq!(sessions_no_store[0]["xavier_states"]["verified"], 0);
+    assert_eq!(sessions_no_store[0]["xavier_states"]["pending"], 0);
+    assert_eq!(sessions_no_store[0]["xavier_states"]["claimed"], 0);
+    assert_eq!(sessions_no_store[0]["xavier_states"]["retry"], 0);
+    assert_eq!(sessions_no_store[0]["xavier_states"]["sent"], 0);
+}
+
+#[tokio::test]
+async fn observe_sessions_batches_xavier_delivery_lookups_for_large_dataset() {
+    use std::collections::HashMap;
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+
+    let db = Arc::new(StateDb::open(":memory:").expect("db"));
+    let store = ShadowStore::new((*db).clone()).expect("shadow store");
+    let now = Utc::now();
+    let recent_ts = now.to_rfc3339_opts(SecondsFormat::Millis, true);
+
+    let total_rows = 1_200usize;
+    let session_count = 6usize;
+    let mut event_ids = Vec::with_capacity(total_rows);
+    let mut expected_counts: HashMap<String, [u64; 5]> = HashMap::new();
+
+    for i in 0..total_rows {
+        let alias = format!("oc_sess_{}", i % session_count);
+        let event_id = format!("evt-perf-{i:04}");
+        let ev = BusEvent::new("shadow-opencode", "activity", format!("msg-{i}"))
+            .with_project("gestalt")
+            .with_ts(recent_ts.clone())
+            .with_metadata(json!({
+                "event_id": event_id,
+                "session_alias": alias,
+                "model": "deepseek-v4",
+            }));
+        let _ = persist(&db, &ev);
+
+        // Distribute rows across verified, sent, retry, pending, and missing delivery states.
+        let counts = expected_counts.entry(alias).or_insert([0; 5]);
+        match i % 5 {
+            0 => {
+                store
+                    .enqueue_xavier_delivery(&event_id, "opencode", now, now)
+                    .expect("enqueue verified");
+                store
+                    .mark_xavier_sent(&event_id, &format!("rem-{i}"), Some("ok"), now)
+                    .expect("mark sent");
+                store
+                    .mark_xavier_verified(&event_id, now)
+                    .expect("mark verified");
+                counts[0] += 1; // verified
+            },
+            1 => {
+                store
+                    .enqueue_xavier_delivery(&event_id, "opencode", now, now)
+                    .expect("enqueue pending");
+                counts[1] += 1; // pending
+            },
+            2 => {
+                store
+                    .enqueue_xavier_delivery(&event_id, "opencode", now, now)
+                    .expect("enqueue retry");
+                store
+                    .mark_xavier_retry(&event_id, now + Duration::seconds(60), "timeout", now)
+                    .expect("mark retry");
+                counts[3] += 1; // retry
+            },
+            3 => {
+                store
+                    .enqueue_xavier_delivery(&event_id, "opencode", now, now)
+                    .expect("enqueue sent");
+                store
+                    .mark_xavier_sent(&event_id, &format!("rem-{i}"), Some("ok"), now)
+                    .expect("mark sent");
+                counts[4] += 1; // sent
+            },
+            _ => {
+                // Intentionally no xavier_deliveries row.
+            },
+        }
+        event_ids.push(event_id);
+    }
+
+    // Measure baseline: per-row get_xavier_delivery (previous behavior).
+    let locks_before_baseline = db.metrics().conn_lock_count.load(Ordering::Relaxed);
+    let baseline_start = Instant::now();
+    let mut baseline_found = 0usize;
+    for event_id in &event_ids {
+        if store
+            .get_xavier_delivery(event_id)
+            .expect("baseline lookup")
+            .is_some()
+        {
+            baseline_found += 1;
+        }
+    }
+    let baseline_elapsed = baseline_start.elapsed();
+    let baseline_queries =
+        db.metrics().conn_lock_count.load(Ordering::Relaxed) - locks_before_baseline;
+    assert_eq!(baseline_queries, total_rows as u64);
+    assert_eq!(baseline_found, (total_rows * 4) / 5);
+
+    // Measure batched GET /api/observe/sessions endpoint.
+    let app = app_with(&db, Some(store), None);
+    let locks_before_batched = db.metrics().conn_lock_count.load(Ordering::Relaxed);
+    let batched_start = Instant::now();
+    let (status, body) = get_json(app, "/api/observe/sessions").await;
+    let batched_elapsed = batched_start.elapsed();
+    let batched_queries =
+        db.metrics().conn_lock_count.load(Ordering::Relaxed) - locks_before_batched;
+
+    assert_eq!(status, StatusCode::OK);
+    let expected_chunks = (total_rows as u64).div_ceil(500);
+    assert_eq!(
+        batched_queries, expected_chunks,
+        "expected {expected_chunks} chunked Xavier queries for {total_rows} unique event_ids (baseline was {baseline_queries} queries in {baseline_elapsed:?}, batched took {batched_elapsed:?})"
+    );
+
+    let sessions = body["sessions"].as_array().expect("sessions array");
+    assert_eq!(sessions.len(), session_count);
+    for session in sessions {
+        let alias = session["session_alias"].as_str().expect("alias");
+        let counts = expected_counts.get(alias).expect("expected counts");
+        assert_eq!(session["events"], (total_rows / session_count) as u64);
+        assert_eq!(session["xavier_states"]["verified"], counts[0]);
+        assert_eq!(session["xavier_states"]["pending"], counts[1]);
+        assert_eq!(session["xavier_states"]["claimed"], counts[2]);
+        assert_eq!(session["xavier_states"]["retry"], counts[3]);
+        assert_eq!(session["xavier_states"]["sent"], counts[4]);
+    }
+}

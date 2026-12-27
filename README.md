@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/southwest-ai-labs/gestalt/actions/workflows/ci.yml/badge.svg)](https://github.com/southwest-ai-labs/gestalt/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-2021%2B-orange.svg)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/Rust-1.89%2B%20(2021)-orange.svg)](https://www.rust-lang.org)
 
 Gestalt solves the coordination overhead, file collision risk, and traceability loss inherent when running multiple autonomous AI coding agents against a shared codebase. By orchestrating external AI agents in isolated git worktrees, Gestalt executes tasks concurrently, tracks real-time execution events, and automatically integrates resultant code changes. It serves as a unified control plane that bridges autonomous developer tools into a single, cohesive workflow.
 
@@ -28,20 +28,47 @@ cd gestalt
 cargo build --release --workspace
 ```
 
-The compiled `gestalt` binary will be available at `./target/release/gestalt`.
+The compiled `gestalt_cli` binary will be available at `./target/release/gestalt_cli`.
 
 ### Prerequisites / Building on NixOS
+
+- Rust **1.89+** (Edition 2021, workspace version `1.0.0`)
 
 ```bash
 nix-shell --run "cargo check --workspace"
 ```
+
+### Configuration
+
+Configure optional LLM provider credentials and logging via environment variables:
+
+```bash
+export GESTALT_LLM__PROVIDER="openai"              # or anthropic
+export GESTALT_LLM__OPENAI__API_KEY="sk-..."
+export GESTALT_LLM__ANTHROPIC__API_KEY="sk-ant-..."
+export GESTALT_LOG_LEVEL="info"
+```
+
+See [gestalt_core/src/application/CONFIG.md](gestalt_core/src/application/CONFIG.md) for the full configuration reference.
+
+### Interactive REPL
+
+Launch the interactive CLI REPL:
+
+```bash
+./target/release/gestalt_cli repl
+# Or via Cargo:
+cargo run --release -p gestalt_cli --bin gestalt_cli -- repl
+```
+
+See [gestalt_cli/src/REPL.md](gestalt_cli/src/REPL.md) for REPL commands and shortcuts.
 
 ### System Health Verification
 
 Verify environment readiness, database paths, and agent connectivity before running orchestrated workflows:
 
 ```bash
-gestalt doctor
+./target/release/gestalt_cli doctor
 ```
 
 ### Multi-Agent Orchestration
@@ -49,7 +76,7 @@ gestalt doctor
 Orchestrate multiple agents concurrently on a specific engineering task:
 
 ```bash
-gestalt run \
+./target/release/gestalt_cli run \
   --task "Audit Cargo.toml dependencies and optimize build targets" \
   --agents "cargo check" \
   --base-ref main \
@@ -62,13 +89,13 @@ gestalt run \
 Launch the central event bus HTTP server to receive events from connected agents:
 
 ```bash
-gestalt bus serve --host 127.0.0.1 --port 8081
+./target/release/gestalt_cli bus serve --host 127.0.0.1 --port 8081
 ```
 
 Push a manual telemetry event to the bus:
 
 ```bash
-gestalt bus push \
+./target/release/gestalt_cli bus push \
   --agent hermes \
   --event-type run_started \
   --project gestalt \
@@ -81,7 +108,7 @@ gestalt bus push \
 Serve the MCP tool registry over HTTP or stdio:
 
 ```bash
-gestalt mcp serve --host 127.0.0.1 --port 3000 --transport http
+./target/release/gestalt_cli mcp serve --host 127.0.0.1 --port 3000 --transport http
 ```
 
 ### Thin Agent Launcher with Context Tracing
@@ -89,12 +116,20 @@ gestalt mcp serve --host 127.0.0.1 --port 3000 --transport http
 Execute a single external agent wrapped with automatic Xavier context lookup and bus event emission:
 
 ```bash
-gestalt agent exec \
+./target/release/gestalt_cli agent exec \
   --agent "cargo check" \
   --task "Verify workspace compilation" \
   --project gestalt \
   --timeout 120
 ```
+
+### Built-In Agent Tools
+
+Gestalt registers built-in agent tools across workspace inspection, file editing, shell execution, Git operations, and LLM queries:
+- **Workspace & Search**: `scan_workspace`, `search_code`
+- **File & Shell**: `read_file`, `write_file`, `execute_shell`
+- **Git & Repositories**: `git_status`, `git_log`, `git_branch`, `git_add`, `git_commit`, `git_push`, `clone_repo`, `list_repos`
+- **AI**: `ask_ai`
 
 ## Usage Example
 
@@ -161,16 +196,26 @@ Gestalt is structured as a modular Rust workspace consisting of domain crates, o
         └──────────────────────┘  └──────────────────────┘
 ```
 
-- **`gestalt_cli`**: Primary CLI application exposing subcommands for `run`, `bus`, `mcp`, `agent`, `doctor`, `chain`, and `thinking`.
-- **`gestalt-router`**: Multi-agent orchestration engine providing git worktree lifecycle management, process runners, branch integration (`merge-tree`), and event bus handlers.
+Workspace version `1.0.0` (MSRV `1.89`, Edition 2021) consists of **12 active workspace crates**:
+
 - **`gestalt_core`**: Core domain logic, virtual file system (VFS) implementations, belief graphs, and LLM resilience wrappers.
-- **`gestalt-state`**: SQLite-backed state persistence layer (`StateDb`) managing execution timelines, agent states, and event deduplication.
-- **`gestalt_mcp`**: Standalone Model Context Protocol (MCP) server providing standard AI tool interfaces.
-- **`gestalt-search`**: Fast local search engine providing BM25 lexical indexing over codebase assets.
+- **`gestalt_cli`**: Primary CLI binary (`gestalt_cli`) exposing subcommands for `run`, `repl`, `bus`, `mcp`, `agent`, `doctor`, `chain`, and `thinking`.
+- **`gestalt_mcp`**: Standalone Model Context Protocol (MCP) server (HTTP/SSE + stdio) providing standard AI tool interfaces.
+- **`synapse-agentic`**: Primitive agent tools and LLM provider clients.
+- **`gestalt-router`**: Multi-agent orchestration engine providing git worktree lifecycle management, process runners, branch integration (`merge-tree`), and event bus handlers.
+- **`gestalt-merge`**: 3-way merge engine (Phase 2) for isolated branch integration and conflict resolution.
+- **`gestalt-state`**: SQLite-backed state persistence layer (`StateDb`) and `MemState` managing execution timelines, agent states, and event deduplication.
+- **`gestalt-ws`**: WebSocket server broadcasting real-time timeline events to connected clients.
+- **`gestalt-search`**: Fast local search engine providing offline BM25 lexical indexing via Tantivy.
+- **`gestalt-proto`**: Shared protocol data types across Gestalt services.
+- **`gestalt-wasm`**: WebAssembly interface and utilities (`wasm32-unknown-unknown`).
+- **`gestalt_acp`**: Agent Client Protocol (ACP) integration for IDE tooling.
+
+> Note: `gestalt_swarm/` remains on disk as a legacy standalone crate excluded from root workspace `members`.
 
 ## Tech Stack
 
-Rust 2021 edition, Tokio async runtime, SQLite (`rusqlite`), Git `merge-tree`, Clap CLI parser, Tantivy search, Serde JSON, and Tracing.
+Rust 2021 edition (MSRV `1.89`), Tokio async runtime, SQLite (`rusqlite`), Git `merge-tree`, Clap CLI parser, Tantivy search, Serde JSON, and Tracing.
 
 ## Status
 
@@ -197,4 +242,8 @@ Gestalt is distributed under the terms of the MIT License. See [LICENSE](LICENSE
 
 ## Documentation
 
+- [Architecture Overview](ARCHITECTURE.md)
+- [Gestalt Run Guide](docs/gestalt-run-guide.md)
+- [Interactive REPL Guide](gestalt_cli/src/REPL.md)
+- [Configuration Reference](gestalt_core/src/application/CONFIG.md)
 - [Gestalt Standalone & Plugin Integration Specification](docs/protocol/GESTALT_PLUGIN_STANDALONE_SPEC.md)

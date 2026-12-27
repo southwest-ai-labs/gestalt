@@ -6,9 +6,10 @@
 ## Project
 
 - **Name:** gestalt
-- **Type:** Rust workspace (4 crates active, 1 excluded)
+- **Version:** `1.0.0` (MSRV: Rust `1.89`, Edition 2021)
+- **Type:** Rust workspace (12 crates active, 1 excluded)
 - **Description:** Orchestrate AI coding agents in parallel via isolated git worktrees, detect file overlaps, and integrate branches automatically.
-- **Tech Stack:** Rust 2021, tokio, serde, clap, git2
+- **Tech Stack:** Rust 2021 (MSRV 1.89), tokio, serde, clap, git2, rusqlite, axum, tantivy
 
 ## Directory Structure
 
@@ -16,12 +17,12 @@
 gestalt/
 ├── Cargo.toml                      # Workspace root
 ├── gestalt_core/                   # Core: VFS, LLM adapters, auth, MCP client, tools
-│   └── src/                        # 45 .rs files — adapters, application, domain, ports
-├── gestalt_cli/                    # CLI binary: run, repl, serve, exec, git
-│   └── src/main.rs                 # CLI entry point (Commands enum, match arms)
+├── gestalt_cli/                    # CLI binary (`gestalt_cli`): run, repl, serve, exec, bus, mcp
+├── gestalt_mcp/                    # Standalone MCP server (HTTP/SSE + stdio)
+├── synapse-agentic/                # Tool registry + primitive agent tools and provider clients
 ├── gestalt-router/                 # Multi-agent orchestration engine
 │   └── src/
-│       ├── lib.rs                  # Module declarations (11 modules)
+│       ├── lib.rs                  # Module declarations
 │       ├── run.rs                  # RunSpec, AgentSpec, RunReport, AgentResult, RouterError, ConflictInfo
 │       ├── run_state.rs            # RunManifest, AgentState
 │       ├── router.rs               # Router::execute() — main pipeline orchestrator
@@ -30,26 +31,39 @@ gestalt/
 │       ├── checkpoint.rs           # Per-agent git commit with symlink-escape detection
 │       ├── integrate.rs            # integrate_branches() — sequential merge-tree
 │       ├── overlap.rs              # OverlapDetector — file intersection analysis
-│       ├── timeline.rs             # JsonlEventLog — JSONL event log, Event enum
+│       ├── timeline.rs             # StateDbEventLog / timeline events
 │       ├── doctor.rs               # Orphaned run cleanup and recovery
 │       └── process.rs              # ProcessManager with CancellationToken
+├── gestalt-merge/                  # 3-way merge engine (Phase 2) for isolated branches
+├── gestalt-state/                  # SQLite StateDB + DashMap MemState
+├── gestalt-ws/                     # WebSocket server broadcasting timeline events
+├── gestalt-search/                 # Local Tantivy BM25 full-text search (offline)
+├── gestalt-proto/                  # Shared protocol types
+├── gestalt-wasm/                   # WebAssembly interface/utilities (wasm32-unknown-unknown)
+├── gestalt_acp/                    # Agent Client Protocol (ACP) for IDE integration
 ├── gestalt_swarm/                  # **EXCLUDED** Legacy swarm coordinator (not in workspace)
-├── synapse-agentic/                # Tool registry + Hive actor model
-│   └── src/lib.rs                  # Tool registry, LLM providers
 ├── docs/                           # SRS, guides, architecture
 │   └── SRS/                        # Requirements, architecture map
 └── .gitcore/                       # GitCore protocol: features.json, planning
 ```
 
-## Crate Map
+## Crate Map (12 Active Workspace Crates + 1 Excluded)
 
-| Crate | Type | Files | Status |
-|-------|------|-------|--------|
-| gestalt_core | lib | 45 .rs | Stable |
-| gestalt_cli | bin | 1 .rs + 2 helpers | Updated — `gestalt run` added |
-| gestalt-router | lib | 12 modules (13 .rs) | **Wave 1 — COMPLETE** |
-| gestalt_swarm | bin | excluded | Legacy |
-| synapse-agentic | lib | 1 .rs | Stable |
+| Crate | Type | Role | Status |
+|-------|------|------|--------|
+| `gestalt_core` | lib | Core domain, VFS, LLM adapters, auth, MCP client, tools | Active |
+| `gestalt_cli` | bin | CLI binary (`gestalt_cli`): `run`, `repl`, `bus`, `mcp`, `doctor` | Active |
+| `gestalt_mcp` | lib+bin | Standalone MCP server (HTTP/SSE + stdio) | Active |
+| `synapse-agentic` | lib | Primitive agent tools and provider clients | Active |
+| `gestalt-router` | lib | Orchestration specs, routing, worktrees, merge, telemetry | Active |
+| `gestalt-merge` | lib | 3-way merge engine (Phase 2) for isolated branches | Active |
+| `gestalt-state` | lib | SQLite `StateDb` + DashMap `MemState` | Active |
+| `gestalt-ws` | lib | WebSocket server broadcasting timeline events | Active |
+| `gestalt-search` | lib | Local Tantivy BM25 full-text search (offline) | Active |
+| `gestalt-proto` | lib | Shared protocol types | Active |
+| `gestalt-wasm` | lib | WebAssembly interface/utilities (`wasm32-unknown-unknown`) | Active |
+| `gestalt_acp` | lib | Agent Client Protocol (ACP) for IDE integration | Active |
+| `gestalt_swarm` | bin | Legacy standalone swarm coordinator (not in workspace) | Excluded |
 
 ## Test Coverage
 

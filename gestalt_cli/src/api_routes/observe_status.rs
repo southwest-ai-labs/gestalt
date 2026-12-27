@@ -15,7 +15,7 @@ use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use gestalt_state::ShadowStore;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tracing::warn;
 
 type ApiError = (StatusCode, Json<Value>);
@@ -336,7 +336,9 @@ pub async fn observe_sessions_http(
         })?;
 
     let mut sessions: HashMap<String, SessionAgg> = HashMap::new();
-    let mut delivery_cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut session_events: Vec<(String, String)> = Vec::new();
+    let mut seen_event_ids: HashSet<String> = HashSet::new();
+    let mut unique_event_ids: Vec<String> = Vec::new();
 
     for row in rows {
         let payload: Value = match serde_json::from_str(&row.payload) {
@@ -376,26 +378,12 @@ pub async fn observe_sessions_http(
         });
         let model = meta_str(meta, &["model", "llm"]);
 
-        let delivery_state = extract_event_id(meta).and_then(|event_id| {
-            delivery_cache
-                .entry(event_id.clone())
-                .or_insert_with(|| match state.shadow_store.as_ref() {
-                    Some(store) => match store.get_xavier_delivery(&event_id) {
-                        Ok(Some(delivery)) => Some(delivery.state),
-                        Ok(None) => None,
-                        Err(e) => {
-                            warn!(
-                                event_id = %event_id,
-                                error = %e,
-                                "observe sessions: failed to read Xavier delivery"
-                            );
-                            None
-                        },
-                    },
-                    None => None,
-                })
-                .clone()
-        });
+        if let Some(event_id) = extract_event_id(meta) {
+            if seen_event_ids.insert(event_id.clone()) {
+                unique_event_ids.push(event_id.clone());
+            }
+            session_events.push((alias.to_string(), event_id));
+        }
 
         let seq = row.seq.unwrap_or(0);
         let entry = sessions
@@ -413,9 +401,6 @@ pub async fn observe_sessions_http(
             });
 
         entry.events = entry.events.saturating_add(1);
-        if let Some(state_name) = delivery_state {
-            entry.xavier_states.record(&state_name);
-        }
         if seq >= entry.last_seq {
             entry.last_seq = seq;
             entry.last_event_type = row.event_type.clone();
@@ -429,6 +414,31 @@ pub async fn observe_sessions_http(
         }
         if model.is_some() {
             entry.model = model;
+        }
+    }
+
+    let delivery_states = match state.shadow_store.as_ref() {
+        Some(store) if !unique_event_ids.is_empty() => {
+            match store.get_xavier_delivery_states(&unique_event_ids) {
+                Ok(states) => states,
+                Err(e) => {
+                    warn!(
+                        event_count = unique_event_ids.len(),
+                        error = %e,
+                        "observe sessions: failed to batch-read Xavier delivery states"
+                    );
+                    HashMap::new()
+                },
+            }
+        },
+        _ => HashMap::new(),
+    };
+
+    for (session_alias, event_id) in session_events {
+        if let Some(state_name) = delivery_states.get(&event_id) {
+            if let Some(entry) = sessions.get_mut(&session_alias) {
+                entry.xavier_states.record(state_name);
+            }
         }
     }
 

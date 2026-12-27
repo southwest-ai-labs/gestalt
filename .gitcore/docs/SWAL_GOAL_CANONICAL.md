@@ -33,10 +33,10 @@
 | # | Doc | Quién |
 |---|-----|--------|
 | 1 | Este archivo `GOAL.md` | Todos |
-| 2 | [README.md](./README.md) roadmap | Todos |
-| 3 | [NODE_PRO_AND_INSTANCES.md](./NODE_PRO_AND_INSTANCES.md) | Apps producto |
-| 4 | [PROJECT_MAP.md](./PROJECT_MAP.md) | Integración multi-repo |
-| 5 | [GITCORE_SCRIPTS.md](./GITCORE_SCRIPTS.md) | Agentes / verify |
+| 2 | `docs/SWAL/README.md` roadmap | Todos |
+| 3 | `docs/SWAL/NODE_PRO_AND_INSTANCES.md` | Apps producto |
+| 4 | `docs/SWAL/PROJECT_MAP.md` | Integración multi-repo |
+| 5 | `docs/SWAL/GITCORE_SCRIPTS.md` | Agentes / verify |
 | 6 | `maloca/DESIGN.md` + ADR-001 backoffice | Platform |
 | 7 | `GitCore/docs/SWAL_PRIVATE_ERA.md` | Protocolo |
 

@@ -1,15 +1,17 @@
 # 📊 STATE.md — Project State
 
-## 🟢 Current Version: `1.1.0`
-**Last Update:** 2026-12-15
-**Status:** Stable — Router MVP complete; F01 security baseline integrated on `feat/gestalt-F01-security-baseline`
+## 🟢 Current Version: `1.0.0`
+**MSRV:** Rust `1.89` (Edition 2021)
+**Last Update:** 2026-12-26
+**Status:** Stable — v1.0.0 release; 12 active workspace crates, SQLite `StateDb` + `MemState` backend, Xavier cognitive loop, Shadow Bus, and ADR-003 headless telemetry
 
 ## 🎯 Project Purpose
 Gestalt is a context-aware AI Agent Orchestration Platform built in Rust. It provides VFS isolation, timeline-based event logging, git worktree agent isolation, overlap detection, automatic branch integration, and a tool registry — all via CLI/REPL. Note: the legacy `gestalt swarm` path is **deprecated** and does **not** execute agents — see "Known Issues" below.
 
 ## 🏗️ Architecture Summary
 - **Execution Model:** Async autonomy via `tokio` + `synapse-agentic` (Hive actor model)
-- **State Management:** Timeline events via JSONL event log (`JsonlEventLog`)
+- **State Management:** SQLite WAL `StateDb` (`StateDbEventLog`) + DashMap `MemState` + WebSocket timeline broadcast (`gestalt-ws`), with Xavier long-term memory integration
+- **Telemetry & Observability:** Headless `atlas-adr003-v1` JSON telemetry (`--telemetry-json` / `--telemetry-out`, see `docs/ATLAS_ADR003_TELEMETRY_CONTRACT.md`), Shadow Bus collectors, and `/dashboard`
 - **Orchestration:** `gestalt-router` crate — Router::execute pipeline with worktree isolation
 - **Agent Isolation:** Per-agent git worktrees with symlink-escape detection
 - **Overlap Detection:** File-intersection analysis via `OverlapDetector` + `git diff --name-only`
@@ -17,16 +19,23 @@ Gestalt is a context-aware AI Agent Orchestration Platform built in Rust. It pro
 - **Cleanup:** Doctor module for orphaned run detection and pruning
 - **Tools:** 12+ built-in (git, shell, file, search, ask_ai, etc.)
 
-## 📦 Workspace Crates (5 active, 1 excluded)
+## 📦 Workspace Crates (12 active, 1 excluded)
 
 | Crate | Type | Description |
 |-------|------|-------------|
-| `gestalt_core` | lib | VFS, auth, LLM adapters, agent tools, MCP client |
-| `gestalt_cli` | bin | REPL + CLI commands (includes `gestalt run`) |
-| `gestalt_mcp` | lib+bin | **Standalone MCP server** — 18+ tools, HTTP/SSE + stdio transport, `GestaltAppContext` shared state |
-| `gestalt-router` | lib | **Wave 1 — Router MVP** WorktreeManager, Checkpointer, OverlapDetector, Integrate, Timeline, Doctor, Router::execute |
-| `gestalt_swarm` | bin | **EXCLUDED** Legacy swarm coordinator (not in workspace) |
-| `synapse-agentic` | lib | Tool registry + agentic primitives |
+| `gestalt_core` | lib | Core domain: VFS, auth, LLM adapters, agent tools, MCP client, registry |
+| `gestalt_cli` | bin | CLI binary (`gestalt_cli`): REPL, tasks, event-bus/server commands (`gestalt_cli run`) |
+| `gestalt_mcp` | lib+bin | **Standalone MCP server** — HTTP/SSE + stdio transport, `GestaltAppContext` shared state |
+| `synapse-agentic` | lib | Tool registry + agentic primitives and provider clients |
+| `gestalt-router` | lib | Orchestration specs, routing, run states, worktrees, checkpointer, overlap detector, merge integration, telemetry |
+| `gestalt-merge` | lib | 3-way merge engine (Phase 2) for isolated branch integration |
+| `gestalt-state` | lib | SQLite `StateDb` + DashMap `MemState` — transactional state and `virtual_fs` |
+| `gestalt-ws` | lib | WebSocket server broadcasting real-time timeline events |
+| `gestalt-search` | lib | Local Tantivy BM25 full-text search (offline) |
+| `gestalt-proto` | lib | Shared protocol types |
+| `gestalt-wasm` | lib | WebAssembly interface and utilities (`wasm32-unknown-unknown`) |
+| `gestalt_acp` | lib | Agent Client Protocol (ACP) for IDE integration |
+| `gestalt_swarm` | bin | **EXCLUDED** Legacy standalone swarm coordinator (not in workspace `members`) |
 
 ## ✅ Completed Milestones
 
@@ -44,8 +53,6 @@ Gestalt is a context-aware AI Agent Orchestration Platform built in Rust. It pro
 ## ⚠️ Known Issues
 
 - `test_doctor_pruning_and_orphans` flaky in parallel (uses `GESTALT_HOME` env var) — run with `--test-threads=1`
-- No long-term memory system (relies on external vector DB)
-- No telemetry/observability
 - `unwrap()` in production paths (config, indexer) — use `expect()` with messages
 - **`gestalt swarm` is deprecated and does not run agents.** As of F01 the legacy command no longer writes manifests/notes or prints `Status: SUCCESS`; it fails loudly with a non-zero exit and the explicit message: `gestalt swarm está deprecado y no ejecuta agentes reales; usa 'gestalt run' o 'scripts/swarm_bridge.py'.` Use `gestalt run` (Router) or `scripts/swarm_bridge.py` instead. Do not cite `gestalt swarm` output as execution evidence.
 
