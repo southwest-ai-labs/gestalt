@@ -51,6 +51,13 @@ Welcome! This document outlines the absolute design non-negotiables (reglas inqu
 
 ## 🛠️ Essential Development Tasks
 
+### Local Git Hooks
+Install the local pre-commit, commit-msg, post-commit, and pre-push hooks on POSIX hosts:
+```bash
+./hooks/install.sh
+```
+The POSIX pre-commit hook (`hooks/pre-commit.sh`) works on both Nix and non-Nix hosts and runs workspace formatting, strict Clippy, workspace build, targeted unit tests, security checks, plus staged subproject checks when files under `gestalt_swarm/` or `swal-agent-runner/` are modified.
+
 ### Running Router Tests
 Ensure all orchestration router unit and integration tests are passing:
 ```bash
@@ -58,10 +65,18 @@ cargo test -p gestalt-router
 ```
 
 ### Formatting & Linting
-Enforce style guidelines across the workspace:
+Enforce style guidelines across the workspace and standalone subprojects:
 ```bash
+# Rust workspace (12 member crates)
 cargo fmt --all --check
-cargo clippy --all-targets -- -D warnings
+cargo clippy --workspace --all-targets -- -D warnings
+
+# Standalone gestalt_swarm crate (when modified)
+cargo fmt --manifest-path gestalt_swarm/Cargo.toml --check
+cargo clippy --manifest-path gestalt_swarm/Cargo.toml --all-targets -- -D warnings
+
+# swal-agent-runner (when modified; requires `npm ci` in swal-agent-runner/)
+(cd swal-agent-runner && npm run lint && npm test)
 ```
 
 ### Workflow Security Linting
