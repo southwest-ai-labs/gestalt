@@ -19,14 +19,66 @@ fn project_id() -> String {
     gestalt_router::project_scope::current_project_label()
 }
 
-/// Posts one event to the bus; fail-open, returns whether it was accepted.
-async fn post_bus(bus_url: &str, ev: &BusEvent) -> bool {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+/// Outcome of posting an event to the Gestalt Event Bus.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BusPostOutcome {
+    Ok,
+    Unauthorized(u16),
+    HttpError(u16),
+    Unreachable,
+}
+
+fn bus_auth_token() -> Option<String> {
+    ["GESTALT_BUS_TOKEN", "GESTALT_API_TOKEN"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .map(|t| t.trim().to_string())
+        .find(|t| !t.is_empty())
+}
+
+/// Posts one event to the bus using an optional bearer token; fail-open with structured status.
+pub async fn post_bus_with_token(
+    bus_url: &str,
+    ev: &BusEvent,
+    token: Option<&str>,
+) -> BusPostOutcome {
+    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(2));
+    if let Some(tok) = token.map(str::trim).filter(|t| !t.is_empty()) {
+        if let Ok(value) = reqwest::header::HeaderValue::from_str(&format!("Bearer {tok}")) {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert(reqwest::header::AUTHORIZATION, value);
+            builder = builder.default_headers(headers);
+        }
+    }
+    let client = builder.build().unwrap_or_else(|_| reqwest::Client::new());
     let url = format!("{}/api/event", bus_url.trim_end_matches('/'));
-    matches!(client.post(url).json(ev).send().await, Ok(r) if r.status().is_success())
+    match client.post(url).json(ev).send().await {
+        Ok(r) if r.status().is_success() => BusPostOutcome::Ok,
+        Ok(r)
+            if r.status() == reqwest::StatusCode::UNAUTHORIZED
+                || r.status() == reqwest::StatusCode::FORBIDDEN =>
+        {
+            BusPostOutcome::Unauthorized(r.status().as_u16())
+        },
+        Ok(r) => BusPostOutcome::HttpError(r.status().as_u16()),
+        Err(_) => BusPostOutcome::Unreachable,
+    }
+}
+
+/// Posts one event to the bus; fail-open, returns structured outcome.
+async fn post_bus(bus_url: &str, ev: &BusEvent) -> BusPostOutcome {
+    post_bus_with_token(bus_url, ev, bus_auth_token().as_deref()).await
+}
+
+fn format_bus_outcome(outcome: &BusPostOutcome, local_suffix: &str) -> String {
+    match outcome {
+        BusPostOutcome::Ok => "ok".to_string(),
+        BusPostOutcome::Unauthorized(code) => format!(
+            "authentication failed (HTTP {code}; set GESTALT_BUS_TOKEN or GESTALT_API_TOKEN to match the bus server; {local_suffix})"
+        ),
+        BusPostOutcome::HttpError(code) => format!("HTTP error {code} ({local_suffix})"),
+        BusPostOutcome::Unreachable => format!("unreachable ({local_suffix})"),
+    }
 }
 
 fn build_xavier_add_decision_command(xavier_cli: &str, text: &str) -> std::process::Command {
@@ -70,15 +122,11 @@ pub async fn decide(
     if let Some(r) = run_id {
         ev = ev.with_run_id(r);
     }
-    let posted = post_bus(bus_url, &ev).await;
+    let outcome = post_bus(bus_url, &ev).await;
     println!(
         "decision {} → bus {}",
         mem.dedup_key,
-        if posted {
-            "ok"
-        } else {
-            "unreachable (not stored)"
-        }
+        format_bus_outcome(&outcome, "not stored")
     );
 
     if remember {
@@ -144,14 +192,10 @@ pub async fn insights_set(
         let ev = BusEvent::new("gestalt", "insight_approved", item.content.clone())
             .with_project(item.project_id.clone())
             .with_metadata(serde_json::to_value(&item)?);
-        let posted = post_bus(bus_url, &ev).await;
+        let outcome = post_bus(bus_url, &ev).await;
         println!(
             "promoted to bus: {}",
-            if posted {
-                "ok"
-            } else {
-                "unreachable (kept approved locally)"
-            }
+            format_bus_outcome(&outcome, "kept approved locally")
         );
     }
     Ok(())
@@ -160,6 +204,11 @@ pub async fn insights_set(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{
+        http::{HeaderMap, StatusCode},
+        routing::post,
+        Router,
+    };
 
     #[tokio::test]
     async fn reject_persists_status_without_bus() {
@@ -180,6 +229,62 @@ mod tests {
                 .is_err()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn post_bus_classifies_auth_success_http_error_and_unreachable() {
+        let expected_token = "super-secret-bus-token-for-test";
+        let app = Router::new()
+            .route(
+                "/api/event",
+                post(move |headers: HeaderMap| async move {
+                    let auth = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok());
+                    if auth == Some(&format!("Bearer {expected_token}")) {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::UNAUTHORIZED
+                    }
+                }),
+            )
+            .route(
+                "/fail/api/event",
+                post(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let ev = BusEvent::new("gestalt", "decision", "test decision");
+        let base_url = format!("http://{addr}");
+
+        // Missing token -> Unauthorized(401)
+        let missing = post_bus_with_token(&base_url, &ev, None).await;
+        assert_eq!(missing, BusPostOutcome::Unauthorized(401));
+        let msg = format_bus_outcome(&missing, "not stored");
+        assert!(msg.contains("authentication failed"));
+        assert!(msg.contains("GESTALT_BUS_TOKEN"));
+        assert!(!msg.contains(expected_token));
+
+        // Wrong token -> Unauthorized(401)
+        let wrong = post_bus_with_token(&base_url, &ev, Some("wrong-token")).await;
+        assert_eq!(wrong, BusPostOutcome::Unauthorized(401));
+
+        // Valid token -> Ok
+        let ok = post_bus_with_token(&base_url, &ev, Some(expected_token)).await;
+        assert_eq!(ok, BusPostOutcome::Ok);
+
+        // Non-auth HTTP error -> HttpError(500)
+        let err = post_bus_with_token(&format!("{base_url}/fail"), &ev, None).await;
+        assert_eq!(err, BusPostOutcome::HttpError(500));
+
+        // Unreachable port -> Unreachable
+        let unreachable = post_bus_with_token("http://127.0.0.1:9", &ev, None).await;
+        assert_eq!(unreachable, BusPostOutcome::Unreachable);
     }
 
     #[test]
