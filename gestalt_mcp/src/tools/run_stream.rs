@@ -120,21 +120,7 @@ pub fn is_command_allowed(binary: &str, allowed: &[String]) -> bool {
 
 /// Resolves and canonicalizes the workspace root directory.
 pub fn resolve_workspace_root() -> Result<std::path::PathBuf, String> {
-    if let Ok(root_str) = std::env::var("GESTALT_WORKSPACE_ROOT") {
-        let p = std::path::PathBuf::from(&root_str);
-        if !p.exists() {
-            return Err(format!(
-                "GESTALT_WORKSPACE_ROOT '{}' does not exist",
-                root_str
-            ));
-        }
-        std::fs::canonicalize(&p)
-            .map_err(|e| format!("Invalid GESTALT_WORKSPACE_ROOT '{}': {}", root_str, e))
-    } else {
-        std::env::current_dir()
-            .and_then(std::fs::canonicalize)
-            .map_err(|e| format!("Failed to resolve current directory: {}", e))
-    }
+    crate::tools::workspace::resolve_workspace_root()
 }
 
 /// Resolves working directory and verifies workspace root confinement.

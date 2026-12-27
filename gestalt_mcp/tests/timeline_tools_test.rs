@@ -1,13 +1,49 @@
+#![allow(unsafe_code)]
+#![allow(clippy::await_holding_lock)]
+
 use gestalt_mcp::tools::timeline_tools::{GestaltHealthHandler, GestaltTimelineQueryHandler};
 use gestalt_state::StateDb;
 use mcp_protocol_sdk::core::tool::ToolHandler;
 use serde_json::json;
 use std::collections::HashMap;
+use std::sync::Mutex;
 use tempfile::tempdir;
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct EnvRestoreGuard {
+    key: &'static str,
+    previous: Option<String>,
+}
+
+impl EnvRestoreGuard {
+    fn set(key: &'static str, value: &str) -> Self {
+        let previous = std::env::var(key).ok();
+        // SAFETY: callers hold ENV_LOCK before mutating process environment variables.
+        unsafe {
+            std::env::set_var(key, value);
+        }
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvRestoreGuard {
+    fn drop(&mut self) {
+        // SAFETY: callers still hold ENV_LOCK while restoring process environment variables.
+        unsafe {
+            match &self.previous {
+                Some(val) => std::env::set_var(self.key, val),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+}
 
 #[tokio::test]
 async fn test_timeline_query_handler() {
+    let _guard = ENV_LOCK.lock().unwrap();
     let dir = tempdir().unwrap();
+    let _ws_env = EnvRestoreGuard::set("GESTALT_WORKSPACE_ROOT", dir.path().to_str().unwrap());
     let db_path = dir.path().join("state.db");
 
     // Create db and populate an event
