@@ -5,8 +5,8 @@
 //! know whether a provider can actually run, so this module probes each one in
 //! three layers:
 //!
-//! 1. **Binary presence** — resolved through `which` (with a direct `PATH`
-//!    scan as fallback for minimal containers).
+//! 1. **Binary presence** — resolved directly across `PATH` (with `PATHEXT`
+//!    expansion on Windows) via [`gestalt_core::binary`].
 //! 2. **CLI responsiveness** — a short version command run through
 //!    [`tokio::process::Command`], bounded by the provider budget.
 //! 3. **API connectivity** — a TCP reachability probe against the provider's
@@ -20,7 +20,11 @@
 //! All probes are concurrent and bounded by [`DEFAULT_TIMEOUT`]: a slow or
 //! hung CLI degrades its own provider, never the whole report.
 
+use gestalt_core::binary::{
+    resolve_binary_env, resolve_binary_in_dirs, BinaryNotFoundError, PlatformMode,
+};
 use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
@@ -32,9 +36,6 @@ pub const DEFAULT_TTL: Duration = Duration::from_secs(30);
 
 /// Hard budget for a single provider probe (all layers included).
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Budget for resolving the binary in `PATH`.
-const LOCATE_BUDGET: Duration = Duration::from_secs(2);
 
 /// Budget for the version command.
 const VERSION_BUDGET: Duration = Duration::from_secs(3);
@@ -272,17 +273,20 @@ pub async fn check_provider(spec: &ProviderSpec, budget: Duration) -> HealthChec
 async fn check_provider_inner(spec: &ProviderSpec, budget: Duration) -> HealthCheck {
     let started = Instant::now();
 
-    let Some(path) = locate_binary(spec.binary, budget.min(LOCATE_BUDGET)).await else {
-        return HealthCheck {
-            provider: spec.name.to_string(),
-            status: HealthStatus::Unhealthy,
-            binary: spec.binary.to_string(),
-            path: None,
-            version: None,
-            api_reachable: None,
-            latency_ms: elapsed_ms(started),
-            message: Some(format!("CLI `{}` not found in PATH", spec.binary)),
-        };
+    let path = match resolve_binary_env(spec.binary, false) {
+        Ok(path) => path,
+        Err(err) => {
+            return HealthCheck {
+                provider: spec.name.to_string(),
+                status: HealthStatus::Unhealthy,
+                binary: spec.binary.to_string(),
+                path: None,
+                version: None,
+                api_reachable: None,
+                latency_ms: elapsed_ms(started),
+                message: Some(err.to_string()),
+            };
+        },
     };
 
     let mut status = HealthStatus::Healthy;
@@ -347,40 +351,23 @@ pub async fn check_all(specs: &[ProviderSpec], budget: Duration) -> Vec<HealthCh
         .collect()
 }
 
-/// Resolve a binary to an absolute path.
-///
-/// Uses `which` (the requirement's `which`/`command -v` check) and falls back
-/// to scanning `PATH` when the utility is unavailable, as in minimal images.
-pub async fn locate_binary(binary: &str, budget: Duration) -> Option<PathBuf> {
-    if let Ok(Ok(output)) = tokio::time::timeout(
-        budget,
-        Command::new("which")
-            .arg(binary)
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    {
-        if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            if let Some(line) = stdout.lines().map(str::trim).find(|l| !l.is_empty()) {
-                let path = PathBuf::from(line);
-                if path.is_file() {
-                    return Some(path);
-                }
-            }
-        }
-    }
-
+/// Resolve a binary to a path using `PATH` (and `PATHEXT` on Windows).
+pub async fn locate_binary(binary: &str, _budget: Duration) -> Option<PathBuf> {
     scan_path(binary)
 }
 
-/// Direct `PATH` scan used when `which` is missing or points nowhere.
+/// Direct `PATH` / `PATHEXT` lookup via the shared stdlib resolver.
 fn scan_path(binary: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    std::env::split_paths(&path_var)
-        .map(|dir| dir.join(binary))
-        .find(|candidate| candidate.is_file())
+    resolve_binary_env(binary, false).ok()
+}
+
+fn scan_path_with(
+    binary: &str,
+    dirs: &[PathBuf],
+    pathext: Option<&OsStr>,
+    platform: PlatformMode,
+) -> Result<PathBuf, BinaryNotFoundError> {
+    resolve_binary_in_dirs(binary, dirs, pathext, platform, false)
 }
 
 /// Run the CLI version command and summarize its output.
@@ -482,7 +469,7 @@ struct CachedReport {
 /// TTL cache in front of the provider probes.
 ///
 /// The mutex is held across the sweep so concurrent callers trigger a single
-/// round of checks (no thundering herd of `which`/version processes).
+/// round of checks (no thundering herd of version probe processes).
 pub struct HealthCache {
     specs: Vec<ProviderSpec>,
     ttl: Duration,
@@ -843,5 +830,29 @@ mod tests {
         // A missing CLI must degrade the aggregate report.
         assert_eq!(report.status, HealthStatus::Unhealthy);
         assert!(report.provider("second").is_some());
+    }
+
+    #[test]
+    fn scan_path_with_windows_pathext_and_actionable_error() {
+        let dir = std::env::temp_dir().join(format!("gestalt-health-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cmd, exe) = (dir.join("claude.cmd"), dir.join("claude.exe"));
+        std::fs::write(&cmd, b"").unwrap();
+        std::fs::write(&exe, b"").unwrap();
+        let dirs = vec![dir.clone()];
+        assert_eq!(
+            scan_path_with("claude", &dirs, None, PlatformMode::Windows),
+            Ok(exe)
+        );
+        let pe = Some(OsStr::new(".CMD;.EXE"));
+        assert_eq!(
+            scan_path_with("claude", &dirs, pe, PlatformMode::Windows),
+            Ok(cmd)
+        );
+        let err = scan_path_with("missing", &dirs, None, PlatformMode::Windows)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not found in PATH") && err.contains("PATHEXT"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
