@@ -163,8 +163,53 @@ pub const STRIPPED_ENV_VARS: &[&str] = &[
     "GIT_COMMON_DIR",
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_TEMPLATE_DIR",
+    "GIT_EXEC_PATH",
+    "GIT_PROXY_COMMAND",
+    "GIT_DIFF_OPTS",
     "RIPGREP_CONFIG_PATH",
 ];
+
+/// Defensive `-c` overrides prepended when spawning `git` so pre-existing
+/// repository configuration (e.g. `core.fsmonitor`, `core.hooksPath`,
+/// `core.pager`) cannot execute external helpers during allowlisted calls.
+pub const GIT_SAFE_CONFIG_ARGS: &[&str] = &[
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.pager=cat",
+];
+
+/// Strips helper-program and git-config override environment variables
+/// (including dynamic `GIT_CONFIG_*` entries such as `GIT_CONFIG_KEY_0`)
+/// from a child process command.
+pub fn harden_command_env(cmd: &mut tokio::process::Command) {
+    for var in STRIPPED_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    for (key, _) in std::env::vars() {
+        if key.starts_with("GIT_CONFIG_") {
+            cmd.env_remove(&key);
+        }
+    }
+}
+
+/// Prepends [`GIT_SAFE_CONFIG_ARGS`] to a `git` command invocation unless the
+/// caller is only querying `git --version`.
+pub fn apply_git_hardening_args(cmd: &mut tokio::process::Command, args: &[String]) {
+    if args.len() == 1 && args[0] == "--version" {
+        return;
+    }
+    cmd.args(GIT_SAFE_CONFIG_ARGS);
+}
 
 /// Lexically normalize a path: drop `.` components and resolve `..` against
 /// preceding components without touching the filesystem.
@@ -341,46 +386,654 @@ fn tokens_before_separator(args: &[String]) -> &[String] {
     }
 }
 
+#[derive(Clone, Copy)]
+struct GitSubcommandSpec {
+    /// Exact boolean flags (e.g. `--short`, `--oneline`).
+    bool_flags: &'static [&'static str],
+    /// Long flags that require a value (`--flag value` or `--flag=value`).
+    value_flags: &'static [&'static str],
+    /// Long flags that work bare (`--flag`) or with `=value` (`--flag=value`).
+    optional_value_flags: &'static [&'static str],
+    /// Allowed single-character boolean flags (also allowed in clusters like `-sb`).
+    short_bool_chars: &'static [char],
+    /// Allowed single-character value-taking flags (`-n 5` or `-n5`).
+    short_value_chars: &'static [char],
+    /// Whether numeric count shorthands like `-5` or `-20` are permitted.
+    allow_numeric_count: bool,
+    /// Whether positional arguments (and `-- <operands>`) are permitted.
+    allow_positional: bool,
+    /// For `branch`/`tag`, positional arguments are only allowed when `-l`/`--list` is set.
+    positional_requires_list_flag: bool,
+}
+
+fn git_subcommand_spec(subcommand: &str) -> Option<GitSubcommandSpec> {
+    match subcommand {
+        "status" => Some(GitSubcommandSpec {
+            bool_flags: &[
+                "--short",
+                "--branch",
+                "--show-stash",
+                "--long",
+                "--verbose",
+                "--ignored",
+                "--no-renames",
+                "--find-renames",
+                "--ahead-behind",
+                "--no-ahead-behind",
+                "--renames",
+                "--no-lock-index",
+                "-z",
+            ],
+            value_flags: &["--ignore-submodules", "--column"],
+            optional_value_flags: &["--porcelain", "--untracked-files", "--ignored", "--column"],
+            short_bool_chars: &['s', 'b', 'v', 'z'],
+            short_value_chars: &['u'],
+            allow_numeric_count: false,
+            allow_positional: true,
+            positional_requires_list_flag: false,
+        }),
+        "diff" => Some(GitSubcommandSpec {
+            bool_flags: &[
+                "--cached",
+                "--staged",
+                "--stat",
+                "--numstat",
+                "--shortstat",
+                "--summary",
+                "--name-only",
+                "--name-status",
+                "--patch",
+                "--no-patch",
+                "--raw",
+                "--compact-summary",
+                "--check",
+                "--quiet",
+                "--exit-code",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--color-words",
+                "--ignore-space-at-eol",
+                "--ignore-space-change",
+                "--ignore-all-space",
+                "--ignore-blank-lines",
+                "--ignore-cr-at-eol",
+                "--patience",
+                "--minimal",
+                "--histogram",
+                "--function-context",
+                "--no-prefix",
+                "--full-index",
+                "--binary",
+                "--no-renames",
+                "--find-renames",
+                "--find-copies",
+                "--break-rewrites",
+                "--irreversible-delete",
+                "--reverse",
+                "--merge-base",
+                "--ours",
+                "--theirs",
+                "--base",
+                "-z",
+            ],
+            value_flags: &[
+                "--diff-filter",
+                "--diff-algorithm",
+                "--unified",
+                "--inter-hunk-context",
+                "--src-prefix",
+                "--dst-prefix",
+                "--submodule",
+                "--relative",
+                "--ignore-submodules",
+                "--word-diff",
+                "--word-diff-regex",
+                "--color",
+                "--color-moved",
+                "--abbrev",
+                "-S",
+                "-G",
+            ],
+            optional_value_flags: &[
+                "--stat",
+                "--color",
+                "--color-words",
+                "--color-moved",
+                "--word-diff",
+                "--abbrev",
+                "--unified",
+                "--find-renames",
+                "--find-copies",
+                "--relative",
+                "--ignore-submodules",
+                "--submodule",
+            ],
+            short_bool_chars: &['p', 's', 'b', 'w', 'W', 'q', 'R', 'z', 'M', 'C', 'B'],
+            short_value_chars: &['U', 'S', 'G', 'l', 'O'],
+            allow_numeric_count: false,
+            allow_positional: true,
+            positional_requires_list_flag: false,
+        }),
+        "log" => Some(GitSubcommandSpec {
+            bool_flags: &[
+                "--oneline",
+                "--stat",
+                "--numstat",
+                "--shortstat",
+                "--summary",
+                "--name-only",
+                "--name-status",
+                "--patch",
+                "--no-patch",
+                "--raw",
+                "--graph",
+                "--decorate",
+                "--no-decorate",
+                "--all",
+                "--branches",
+                "--tags",
+                "--remotes",
+                "--first-parent",
+                "--merges",
+                "--no-merges",
+                "--reverse",
+                "--follow",
+                "--full-diff",
+                "--full-history",
+                "--simplify-by-decoration",
+                "--ancestry-path",
+                "--left-right",
+                "--left-only",
+                "--right-only",
+                "--cherry-pick",
+                "--cherry-mark",
+                "--cherry",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--abbrev-commit",
+                "--no-abbrev-commit",
+                "--parents",
+                "--children",
+                "--source",
+                "--notes",
+                "--no-notes",
+                "--regexp-ignore-case",
+                "--fixed-strings",
+                "--extended-regexp",
+                "--all-match",
+                "--invert-grep",
+                "--walk-reflogs",
+                "--no-walk",
+                "-z",
+            ],
+            value_flags: &[
+                "--max-count",
+                "--skip",
+                "--since",
+                "--after",
+                "--until",
+                "--before",
+                "--author",
+                "--committer",
+                "--grep",
+                "--format",
+                "--pretty",
+                "--date",
+                "--decorate",
+                "--color",
+                "--abbrev",
+                "--diff-filter",
+                "--unified",
+                "--branches",
+                "--tags",
+                "--remotes",
+                "-S",
+                "-G",
+                "-L",
+            ],
+            optional_value_flags: &[
+                "--stat",
+                "--decorate",
+                "--pretty",
+                "--format",
+                "--color",
+                "--abbrev",
+                "--unified",
+                "--branches",
+                "--tags",
+                "--remotes",
+            ],
+            short_bool_chars: &['p', 's', 'g', 'i', 'F', 'E', 'm', 'c', 'z'],
+            short_value_chars: &['n', 'U', 'S', 'G', 'L'],
+            allow_numeric_count: true,
+            allow_positional: true,
+            positional_requires_list_flag: false,
+        }),
+        "show" => Some(GitSubcommandSpec {
+            bool_flags: &[
+                "--oneline",
+                "--stat",
+                "--numstat",
+                "--shortstat",
+                "--summary",
+                "--name-only",
+                "--name-status",
+                "--patch",
+                "--no-patch",
+                "--raw",
+                "--quiet",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--abbrev-commit",
+                "--no-abbrev-commit",
+                "--ignore-space-at-eol",
+                "--ignore-space-change",
+                "--ignore-all-space",
+                "--ignore-blank-lines",
+                "--first-parent",
+                "-z",
+            ],
+            value_flags: &[
+                "--format",
+                "--pretty",
+                "--date",
+                "--color",
+                "--abbrev",
+                "--unified",
+                "--diff-filter",
+            ],
+            optional_value_flags: &[
+                "--stat",
+                "--pretty",
+                "--format",
+                "--color",
+                "--abbrev",
+                "--unified",
+            ],
+            short_bool_chars: &['p', 's', 'q', 'b', 'w', 'm', 'c', 'z'],
+            short_value_chars: &['U'],
+            allow_numeric_count: true,
+            allow_positional: true,
+            positional_requires_list_flag: false,
+        }),
+        "branch" => Some(GitSubcommandSpec {
+            bool_flags: &[
+                "--list",
+                "--all",
+                "--remotes",
+                "--verbose",
+                "--show-current",
+                "--merged",
+                "--no-merged",
+                "--no-color",
+                "--no-abbrev",
+                "--no-column",
+                "--quiet",
+                "--ignore-case",
+            ],
+            value_flags: &[
+                "--contains",
+                "--no-contains",
+                "--points-at",
+                "--sort",
+                "--format",
+                "--color",
+                "--abbrev",
+                "--column",
+            ],
+            optional_value_flags: &["--color", "--abbrev", "--column", "--merged", "--no-merged"],
+            short_bool_chars: &['l', 'a', 'r', 'v', 'q', 'i'],
+            short_value_chars: &[],
+            allow_numeric_count: false,
+            allow_positional: true,
+            positional_requires_list_flag: true,
+        }),
+        "rev-parse" => Some(GitSubcommandSpec {
+            bool_flags: &[
+                "--abbrev-ref",
+                "--verify",
+                "--short",
+                "--show-toplevel",
+                "--show-prefix",
+                "--show-cdup",
+                "--show-superproject-working-tree",
+                "--git-dir",
+                "--git-common-dir",
+                "--absolute-git-dir",
+                "--is-inside-work-tree",
+                "--is-inside-git-dir",
+                "--is-bare-repository",
+                "--is-shallow-repository",
+                "--symbolic",
+                "--symbolic-full-name",
+                "--all",
+                "--branches",
+                "--tags",
+                "--remotes",
+                "--quiet",
+                "--revs-only",
+                "--no-revs",
+                "--flags",
+                "--no-flags",
+                "--sq",
+            ],
+            value_flags: &[
+                "--abbrev-ref",
+                "--short",
+                "--branches",
+                "--tags",
+                "--remotes",
+            ],
+            optional_value_flags: &[
+                "--abbrev-ref",
+                "--short",
+                "--branches",
+                "--tags",
+                "--remotes",
+            ],
+            short_bool_chars: &['q'],
+            short_value_chars: &[],
+            allow_numeric_count: false,
+            allow_positional: true,
+            positional_requires_list_flag: false,
+        }),
+        "rev-list" => Some(GitSubcommandSpec {
+            bool_flags: &[
+                "--count",
+                "--oneline",
+                "--first-parent",
+                "--ancestry-path",
+                "--merges",
+                "--no-merges",
+                "--reverse",
+                "--all",
+                "--branches",
+                "--tags",
+                "--remotes",
+                "--left-right",
+                "--left-only",
+                "--right-only",
+                "--cherry-pick",
+                "--cherry-mark",
+                "--cherry",
+                "--parents",
+                "--children",
+                "--abbrev-commit",
+                "--objects",
+                "--quiet",
+            ],
+            value_flags: &[
+                "--max-count",
+                "--skip",
+                "--since",
+                "--after",
+                "--until",
+                "--before",
+                "--author",
+                "--committer",
+                "--grep",
+                "--format",
+                "--pretty",
+                "--abbrev",
+            ],
+            optional_value_flags: &["--pretty", "--format", "--abbrev"],
+            short_bool_chars: &['q'],
+            short_value_chars: &['n'],
+            allow_numeric_count: true,
+            allow_positional: true,
+            positional_requires_list_flag: false,
+        }),
+        "tag" => Some(GitSubcommandSpec {
+            bool_flags: &[
+                "--list",
+                "--no-color",
+                "--ignore-case",
+                "--merged",
+                "--no-merged",
+            ],
+            value_flags: &[
+                "--sort",
+                "--contains",
+                "--no-contains",
+                "--points-at",
+                "--format",
+                "--color",
+            ],
+            optional_value_flags: &["--color", "--merged", "--no-merged"],
+            short_bool_chars: &['l', 'i'],
+            short_value_chars: &['n'],
+            allow_numeric_count: false,
+            allow_positional: true,
+            positional_requires_list_flag: true,
+        }),
+        "ls-files" => Some(GitSubcommandSpec {
+            bool_flags: &[
+                "--cached",
+                "--deleted",
+                "--modified",
+                "--others",
+                "--ignored",
+                "--stage",
+                "--unmerged",
+                "--killed",
+                "--exclude-standard",
+                "--full-name",
+                "--error-unmatch",
+                "--directory",
+                "--no-empty-directory",
+                "--eol",
+                "-z",
+            ],
+            value_flags: &["--exclude", "--format"],
+            optional_value_flags: &[],
+            short_bool_chars: &['c', 'd', 'm', 'o', 'i', 's', 'u', 'k', 'z', 't', 'v'],
+            short_value_chars: &['x'],
+            allow_numeric_count: false,
+            allow_positional: true,
+            positional_requires_list_flag: false,
+        }),
+        "ls-tree" => Some(GitSubcommandSpec {
+            bool_flags: &[
+                "--long",
+                "--name-only",
+                "--name-status",
+                "--full-name",
+                "--full-tree",
+                "--object-only",
+                "-z",
+            ],
+            value_flags: &["--abbrev", "--format"],
+            optional_value_flags: &["--abbrev"],
+            short_bool_chars: &['d', 'r', 't', 'l', 'z'],
+            short_value_chars: &[],
+            allow_numeric_count: false,
+            allow_positional: true,
+            positional_requires_list_flag: false,
+        }),
+        "blame" => Some(GitSubcommandSpec {
+            bool_flags: &[
+                "--show-number",
+                "--show-email",
+                "--show-name",
+                "--porcelain",
+                "--line-porcelain",
+                "--incremental",
+                "--color-lines",
+                "--color-by-age",
+                "--first-parent",
+                "--reverse",
+                "--root",
+                "--show-stats",
+            ],
+            value_flags: &["--date", "--since", "--abbrev", "-L"],
+            optional_value_flags: &["--abbrev"],
+            short_bool_chars: &['n', 'e', 's', 'w', 'M', 'C', 'l', 't', 'f', 'b'],
+            short_value_chars: &['L'],
+            allow_numeric_count: false,
+            allow_positional: true,
+            positional_requires_list_flag: false,
+        }),
+        "shortlog" => Some(GitSubcommandSpec {
+            bool_flags: &[
+                "--numbered",
+                "--summary",
+                "--email",
+                "--committer",
+                "--all",
+                "--branches",
+                "--tags",
+                "--no-merges",
+                "--merges",
+            ],
+            value_flags: &[
+                "--since", "--after", "--until", "--before", "--format", "--group",
+            ],
+            optional_value_flags: &["--format"],
+            short_bool_chars: &['n', 's', 'e', 'c'],
+            short_value_chars: &[],
+            allow_numeric_count: true,
+            allow_positional: true,
+            positional_requires_list_flag: false,
+        }),
+        "describe" => Some(GitSubcommandSpec {
+            bool_flags: &[
+                "--tags",
+                "--all",
+                "--long",
+                "--always",
+                "--dirty",
+                "--broken",
+                "--exact-match",
+                "--first-parent",
+                "--contains",
+                "--debug",
+            ],
+            value_flags: &["--abbrev", "--match", "--exclude", "--candidates"],
+            optional_value_flags: &["--abbrev", "--dirty", "--broken"],
+            short_bool_chars: &[],
+            short_value_chars: &[],
+            allow_numeric_count: false,
+            allow_positional: true,
+            positional_requires_list_flag: false,
+        }),
+        "merge-base" => Some(GitSubcommandSpec {
+            bool_flags: &[
+                "--all",
+                "--octopus",
+                "--is-ancestor",
+                "--independent",
+                "--fork-point",
+            ],
+            value_flags: &[],
+            optional_value_flags: &[],
+            short_bool_chars: &['a'],
+            short_value_chars: &[],
+            allow_numeric_count: false,
+            allow_positional: true,
+            positional_requires_list_flag: false,
+        }),
+        "cat-file" => Some(GitSubcommandSpec {
+            bool_flags: &["--batch-check", "--allow-unknown-type"],
+            value_flags: &[],
+            optional_value_flags: &["--batch-check"],
+            short_bool_chars: &['t', 's', 'e', 'p'],
+            short_value_chars: &[],
+            allow_numeric_count: false,
+            allow_positional: true,
+            positional_requires_list_flag: false,
+        }),
+        "show-ref" => Some(GitSubcommandSpec {
+            bool_flags: &[
+                "--heads",
+                "--tags",
+                "--dereference",
+                "--hash",
+                "--verify",
+                "--quiet",
+                "--exists",
+                "--head",
+            ],
+            value_flags: &["--abbrev", "--exclude-existing"],
+            optional_value_flags: &["--hash", "--abbrev", "--exclude-existing"],
+            short_bool_chars: &['d', 's', 'q'],
+            short_value_chars: &[],
+            allow_numeric_count: false,
+            allow_positional: true,
+            positional_requires_list_flag: false,
+        }),
+        "grep" => Some(GitSubcommandSpec {
+            bool_flags: &[
+                "--line-number",
+                "--column",
+                "--ignore-case",
+                "--invert-match",
+                "--word-regexp",
+                "--fixed-strings",
+                "--extended-regexp",
+                "--basic-regexp",
+                "--count",
+                "--files-with-matches",
+                "--name-only",
+                "--files-without-match",
+                "--quiet",
+                "--and",
+                "--or",
+                "--not",
+                "--all-match",
+                "--heading",
+                "--break",
+                "--show-function",
+                "--function-context",
+                "--cached",
+                "--untracked",
+                "--no-color",
+                "--full-name",
+                "-z",
+            ],
+            value_flags: &[
+                "--before-context",
+                "--after-context",
+                "--context",
+                "--max-depth",
+                "--max-count",
+                "--color",
+                "-e",
+            ],
+            optional_value_flags: &["--color"],
+            short_bool_chars: &[
+                'n', 'i', 'v', 'w', 'F', 'E', 'G', 'c', 'l', 'L', 'h', 'H', 'q', 'I', 'p', 'W', 'z',
+            ],
+            short_value_chars: &['A', 'B', 'C', 'e', 'm'],
+            allow_numeric_count: false,
+            allow_positional: true,
+            positional_requires_list_flag: false,
+        }),
+        "version" => Some(GitSubcommandSpec {
+            bool_flags: &["--build-options"],
+            value_flags: &[],
+            optional_value_flags: &[],
+            short_bool_chars: &[],
+            short_value_chars: &[],
+            allow_numeric_count: false,
+            allow_positional: false,
+            positional_requires_list_flag: false,
+        }),
+        _ => None,
+    }
+}
+
+/// Validates `git` arguments using a strict allowlist of safe global flags,
+/// safe read-only subcommands, and per-subcommand flags.
+///
+/// Inspects every token in `args` (both before and after `--`) without early
+/// separator truncation.
 pub fn validate_git_args(args: &[String], workspace: &Path) -> anyhow::Result<()> {
-    let tokens = tokens_before_separator(args);
-    for arg in tokens {
-        if arg == "-c" || (arg.starts_with("-c") && arg.len() > 2) {
-            anyhow::bail!(
-                "git '{}' is not allowed: -c injects configuration (e.g. core.sshCommand)",
-                arg
-            );
-        }
-        if arg == "--config-env" || arg.starts_with("--config-env=") {
-            anyhow::bail!(
-                "git '{}' is not allowed: --config-env injects configuration from the environment",
-                arg
-            );
-        }
-        if arg == "--config" || arg.starts_with("--config=") {
-            anyhow::bail!(
-                "git '{}' is not allowed: --config injects configuration (clone/init)",
-                arg
-            );
-        }
-        if arg == "--exec-path" || arg.starts_with("--exec-path=") {
-            anyhow::bail!(
-                "git '{}' is not allowed: --exec-path redirects git helper programs",
-                arg
-            );
-        }
-        if arg == "--upload-pack"
-            || arg.starts_with("--upload-pack=")
-            || arg == "--receive-pack"
-            || arg.starts_with("--receive-pack=")
-            || arg == "--template"
-            || arg.starts_with("--template=")
-        {
-            anyhow::bail!(
-                "git '{}' is not allowed: it selects an external helper program or template directory",
-                arg
-            );
-        }
-        if arg.starts_with("ext::") {
+    // Reject `ext::` transport anywhere in args (both before and after `--`).
+    for arg in args {
+        if arg.to_ascii_lowercase().contains("ext::") {
             anyhow::bail!(
                 "git '{}' is not allowed: the ext:: transport executes an external command",
                 arg
@@ -388,21 +1041,65 @@ pub fn validate_git_args(args: &[String], workspace: &Path) -> anyhow::Result<()
         }
     }
 
-    // Parse global options to find the subcommand; `-C <dir>` must stay
-    // inside the workspace. Value-taking globals are skipped (the generic
-    // argument-path check still validates their values).
+    // Phase 1: Parse global options (strict allowlist) up to the subcommand.
     let mut idx = 0;
     let mut subcommand: Option<&str> = None;
-    while idx < tokens.len() {
-        let tok = &tokens[idx];
+    let mut saw_version = false;
+
+    while idx < args.len() {
+        let tok = &args[idx];
+
+        if tok == "--" {
+            anyhow::bail!("git '--' is not allowed before an allowlisted subcommand");
+        }
+
+        // Tailored rejections for high-risk global flags before generic allowlist rejection.
+        if tok == "-c" || (tok.starts_with("-c") && !tok.starts_with("--") && tok.len() > 2) {
+            anyhow::bail!(
+                "git '{}' is not allowed: -c injects configuration (e.g. core.sshCommand)",
+                tok
+            );
+        }
+        if tok == "--config-env" || tok.starts_with("--config-env=") {
+            anyhow::bail!(
+                "git '{}' is not allowed: --config-env injects configuration from the environment",
+                tok
+            );
+        }
+        if tok == "--config" || tok.starts_with("--config=") {
+            anyhow::bail!(
+                "git '{}' is not allowed: --config injects configuration",
+                tok
+            );
+        }
+        if tok == "--exec-path" || tok.starts_with("--exec-path=") {
+            anyhow::bail!(
+                "git '{}' is not allowed: --exec-path redirects git helper programs",
+                tok
+            );
+        }
+        if tok == "--upload-pack"
+            || tok.starts_with("--upload-pack=")
+            || tok == "--receive-pack"
+            || tok.starts_with("--receive-pack=")
+            || tok == "--template"
+            || tok.starts_with("--template=")
+        {
+            anyhow::bail!(
+                "git '{}' is not allowed: it selects an external helper program or template directory",
+                tok
+            );
+        }
+
+        // Allowed global options:
         if tok == "-C" {
-            match tokens.get(idx + 1) {
-                Some(dir) => {
+            match args.get(idx + 1) {
+                Some(dir) if dir != "--" => {
                     validate_path_candidate(dir, workspace).map_err(|e| {
                         anyhow::anyhow!("git -C '{}' resolves outside the workspace: {}", dir, e)
                     })?;
                 },
-                None => anyhow::bail!("git -C requires a directory argument"),
+                _ => anyhow::bail!("git -C requires a directory argument"),
             }
             idx += 2;
             continue;
@@ -416,48 +1113,209 @@ pub fn validate_git_args(args: &[String], workspace: &Path) -> anyhow::Result<()
         }
         if matches!(
             tok.as_str(),
-            "--git-dir" | "--work-tree" | "--super-prefix" | "--namespace"
+            "--no-pager"
+                | "-P"
+                | "--no-optional-locks"
+                | "--literal-pathspecs"
+                | "--glob-pathspecs"
+                | "--noglob-pathspecs"
+                | "--icase-pathspecs"
         ) {
-            idx += 2;
-            continue;
-        }
-        if tok.starts_with('-') {
             idx += 1;
             continue;
         }
+        if tok == "--version" {
+            saw_version = true;
+            idx += 1;
+            continue;
+        }
+
+        if tok.starts_with('-') {
+            anyhow::bail!("git global flag '{}' is not allowed", tok);
+        }
+
         subcommand = Some(tok.as_str());
         idx += 1;
         break;
     }
 
-    if let Some(sub) = subcommand {
-        if sub.starts_with('!') {
+    if saw_version {
+        if subcommand.is_some() || idx < args.len() {
+            anyhow::bail!("git '--version' cannot be combined with additional arguments");
+        }
+        return Ok(());
+    }
+
+    // Phase 2: Enforce strict subcommand allowlist.
+    let sub =
+        subcommand.ok_or_else(|| anyhow::anyhow!("git requires an allowlisted subcommand"))?;
+
+    if sub.starts_with('!') {
+        anyhow::bail!(
+            "git subcommand '{}' is not allowed: '!'-aliases execute shell commands",
+            sub
+        );
+    }
+    if sub == "config" {
+        anyhow::bail!(
+            "git subcommand 'config' is not allowed: config mutations and helper overrides are blocked"
+        );
+    }
+
+    let spec = git_subcommand_spec(sub).ok_or_else(|| {
+        anyhow::anyhow!(
+            "git subcommand '{}' is not allowed: only read-only inspection subcommands are permitted",
+            sub
+        )
+    })?;
+
+    // Phase 3: Enforce per-subcommand flag allowlist, inspecting tokens across `--`.
+    let mut saw_list_flag = false;
+    while idx < args.len() {
+        let tok = &args[idx];
+
+        if tok == "--" {
+            if !spec.allow_positional {
+                anyhow::bail!("git {} does not accept positional operands after '--'", sub);
+            }
+            if spec.positional_requires_list_flag && !saw_list_flag {
+                anyhow::bail!(
+                    "git {} does not allow positional operands without --list/-l",
+                    sub
+                );
+            }
+            // Tokens after `--` are operands (pathspecs), not flags; they were
+            // already checked for `ext::` above and are checked for workspace
+            // confinement by the caller.
+            break;
+        }
+
+        if tok.starts_with('-') && tok != "-" {
+            if tok == "--list" || tok == "-l" {
+                saw_list_flag = true;
+            }
+
+            // Reject well-known command-execution flags explicitly if someone passes them.
+            if tok == "--upload-pack"
+                || tok.starts_with("--upload-pack=")
+                || tok == "--receive-pack"
+                || tok.starts_with("--receive-pack=")
+                || tok == "--template"
+                || tok.starts_with("--template=")
+                || tok == "--config"
+                || tok.starts_with("--config=")
+                || tok == "--config-env"
+                || tok.starts_with("--config-env=")
+                || tok == "--exec-path"
+                || tok.starts_with("--exec-path=")
+            {
+                anyhow::bail!(
+                    "git '{}' is not allowed: it selects an external helper program or injects configuration",
+                    tok
+                );
+            }
+
+            // Long flags: `--flag` or `--flag=value`.
+            if tok.starts_with("--") {
+                if let Some((flag_name, _val)) = tok.split_once('=') {
+                    if spec.value_flags.contains(&flag_name)
+                        || spec.optional_value_flags.contains(&flag_name)
+                    {
+                        idx += 1;
+                        continue;
+                    }
+                    anyhow::bail!("git {} flag '{}' is not allowed", sub, tok);
+                }
+
+                if spec.bool_flags.contains(&tok.as_str())
+                    || spec.optional_value_flags.contains(&tok.as_str())
+                {
+                    idx += 1;
+                    continue;
+                }
+
+                if spec.value_flags.contains(&tok.as_str()) {
+                    match args.get(idx + 1) {
+                        Some(val) if val != "--" => {
+                            idx += 2;
+                            continue;
+                        },
+                        _ => anyhow::bail!("git {} flag '{}' requires a value", sub, tok),
+                    }
+                }
+
+                anyhow::bail!("git {} flag '{}' is not allowed", sub, tok);
+            }
+
+            // Short flags: `-<digits>` count shorthand (e.g. `-5`).
+            let short = &tok[1..];
+            if spec.allow_numeric_count
+                && !short.is_empty()
+                && short.chars().all(|c| c.is_ascii_digit())
+            {
+                idx += 1;
+                continue;
+            }
+
+            // Exact single-char short flag or attached value (`-n 5` / `-n5`).
+            let mut chars = short.chars();
+            let Some(first) = chars.next() else {
+                anyhow::bail!("git {} flag '{}' is not allowed", sub, tok);
+            };
+            let rest = chars.as_str();
+
+            if rest.is_empty() {
+                if spec.short_bool_chars.contains(&first) {
+                    if first == 'l' {
+                        saw_list_flag = true;
+                    }
+                    idx += 1;
+                    continue;
+                }
+                if spec.short_value_chars.contains(&first) {
+                    match args.get(idx + 1) {
+                        Some(val) if val != "--" => {
+                            idx += 2;
+                            continue;
+                        },
+                        _ => anyhow::bail!("git {} flag '{}' requires a value", sub, tok),
+                    }
+                }
+                anyhow::bail!("git {} flag '{}' is not allowed", sub, tok);
+            }
+
+            // Attached value for a short value flag (e.g. `-n5`, `-U3`, `-uall`).
+            if spec.short_value_chars.contains(&first) {
+                idx += 1;
+                continue;
+            }
+
+            // Combined short boolean flags (e.g. `-sb`, `-av`, `-vv`).
+            if short.chars().all(|c| spec.short_bool_chars.contains(&c)) {
+                if short.contains('l') {
+                    saw_list_flag = true;
+                }
+                idx += 1;
+                continue;
+            }
+
+            anyhow::bail!("git {} flag '{}' is not allowed", sub, tok);
+        }
+
+        // Positional operand before `--`.
+        if !spec.allow_positional {
+            anyhow::bail!("git {} does not accept positional argument '{}'", sub, tok);
+        }
+        if spec.positional_requires_list_flag && !saw_list_flag {
             anyhow::bail!(
-                "git subcommand '{}' is not allowed: '!'-aliases execute shell commands",
-                sub
+                "git {} with positional argument '{}' is not allowed without --list/-l",
+                sub,
+                tok
             );
         }
-        if sub == "config" {
-            for arg in &tokens[idx..] {
-                let lower = arg.to_lowercase();
-                let key = lower.split('=').next().unwrap_or(&lower);
-                if key == "core.sshcommand"
-                    || key == "core.pager"
-                    || key == "core.hookspath"
-                    || key == "credential.helper"
-                    || key == "alias"
-                    || key.starts_with("alias.")
-                    || lower.contains("core.sshcommand")
-                    || lower.contains("core.pager")
-                {
-                    anyhow::bail!(
-                        "git config '{}' is not allowed: it sets a helper program (ssh command, pager, hooks, credential helper or alias)",
-                        arg
-                    );
-                }
-            }
-        }
+        idx += 1;
     }
+
     Ok(())
 }
 
@@ -684,13 +1542,14 @@ impl Tool for ExecuteShellTool {
         let argv = parse_shell_command(command, &workspace)?;
 
         let mut cmd = tokio::process::Command::new(&argv[0]);
-        cmd.args(&argv[1..]).current_dir(&workspace);
-        // GIT_SSH_COMMAND / GIT_EXTERNAL_DIFF / GIT_PAGER (and similar
-        // helper-program variables) must not reach the child: they would
-        // run a program outside the allowlist.
-        for var in STRIPPED_ENV_VARS {
-            cmd.env_remove(var);
+        if argv[0] == "git" {
+            apply_git_hardening_args(&mut cmd, &argv[1..]);
         }
+        cmd.args(&argv[1..]).current_dir(&workspace);
+        // GIT_SSH_COMMAND / GIT_EXTERNAL_DIFF / GIT_PAGER / GIT_CONFIG_*
+        // (and similar helper-program variables) must not reach the child:
+        // they would run a program outside the allowlist.
+        harden_command_env(&mut cmd);
 
         cmd.kill_on_drop(true);
         let output_res = time::timeout(std::time::Duration::from_secs(30), cmd.output())
@@ -977,10 +1836,9 @@ fn validate_git_path(path: &str) -> anyhow::Result<()> {
 
 async fn run_git_in_workspace(args: &[String], workspace: &Path) -> anyhow::Result<Value> {
     let mut cmd = tokio::process::Command::new("git");
+    apply_git_hardening_args(&mut cmd, args);
+    harden_command_env(&mut cmd);
     cmd.args(args).current_dir(workspace);
-    for var in STRIPPED_ENV_VARS {
-        cmd.env_remove(var);
-    }
     cmd.kill_on_drop(true);
     let output = cmd.output().await?;
 
@@ -1249,8 +2107,6 @@ impl Tool for GitPushTool {
         validate_branch_name(branch)?;
 
         let workspace = current_workspace_root()?;
-        let check_args = vec![String::from("push"), remote.to_string(), branch.to_string()];
-        validate_git_args(&check_args, &workspace)?;
 
         run_git_in_workspace(
             &[
@@ -1400,17 +2256,43 @@ mod tests {
             "git config Core.SSHCommand evil",
             "git config core.pager less",
             "git config alias.pwn '!evil'",
+            "git config core.fsmonitor 'touch canary_fsmonitor_marker'",
+            "git config -- core.pager 'echo marker'",
+            "git config user.name tester",
+            "git rebase --exec 'touch pwn' HEAD",
+            "git rebase -x 'touch pwn' HEAD",
+            "git bisect run sh",
+            "git difftool -x evil",
+            "git mergetool",
+            "git submodule foreach 'touch pwn'",
+            "git diff --ext-diff",
+            "git diff --output=out.txt",
+            "git branch new-branch",
+            "git tag v1.0.0",
+            "git --git-dir=.git status",
+            "git --work-tree=. status",
+            "git status -- ext::sh",
         ] {
             assert!(parse(cmd).is_err(), "expected rejection: {}", cmd);
         }
-        // `-C` inside the workspace and ordinary git use stay accepted.
+        // `-C` inside the workspace and ordinary read-only git inspection stay accepted.
         assert_eq!(
             parse("git -C src status").unwrap(),
             vec!["git", "-C", "src", "status"]
         );
         assert!(parse("git -C/workspace/project status").is_ok());
-        assert!(parse("git config user.name tester").is_ok());
+        assert!(parse("git status --short").is_ok());
+        assert!(parse("git diff").is_ok());
+        assert!(parse("git diff HEAD~1 -- src/main.rs").is_ok());
         assert!(parse("git log --oneline -5").is_ok());
+        assert!(parse("git log --oneline -n 5").is_ok());
+        assert!(parse("git show HEAD").is_ok());
+        assert!(parse("git branch").is_ok());
+        assert!(parse("git branch -a").is_ok());
+        assert!(parse("git branch --show-current").is_ok());
+        assert!(parse("git branch --list 'feat/*'").is_ok());
+        assert!(parse("git rev-parse HEAD").is_ok());
+        assert!(parse("git rev-parse --abbrev-ref HEAD").is_ok());
     }
 
     #[test]
