@@ -4,15 +4,85 @@ use std::process::Command;
 
 #[test]
 fn test_help_command() {
-    let output = Command::new("cargo")
-        .args(["run", "-p", "gestalt_cli", "--", "--help"])
+    let bin_path = env!("CARGO_BIN_EXE_gestalt_cli");
+    let output = Command::new(bin_path)
+        .arg("--help")
         .output()
         .expect("Failed to execute command");
 
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("OpenClaw ↔ Gestalt Bridge CLI"));
-    assert!(stdout.contains("repl"));
+    assert!(stdout.contains("Gestalt Zero-MCP CLI"));
+    assert!(!stdout.contains("OpenClaw ↔ Gestalt Bridge CLI"));
+
+    // Active v1.0 commands remain visible with clear thinking vs insights distinction
+    for cmd in ["run", "bus", "thinking", "insights", "doctor", "decide"] {
+        assert!(
+            stdout.contains(&format!("  {cmd}")),
+            "expected '{cmd}' in help output:\n{stdout}"
+        );
+    }
+    assert!(stdout.contains("Xavier memory"));
+    assert!(stdout.contains(".gestalt/pending-insights.json"));
+
+    // Legacy bridge and file utility commands are hidden from top-level help
+    for hidden in [
+        "  serve ",
+        "  tools ",
+        "  exec ",
+        "  task-create ",
+        "  task-list ",
+        "  task-status ",
+        "  analyze ",
+        "  search ",
+        "  git ",
+        "  read ",
+        "  tree ",
+        "  sys-info",
+        "  repl",
+    ] {
+        assert!(
+            !stdout.contains(hidden),
+            "expected legacy command '{hidden}' to be hidden from top-level help:\n{stdout}"
+        );
+    }
+}
+
+#[test]
+fn test_run_help_uses_agents_and_documents_json_flag() {
+    let bin_path = env!("CARGO_BIN_EXE_gestalt_cli");
+    let output = Command::new(bin_path)
+        .args(["run", "--help"])
+        .output()
+        .expect("Failed to execute command");
+
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("--agents \"python agent.py\""));
+    assert!(!stdout.contains("--agent \"python agent.py\""));
+    assert!(stdout.contains("--json"));
+}
+
+#[test]
+fn test_hidden_legacy_command_remains_callable_with_deprecation_warning() {
+    let bin_path = env!("CARGO_BIN_EXE_gestalt_cli");
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("legacy_tasks.json");
+
+    let output = Command::new(bin_path)
+        .args(["task-list", "--db", db_path.to_str().unwrap()])
+        .output()
+        .expect("Failed to execute hidden legacy command");
+
+    assert!(
+        output.status.success(),
+        "hidden legacy command should remain callable; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stdout.contains("Tasks (0):"));
+    assert!(stderr.contains("Deprecated: 'gestalt task-list'"));
 }
 
 #[test]
@@ -60,12 +130,12 @@ fn test_version_flag() {
 fn test_doctor_command() {
     let bin_path = env!("CARGO_BIN_EXE_gestalt_cli");
     let output = Command::new(bin_path)
+        .env("GESTALT_BUS_URL", "http://127.0.0.1:19876")
+        .env("XAVIER_URL", "http://127.0.0.1:19877")
         .arg("doctor")
         .output()
         .expect("Failed to execute command");
 
-    // The doctor command might succeed or fail depending on if services are offline/online.
-    // That's fine, but let's check that the output contains the diagnostic checks we implemented!
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let combined = format!("{}{}", stdout, stderr);
@@ -75,7 +145,127 @@ fn test_doctor_command() {
     assert!(combined.contains("StateDb open"));
     assert!(combined.contains("Agent registry parse"));
     assert!(combined.contains("Bus serve reachability"));
+    assert!(combined.contains("http://127.0.0.1:19876"));
+    assert!(combined.contains("Hint:"));
     assert!(combined.contains("Verdict:"));
+}
+
+#[tokio::test]
+async fn test_decide_and_insights_approve_handle_401_and_bearer_token() {
+    use axum::{
+        http::{HeaderMap, StatusCode},
+        routing::post,
+        Router,
+    };
+
+    let token = "gestalt-cli-integration-test-token-32-chars";
+    let app = Router::new().route(
+        "/api/event",
+        post(move |headers: HeaderMap| async move {
+            let auth = headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok());
+            if auth == Some(&format!("Bearer {token}")) {
+                StatusCode::OK
+            } else {
+                StatusCode::UNAUTHORIZED
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let cli_bin = env!("CARGO_BIN_EXE_gestalt_cli");
+    let bus_url = format!("http://{addr}");
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. `gestalt decide` without token -> fail-open, auth-specific hint (NOT unreachable)
+    let decide_unauth = tokio::process::Command::new(cli_bin)
+        .current_dir(tmp.path())
+        .env_remove("GESTALT_BUS_TOKEN")
+        .env_remove("GESTALT_API_TOKEN")
+        .args([
+            "decide",
+            "--title",
+            "Use bearer auth",
+            "--decision",
+            "Send token header",
+            "--bus-url",
+            &bus_url,
+        ])
+        .output()
+        .await
+        .expect("Failed to execute decide");
+    assert!(decide_unauth.status.success());
+    let stdout = String::from_utf8_lossy(&decide_unauth.stdout);
+    assert!(stdout.contains("authentication failed"));
+    assert!(stdout.contains("HTTP 401"));
+    assert!(stdout.contains("GESTALT_BUS_TOKEN"));
+    assert!(!stdout.contains("unreachable"));
+
+    // 2. `gestalt decide` with valid GESTALT_BUS_TOKEN -> ok
+    let decide_auth = tokio::process::Command::new(cli_bin)
+        .current_dir(tmp.path())
+        .env("GESTALT_BUS_TOKEN", token)
+        .env_remove("GESTALT_API_TOKEN")
+        .args([
+            "decide",
+            "--title",
+            "Use bearer auth",
+            "--decision",
+            "Send token header",
+            "--bus-url",
+            &bus_url,
+        ])
+        .output()
+        .await
+        .expect("Failed to execute decide with token");
+    assert!(decide_auth.status.success());
+    let stdout = String::from_utf8_lossy(&decide_auth.stdout);
+    assert!(stdout.contains("→ bus ok"), "stdout was: {stdout}");
+
+    // 3. `gestalt insights approve` without token -> fail-open, keeps approved locally, auth hint
+    let mut q = gestalt_router::xavier_cognitive::InsightApprovalQueue::default();
+    let id1 = q.enqueue("proj", "pattern", "insight one");
+    let id2 = q.enqueue("proj", "pattern", "insight two");
+    let insights_file = tmp.path().join(".gestalt").join("pending-insights.json");
+    q.save(&insights_file).unwrap();
+
+    let approve_unauth = tokio::process::Command::new(cli_bin)
+        .current_dir(tmp.path())
+        .env_remove("GESTALT_BUS_TOKEN")
+        .env_remove("GESTALT_API_TOKEN")
+        .args(["insights", "approve", &id1, "--bus-url", &bus_url])
+        .output()
+        .await
+        .expect("Failed to execute insights approve");
+    assert!(approve_unauth.status.success());
+    let stdout = String::from_utf8_lossy(&approve_unauth.stdout);
+    assert!(stdout.contains("authentication failed"));
+    assert!(stdout.contains("HTTP 401"));
+    assert!(stdout.contains("kept approved locally"));
+    assert!(!stdout.contains("unreachable"));
+    assert!(!stdout.contains(token));
+
+    // 4. `gestalt insights approve` with valid token -> promoted to bus: ok
+    let approve_auth = tokio::process::Command::new(cli_bin)
+        .current_dir(tmp.path())
+        .env("GESTALT_BUS_TOKEN", token)
+        .env_remove("GESTALT_API_TOKEN")
+        .args(["insights", "approve", &id2, "--bus-url", &bus_url])
+        .output()
+        .await
+        .expect("Failed to execute insights approve with token");
+    assert!(approve_auth.status.success());
+    let stdout = String::from_utf8_lossy(&approve_auth.stdout);
+    assert!(
+        stdout.contains("promoted to bus: ok"),
+        "stdout was: {stdout}"
+    );
 }
 
 #[tokio::test]
