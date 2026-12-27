@@ -372,3 +372,203 @@ async fn batch_without_shadow_store_keeps_legacy_shape_and_no_blocking_sink() {
         json!({"accepted": false, "duplicate": true, "seq": null})
     );
 }
+
+#[tokio::test]
+async fn shadow_batch_uses_at_most_two_write_transactions() {
+    use std::sync::atomic::Ordering;
+
+    let db = Arc::new(StateDb::open(":memory:").unwrap());
+    let store = ShadowStore::new((*db).clone()).unwrap();
+    let app = app_with_store(&db, store.clone());
+
+    let batch_size = 25usize;
+    let events: Vec<BusEvent> = (0..batch_size)
+        .map(|i| {
+            shadow_event(
+                "claude-code",
+                &format!("tx-count-{i}"),
+                &format!("evt-tx-{i}"),
+            )
+        })
+        .collect();
+
+    let writes_before = db.metrics().write_count.load(Ordering::SeqCst);
+    let (status, body) = post_batch(app.clone(), &events).await;
+    let writes_after = db.metrics().write_count.load(Ordering::SeqCst);
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["accepted"], batch_size);
+    assert_eq!(body["deduped"], 0);
+    assert!(
+        writes_after - writes_before <= 2,
+        "expected at most 2 write transactions for {batch_size}-event shadow batch, got {}",
+        writes_after - writes_before
+    );
+    assert_eq!(store.receipt_count().unwrap(), batch_size as i64);
+    for i in 0..batch_size {
+        let delivery = store
+            .get_xavier_delivery(&format!("evt-tx-{i}"))
+            .unwrap()
+            .expect("pending Xavier delivery must be enqueued");
+        assert_eq!(delivery.state, "pending");
+    }
+
+    // Replaying the same batch must perform 0 write transactions.
+    let writes_before_replay = db.metrics().write_count.load(Ordering::SeqCst);
+    let (status, replay) = post_batch(app, &events).await;
+    let writes_after_replay = db.metrics().write_count.load(Ordering::SeqCst);
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(replay["accepted"], 0);
+    assert_eq!(replay["deduped"], batch_size);
+    assert_eq!(writes_after_replay - writes_before_replay, 0);
+    assert_eq!(replay["seqs"], body["seqs"]);
+}
+
+#[tokio::test]
+async fn mixed_shadow_and_legacy_batch_with_intra_batch_duplicates() {
+    use std::sync::atomic::Ordering;
+
+    let db = Arc::new(StateDb::open(":memory:").unwrap());
+    let store = ShadowStore::new((*db).clone()).unwrap();
+
+    // Seed one pre-existing durable receipt.
+    let seed = shadow_event("claude-code", "preexisting seed", "evt-pre");
+    let seed_seq = gestalt_router::event_bus::persist_event(&db, &seed).unwrap();
+    assert!(store
+        .insert_receipt("evt-pre", "claude-code", seed_seq, chrono::Utc::now())
+        .unwrap());
+
+    let app = app_with_store(&db, store.clone());
+    let legacy = BusEvent::new("hermes", "run_finished", "mixed legacy event")
+        .with_ts("2026-08-05T10:00:00Z");
+
+    let events = vec![
+        shadow_event("claude-code", "replayed pre", "evt-pre"),
+        shadow_event("claude-code", "first occurrence", "evt-dup-1"),
+        shadow_event(
+            "claude-code",
+            "second occurrence different summary",
+            "evt-dup-1",
+        ),
+        legacy.clone(),
+        legacy,
+        shadow_event("claude-code", "distinct new shadow", "evt-new-2"),
+    ];
+
+    let writes_before = db.metrics().write_count.load(Ordering::SeqCst);
+    let (status, body) = post_batch(app, &events).await;
+    let writes_after = db.metrics().write_count.load(Ordering::SeqCst);
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["accepted"], 3);
+    assert_eq!(body["deduped"], 3);
+    assert!(
+        writes_after - writes_before <= 2,
+        "expected at most 2 write transactions, got {}",
+        writes_after - writes_before
+    );
+
+    let seqs = body["seqs"].as_array().unwrap();
+    let receipts = body["receipts"].as_array().unwrap();
+    assert_eq!(seqs.len(), 6);
+    assert_eq!(receipts.len(), 6);
+
+    // 0: pre-existing receipt
+    assert_eq!(seqs[0].as_i64(), Some(seed_seq));
+    assert_eq!(
+        receipts[0],
+        json!({"accepted": false, "duplicate": true, "seq": seed_seq})
+    );
+
+    // 1 & 2: first occurrence accepted, intra-batch duplicate reuses its seq
+    let dup1_seq = seqs[1].as_i64().unwrap();
+    assert_eq!(
+        receipts[1],
+        json!({"accepted": true, "duplicate": false, "seq": dup1_seq})
+    );
+    assert_eq!(seqs[2].as_i64(), Some(dup1_seq));
+    assert_eq!(
+        receipts[2],
+        json!({"accepted": false, "duplicate": true, "seq": dup1_seq})
+    );
+
+    // 3 & 4: legacy accepted once, then hash-deduped with seq: null
+    let legacy_seq = seqs[3].as_i64().unwrap();
+    assert_eq!(
+        receipts[3],
+        json!({"accepted": true, "duplicate": false, "seq": legacy_seq})
+    );
+    assert_eq!(seqs[4], Value::Null);
+    assert_eq!(
+        receipts[4],
+        json!({"accepted": false, "duplicate": true, "seq": null})
+    );
+
+    // 5: second distinct shadow event accepted
+    let new2_seq = seqs[5].as_i64().unwrap();
+    assert_eq!(
+        receipts[5],
+        json!({"accepted": true, "duplicate": false, "seq": new2_seq})
+    );
+
+    // Verify DB state: 1 seed + 2 new shadow + 1 legacy = 4 timeline rows.
+    assert_eq!(db.event_count().unwrap(), 4);
+    // Receipts: 1 seed + 2 new shadow = 3.
+    assert_eq!(store.receipt_count().unwrap(), 3);
+    // Pending Xavier deliveries only for the 2 newly accepted shadow events.
+    assert!(store.get_xavier_delivery("evt-dup-1").unwrap().is_some());
+    assert!(store.get_xavier_delivery("evt-new-2").unwrap().is_some());
+    assert!(store.get_xavier_delivery("evt-pre").unwrap().is_none());
+}
+
+#[tokio::test]
+#[ignore = "manual benchmark for 100-event shadow batch ingestion"]
+async fn bench_100_event_shadow_batch() {
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+
+    let iterations = 5usize;
+    let batch_size = 100usize;
+    let mut latencies_ms = Vec::with_capacity(iterations);
+    let mut write_deltas = Vec::with_capacity(iterations);
+
+    for iter in 0..iterations {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("bench_{iter}.db"));
+        let db = Arc::new(StateDb::open(&path).unwrap());
+        let store = ShadowStore::new((*db).clone()).unwrap();
+        let app = app_with_store(&db, store.clone());
+
+        let events: Vec<BusEvent> = (0..batch_size)
+            .map(|i| {
+                shadow_event(
+                    "claude-code",
+                    &format!("bench summary {iter}-{i}"),
+                    &format!("bench-evt-{iter}-{i}"),
+                )
+            })
+            .collect();
+
+        let writes_before = db.metrics().write_count.load(Ordering::SeqCst);
+        let start = Instant::now();
+        let (status, body) = post_batch(app, &events).await;
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let writes_after = db.metrics().write_count.load(Ordering::SeqCst);
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["accepted"], batch_size);
+        assert_eq!(store.receipt_count().unwrap(), batch_size as i64);
+
+        latencies_ms.push(elapsed_ms);
+        write_deltas.push(writes_after - writes_before);
+    }
+
+    latencies_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let avg_ms = latencies_ms.iter().sum::<f64>() / latencies_ms.len() as f64;
+    let median_ms = latencies_ms[latencies_ms.len() / 2];
+    println!(
+        "BENCH_100_SHADOW_BATCH: iterations={} batch_size={} write_tx_per_batch={:?} median_ms={:.3} avg_ms={:.3} all_ms={:?}",
+        iterations, batch_size, write_deltas, median_ms, avg_ms, latencies_ms
+    );
+}

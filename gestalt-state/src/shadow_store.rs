@@ -21,7 +21,7 @@ use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use rusqlite::{OptionalExtension, Row};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::statedb::StateDb;
@@ -45,6 +45,11 @@ pub const SHADOW_CLAIM_LEASE_SECS: i64 = 60;
 
 /// Maximum number of `event_id` bind parameters per SQLite `IN (...)` batch query.
 const XAVIER_DELIVERY_STATE_BATCH_CHUNK_SIZE: usize = 500;
+
+/// Maximum number of `event_id` bind parameters per chunked `IN (...)` query
+/// in [`ShadowStore::get_receipts_batch`], kept well below SQLite's parameter
+/// limit.
+const RECEIPT_LOOKUP_CHUNK_SIZE: usize = 500;
 
 const SOURCE_COLUMNS: &str =
     "source, adapter_version, generation, status, last_probe_at, last_poll_at, last_error, updated_at";
@@ -227,6 +232,26 @@ pub struct ShadowReceipt {
     pub timeline_seq: i64,
     /// Acceptance timestamp (UTC RFC 3339).
     pub accepted_at: String,
+}
+
+/// Input entry for [`ShadowStore::record_receipts_and_enqueue_xavier_batch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchReceiptEntry<'a> {
+    /// Unique shadow event identifier.
+    pub event_id: &'a str,
+    /// Source name recorded on both the receipt and Xavier delivery row.
+    pub source: &'a str,
+    /// Assigned bus timeline sequence.
+    pub timeline_seq: i64,
+}
+
+/// Per-entry outcome of [`ShadowStore::record_receipts_and_enqueue_xavier_batch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BatchReceiptWriteOutcome {
+    /// A new receipt was inserted and its pending Xavier delivery was enqueued.
+    Inserted,
+    /// A receipt for this `event_id` already existed (existing row included when found).
+    AlreadyExists(Option<ShadowReceipt>),
 }
 
 /// Delivery state for forwarding an event to Xavier.
@@ -949,6 +974,121 @@ impl ShadowStore {
         )
         .optional()
         .context("failed to read shadow receipt")
+    }
+
+    /// Fetch existing receipts for a slice of event ids using chunked `IN (...)`
+    /// queries (at most 500 parameters per query).
+    pub fn get_receipts_batch(&self, event_ids: &[&str]) -> Result<HashMap<String, ShadowReceipt>> {
+        if event_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let mut seen = HashSet::with_capacity(event_ids.len());
+        let unique_ids: Vec<&str> = event_ids
+            .iter()
+            .copied()
+            .filter(|id| seen.insert(*id))
+            .collect();
+
+        let conn = self.db.conn()?;
+        let mut results = HashMap::new();
+
+        for chunk in unique_ids.chunks(RECEIPT_LOOKUP_CHUNK_SIZE) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT {RECEIPT_COLUMNS} FROM shadow_receipts WHERE event_id IN ({placeholders})"
+            );
+            let mut stmt = conn
+                .prepare(&sql)
+                .context("failed to prepare batched shadow receipt lookup")?;
+            let rows = stmt
+                .query_map(
+                    rusqlite::params_from_iter(chunk.iter().copied()),
+                    map_receipt,
+                )
+                .context("failed to query shadow receipts batch")?;
+            for row in rows {
+                let receipt = row.context("failed to read shadow receipt row in batch")?;
+                results.insert(receipt.event_id.clone(), receipt);
+            }
+        }
+
+        Ok(results)
+    }
+
+    /// Insert new acceptance receipts and enqueue pending Xavier deliveries for
+    /// all newly inserted receipts inside a single SQLite transaction.
+    ///
+    /// Returns one [`BatchReceiptWriteOutcome`] per entry in the same order as
+    /// `entries`. When `entries` is empty, returns `Ok(Vec::new())` without
+    /// opening a transaction.
+    pub fn record_receipts_and_enqueue_xavier_batch(
+        &self,
+        entries: &[BatchReceiptEntry<'_>],
+        now: DateTime<Utc>,
+    ) -> Result<Vec<BatchReceiptWriteOutcome>> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        for entry in entries {
+            require_non_empty("event_id", entry.event_id)?;
+            require_non_empty("source", entry.source)?;
+        }
+
+        let now_str = format_ts(now);
+        self.db.execute_transaction(|tx| {
+            let mut insert_receipt_stmt = tx
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO shadow_receipts
+                        (event_id, source, timeline_seq, accepted_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )
+                .context("failed to prepare batched shadow receipt insert")?;
+            let mut enqueue_xavier_stmt = tx
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO xavier_deliveries
+                        (event_id, source, state, remote_id, remote_status, attempts,
+                         next_attempt_at, last_error, created_at, updated_at, verified_at)
+                     VALUES (?1, ?2, 'pending', NULL, NULL, 0, ?3, NULL, ?4, ?4, NULL)",
+                )
+                .context("failed to prepare batched Xavier delivery enqueue")?;
+            let mut select_receipt_stmt = tx
+                .prepare_cached(&format!(
+                    "SELECT {RECEIPT_COLUMNS} FROM shadow_receipts WHERE event_id = ?1"
+                ))
+                .context("failed to prepare conflict shadow receipt lookup")?;
+
+            let mut outcomes = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let inserted = insert_receipt_stmt
+                    .execute(rusqlite::params![
+                        entry.event_id,
+                        entry.source,
+                        entry.timeline_seq,
+                        &now_str
+                    ])
+                    .context("failed to insert shadow receipt in batch")?;
+                if inserted > 0 {
+                    enqueue_xavier_stmt
+                        .execute(rusqlite::params![
+                            entry.event_id,
+                            entry.source,
+                            &now_str,
+                            &now_str
+                        ])
+                        .context("failed to enqueue Xavier delivery in batch")?;
+                    outcomes.push(BatchReceiptWriteOutcome::Inserted);
+                } else {
+                    let existing = select_receipt_stmt
+                        .query_row(rusqlite::params![entry.event_id], map_receipt)
+                        .optional()
+                        .context("failed to read conflicting shadow receipt in batch")?;
+                    outcomes.push(BatchReceiptWriteOutcome::AlreadyExists(existing));
+                }
+            }
+            Ok(outcomes)
+        })
     }
 
     /// Total number of receipts.
@@ -2005,5 +2145,177 @@ mod tests {
             }
         }
         assert_eq!(bulk_states.len(), expected_present);
+    }
+
+    #[test]
+    fn get_receipts_batch_empty_and_chunked_across_limit() {
+        use std::sync::atomic::Ordering;
+
+        let temp = TempDb::new("receipts_batch_chunked");
+        let store = temp.store();
+
+        // Empty input returns empty map with no DB error.
+        assert!(store
+            .get_receipts_batch(&[])
+            .expect("empty lookup")
+            .is_empty());
+
+        // Insert 1,150 receipts in one batched write (spans 3 lookup chunks of 500).
+        let total = 1_150usize;
+        let ids: Vec<String> = (0..total).map(|i| format!("chunk-evt-{i}")).collect();
+        let entries: Vec<BatchReceiptEntry<'_>> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| BatchReceiptEntry {
+                event_id: id.as_str(),
+                source: "claude-code",
+                timeline_seq: (i as i64) + 10,
+            })
+            .collect();
+
+        let writes_before = store.db().metrics().write_count.load(Ordering::SeqCst);
+        let outcomes = store
+            .record_receipts_and_enqueue_xavier_batch(&entries, ts(100))
+            .expect("batch write");
+        let writes_after = store.db().metrics().write_count.load(Ordering::SeqCst);
+
+        assert_eq!(writes_after - writes_before, 1);
+        assert_eq!(outcomes.len(), total);
+        assert!(outcomes
+            .iter()
+            .all(|o| *o == BatchReceiptWriteOutcome::Inserted));
+
+        // Build lookup slice with all existing IDs, some duplicates, and missing IDs.
+        let missing: Vec<String> = (0..100).map(|i| format!("missing-evt-{i}")).collect();
+        let mut query_ids: Vec<&str> = Vec::with_capacity(total + 105);
+        query_ids.extend(ids.iter().map(String::as_str));
+        query_ids.extend(ids.iter().take(5).map(String::as_str));
+        query_ids.extend(missing.iter().map(String::as_str));
+
+        let found = store
+            .get_receipts_batch(&query_ids)
+            .expect("chunked receipt lookup");
+        assert_eq!(found.len(), total);
+        for (i, id) in ids.iter().enumerate() {
+            let receipt = found.get(id).expect("receipt present");
+            assert_eq!(receipt.timeline_seq, (i as i64) + 10);
+            assert_eq!(receipt.source, "claude-code");
+        }
+        for id in &missing {
+            assert!(!found.contains_key(id));
+        }
+    }
+
+    #[test]
+    fn record_receipts_and_enqueue_xavier_batch_empty_conflicts_and_validation() {
+        use std::sync::atomic::Ordering;
+
+        let temp = TempDb::new("receipts_batch_conflicts");
+        let store = temp.store();
+
+        // Empty batch does not open a write transaction.
+        let writes_before = store.db().metrics().write_count.load(Ordering::SeqCst);
+        let empty = store
+            .record_receipts_and_enqueue_xavier_batch(&[], ts(10))
+            .expect("empty batch write");
+        let writes_after = store.db().metrics().write_count.load(Ordering::SeqCst);
+        assert!(empty.is_empty());
+        assert_eq!(writes_after - writes_before, 0);
+
+        // Pre-insert one receipt without a Xavier delivery row.
+        assert!(store
+            .insert_receipt("evt-existing", "opencode", 42, ts(5))
+            .expect("seed receipt"));
+
+        let entries = vec![
+            BatchReceiptEntry {
+                event_id: "evt-new-1",
+                source: "claude-code",
+                timeline_seq: 100,
+            },
+            BatchReceiptEntry {
+                event_id: "evt-existing",
+                source: "claude-code",
+                timeline_seq: 101,
+            },
+            BatchReceiptEntry {
+                event_id: "evt-new-2",
+                source: "opencode",
+                timeline_seq: 102,
+            },
+            BatchReceiptEntry {
+                event_id: "evt-new-1",
+                source: "claude-code",
+                timeline_seq: 103,
+            },
+        ];
+
+        let writes_before = store.db().metrics().write_count.load(Ordering::SeqCst);
+        let outcomes = store
+            .record_receipts_and_enqueue_xavier_batch(&entries, ts(20))
+            .expect("batch write with conflicts");
+        let writes_after = store.db().metrics().write_count.load(Ordering::SeqCst);
+
+        assert_eq!(writes_after - writes_before, 1);
+        assert_eq!(outcomes.len(), 4);
+        assert_eq!(outcomes[0], BatchReceiptWriteOutcome::Inserted);
+        match &outcomes[1] {
+            BatchReceiptWriteOutcome::AlreadyExists(Some(existing)) => {
+                assert_eq!(existing.event_id, "evt-existing");
+                assert_eq!(existing.timeline_seq, 42);
+            },
+            other => panic!("expected AlreadyExists(Some(42)), got {other:?}"),
+        }
+        assert_eq!(outcomes[2], BatchReceiptWriteOutcome::Inserted);
+        match &outcomes[3] {
+            BatchReceiptWriteOutcome::AlreadyExists(Some(existing)) => {
+                assert_eq!(existing.event_id, "evt-new-1");
+                assert_eq!(existing.timeline_seq, 100);
+            },
+            other => panic!("expected AlreadyExists(Some(100)), got {other:?}"),
+        }
+
+        // Only newly inserted receipts enqueue pending Xavier deliveries.
+        let d1 = store
+            .get_xavier_delivery("evt-new-1")
+            .expect("d1")
+            .expect("evt-new-1 delivery");
+        assert_eq!(d1.state, "pending");
+        assert_eq!(d1.source, "claude-code");
+        let d2 = store
+            .get_xavier_delivery("evt-new-2")
+            .expect("d2")
+            .expect("evt-new-2 delivery");
+        assert_eq!(d2.state, "pending");
+        assert_eq!(d2.source, "opencode");
+        assert!(store
+            .get_xavier_delivery("evt-existing")
+            .expect("existing delivery")
+            .is_none());
+
+        // Validation rejects empty event_id or source before touching DB.
+        let writes_before = store.db().metrics().write_count.load(Ordering::SeqCst);
+        assert!(store
+            .record_receipts_and_enqueue_xavier_batch(
+                &[BatchReceiptEntry {
+                    event_id: "",
+                    source: "claude-code",
+                    timeline_seq: 1,
+                }],
+                ts(30)
+            )
+            .is_err());
+        assert!(store
+            .record_receipts_and_enqueue_xavier_batch(
+                &[BatchReceiptEntry {
+                    event_id: "evt-ok",
+                    source: "  ",
+                    timeline_seq: 1,
+                }],
+                ts(30)
+            )
+            .is_err());
+        let writes_after = store.db().metrics().write_count.load(Ordering::SeqCst);
+        assert_eq!(writes_after - writes_before, 0);
     }
 }
