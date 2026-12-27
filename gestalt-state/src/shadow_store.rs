@@ -234,6 +234,56 @@ pub struct ShadowReceipt {
     pub accepted_at: String,
 }
 
+/// Input event entry for [`ShadowStore::record_page_and_cursor_batch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchPageEvent<'a> {
+    /// Unique event identifier (also the idempotency key).
+    pub event_id: &'a str,
+    /// Event type.
+    pub event_type: &'a str,
+    /// Serialized JSON payload validated against [`SHADOW_MAX_PAYLOAD_BYTES`].
+    pub payload_json: &'a str,
+}
+
+/// Summary of rows written by [`ShadowStore::record_page_and_cursor_batch`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BatchPageWriteOutcome {
+    /// Number of seen markers newly inserted into `shadow_seen`.
+    pub seen_inserted: usize,
+    /// Number of outbox events newly inserted into `shadow_outbox`.
+    pub outbox_enqueued: usize,
+}
+
+/// Per-item delivery outcome for [`ShadowStore::apply_outbox_outcomes_batch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BatchOutboxOutcome<'a> {
+    /// Mark the outbox row as acknowledged (`state = 'acked'`).
+    Acked {
+        /// Event identifier.
+        event_id: &'a str,
+        /// Timestamp recorded in `next_attempt_at`.
+        now: DateTime<Utc>,
+    },
+    /// Record a failed delivery attempt (`state = 'retry'`, `attempts = attempts + 1`).
+    Failed {
+        /// Event identifier.
+        event_id: &'a str,
+        /// Earliest time the row may be claimed again.
+        next_attempt_at: DateTime<Utc>,
+        /// Error message stored in `last_error`.
+        error: &'a str,
+    },
+}
+
+/// Summary of rows updated by [`ShadowStore::apply_outbox_outcomes_batch`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BatchOutboxUpdateOutcome {
+    /// Number of outbox rows transitioned to `acked`.
+    pub acked_updated: usize,
+    /// Number of outbox rows transitioned to `retry`.
+    pub failed_updated: usize,
+}
+
 /// Input entry for [`ShadowStore::record_receipts_and_enqueue_xavier_batch`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchReceiptEntry<'a> {
@@ -851,6 +901,171 @@ impl ShadowStore {
                 )
                 .context("failed to mark outbox event as failed")?;
             Ok(updated > 0)
+        })
+    }
+
+    /// Atomically record seen markers, enqueue outbox events, and upsert the
+    /// source cursor for a polled page inside a single SQLite transaction.
+    ///
+    /// All inputs (source, entity, partition, cursor JSON, and every event's
+    /// identifiers and JSON payload) are validated before opening a transaction.
+    /// An empty `events` slice still upserts the cursor in one transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_page_and_cursor_batch(
+        &self,
+        source: &str,
+        entity: &str,
+        partition: &str,
+        cursor_json: &str,
+        events: &[BatchPageEvent<'_>],
+        now: DateTime<Utc>,
+    ) -> Result<BatchPageWriteOutcome> {
+        require_non_empty("source", source)?;
+        require_non_empty("entity", entity)?;
+        require_non_empty("partition", partition)?;
+        validate_json_payload_with_limit("cursor_json", cursor_json, SHADOW_MAX_CURSOR_BYTES)?;
+        for event in events {
+            require_non_empty("event_id", event.event_id)?;
+            require_non_empty("event_type", event.event_type)?;
+            validate_json_payload("payload_json", event.payload_json)?;
+        }
+
+        let now_str = format_ts(now);
+        self.db.execute_transaction(|tx| {
+            let mut insert_seen_stmt = tx
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO shadow_seen (source, event_id, seen_at)
+                     VALUES (?1, ?2, ?3)",
+                )
+                .context("failed to prepare batched shadow seen insert")?;
+            let mut enqueue_outbox_stmt = tx
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO shadow_outbox
+                        (event_id, source, event_type, payload_json, created_at, attempts, next_attempt_at, last_error, state)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, NULL, 'pending')",
+                )
+                .context("failed to prepare batched shadow outbox enqueue")?;
+            let mut upsert_cursor_stmt = tx
+                .prepare_cached(
+                    "INSERT INTO shadow_cursors (source, entity, partition, cursor_json, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(source, entity, partition) DO UPDATE SET
+                        cursor_json = excluded.cursor_json,
+                        updated_at = excluded.updated_at",
+                )
+                .context("failed to prepare batched shadow cursor upsert")?;
+
+            let mut outcome = BatchPageWriteOutcome::default();
+            for event in events {
+                let seen_inserted = insert_seen_stmt
+                    .execute(rusqlite::params![source, event.event_id, &now_str])
+                    .context("failed to insert shadow seen marker in batch")?;
+                if seen_inserted > 0 {
+                    outcome.seen_inserted += 1;
+                }
+
+                let outbox_inserted = enqueue_outbox_stmt
+                    .execute(rusqlite::params![
+                        event.event_id,
+                        source,
+                        event.event_type,
+                        event.payload_json,
+                        &now_str,
+                        &now_str
+                    ])
+                    .context("failed to enqueue shadow outbox event in batch")?;
+                if outbox_inserted > 0 {
+                    outcome.outbox_enqueued += 1;
+                }
+            }
+
+            upsert_cursor_stmt
+                .execute(rusqlite::params![
+                    source,
+                    entity,
+                    partition,
+                    cursor_json,
+                    &now_str
+                ])
+                .context("failed to upsert shadow cursor in batch")?;
+
+            Ok(outcome)
+        })
+    }
+
+    /// Apply a batch of acknowledged and failed outbox delivery outcomes inside
+    /// a single SQLite transaction.
+    ///
+    /// When `outcomes` is empty, returns [`BatchOutboxUpdateOutcome::default`]
+    /// without opening a transaction. All `event_id` values are validated
+    /// before opening a transaction.
+    pub fn apply_outbox_outcomes_batch(
+        &self,
+        outcomes: &[BatchOutboxOutcome<'_>],
+    ) -> Result<BatchOutboxUpdateOutcome> {
+        if outcomes.is_empty() {
+            return Ok(BatchOutboxUpdateOutcome::default());
+        }
+
+        for outcome in outcomes {
+            match outcome {
+                BatchOutboxOutcome::Acked { event_id, .. }
+                | BatchOutboxOutcome::Failed { event_id, .. } => {
+                    require_non_empty("event_id", event_id)?;
+                },
+            }
+        }
+
+        self.db.execute_transaction(|tx| {
+            let mut ack_stmt = tx
+                .prepare_cached(
+                    "UPDATE shadow_outbox
+                     SET state = 'acked', last_error = NULL, next_attempt_at = ?2
+                     WHERE event_id = ?1",
+                )
+                .context("failed to prepare batched outbox ack")?;
+            let mut fail_stmt = tx
+                .prepare_cached(
+                    "UPDATE shadow_outbox
+                     SET state = 'retry',
+                         attempts = attempts + 1,
+                         next_attempt_at = ?2,
+                         last_error = ?3
+                     WHERE event_id = ?1",
+                )
+                .context("failed to prepare batched outbox failure")?;
+
+            let mut summary = BatchOutboxUpdateOutcome::default();
+            for outcome in outcomes {
+                match outcome {
+                    BatchOutboxOutcome::Acked { event_id, now } => {
+                        let updated = ack_stmt
+                            .execute(rusqlite::params![event_id, format_ts(*now)])
+                            .context("failed to ack outbox event in batch")?;
+                        if updated > 0 {
+                            summary.acked_updated += 1;
+                        }
+                    },
+                    BatchOutboxOutcome::Failed {
+                        event_id,
+                        next_attempt_at,
+                        error,
+                    } => {
+                        let updated = fail_stmt
+                            .execute(rusqlite::params![
+                                event_id,
+                                format_ts(*next_attempt_at),
+                                error
+                            ])
+                            .context("failed to mark outbox event as failed in batch")?;
+                        if updated > 0 {
+                            summary.failed_updated += 1;
+                        }
+                    },
+                }
+            }
+
+            Ok(summary)
         })
     }
 
@@ -2317,5 +2532,491 @@ mod tests {
             .is_err());
         let writes_after = store.db().metrics().write_count.load(Ordering::SeqCst);
         assert_eq!(writes_after - writes_before, 0);
+    }
+
+    #[test]
+    fn record_page_and_cursor_batch_persists_500_events_in_single_transaction() {
+        use std::sync::atomic::Ordering;
+
+        let temp = TempDb::new("page_batch_500");
+        let store = temp.store();
+
+        let count = 500usize;
+        let ids: Vec<String> = (0..count).map(|i| format!("page-evt-{i:04}")).collect();
+        let payloads: Vec<String> = (0..count)
+            .map(|i| format!(r#"{{"agent":"shadow-opencode","event_type":"turn","seq":{i}}}"#))
+            .collect();
+        let batch_events: Vec<BatchPageEvent<'_>> = ids
+            .iter()
+            .zip(payloads.iter())
+            .map(|(id, payload)| BatchPageEvent {
+                event_id: id.as_str(),
+                event_type: "turn",
+                payload_json: payload.as_str(),
+            })
+            .collect();
+
+        let writes_before = store.db().metrics().write_count.load(Ordering::SeqCst);
+        let outcome = store
+            .record_page_and_cursor_batch(
+                "opencode",
+                "opencode",
+                "v1",
+                r#"{"watermark":500}"#,
+                &batch_events,
+                ts(100),
+            )
+            .expect("batch persist 500 events");
+        let writes_after = store.db().metrics().write_count.load(Ordering::SeqCst);
+
+        assert_eq!(
+            writes_after - writes_before,
+            1,
+            "persisting a 500-event page must execute exactly 1 SQLite write transaction"
+        );
+        assert_eq!(outcome.seen_inserted, count);
+        assert_eq!(outcome.outbox_enqueued, count);
+        assert_eq!(store.seen_count().expect("seen count"), count as i64);
+        assert_eq!(
+            store.outbox_stats(ts(100)).expect("stats").pending,
+            count as i64
+        );
+        let cursor = store
+            .get_cursor("opencode", "opencode", "v1")
+            .expect("get cursor")
+            .expect("cursor exists");
+        assert_eq!(cursor.cursor_json, r#"{"watermark":500}"#);
+        assert_eq!(cursor.updated_at, format_ts(ts(100)));
+
+        // Re-running with duplicate events is idempotent and still updates cursor in 1 tx.
+        let writes_before = store.db().metrics().write_count.load(Ordering::SeqCst);
+        let dup_outcome = store
+            .record_page_and_cursor_batch(
+                "opencode",
+                "opencode",
+                "v1",
+                r#"{"watermark":501}"#,
+                &batch_events,
+                ts(110),
+            )
+            .expect("idempotent re-persist");
+        let writes_after = store.db().metrics().write_count.load(Ordering::SeqCst);
+
+        assert_eq!(writes_after - writes_before, 1);
+        assert_eq!(dup_outcome.seen_inserted, 0);
+        assert_eq!(dup_outcome.outbox_enqueued, 0);
+        assert_eq!(store.seen_count().expect("seen count"), count as i64);
+        assert_eq!(
+            store.outbox_stats(ts(110)).expect("stats").pending,
+            count as i64
+        );
+        assert_eq!(
+            store
+                .get_cursor("opencode", "opencode", "v1")
+                .expect("get updated cursor")
+                .expect("cursor exists")
+                .cursor_json,
+            r#"{"watermark":501}"#
+        );
+
+        // Empty event slice still upserts the cursor in 1 transaction.
+        let writes_before = store.db().metrics().write_count.load(Ordering::SeqCst);
+        let empty_outcome = store
+            .record_page_and_cursor_batch(
+                "opencode",
+                "opencode",
+                "v1",
+                r#"{"watermark":502}"#,
+                &[],
+                ts(120),
+            )
+            .expect("empty page cursor upsert");
+        let writes_after = store.db().metrics().write_count.load(Ordering::SeqCst);
+        assert_eq!(writes_after - writes_before, 1);
+        assert_eq!(empty_outcome, BatchPageWriteOutcome::default());
+        assert_eq!(
+            store
+                .get_cursor("opencode", "opencode", "v1")
+                .expect("get empty-page cursor")
+                .expect("cursor exists")
+                .cursor_json,
+            r#"{"watermark":502}"#
+        );
+    }
+
+    #[test]
+    fn batch_page_and_outbox_validation_fails_before_touching_sqlite() {
+        use std::sync::atomic::Ordering;
+
+        let temp = TempDb::new("batch_validation");
+        let store = temp.store();
+
+        let oversized_payload = format!("\"{}\"", "x".repeat(SHADOW_MAX_PAYLOAD_BYTES));
+        let oversized_cursor = format!("{{\"data\":\"{}\"}}", "x".repeat(SHADOW_MAX_CURSOR_BYTES));
+
+        let writes_before = store.db().metrics().write_count.load(Ordering::SeqCst);
+
+        // Empty source / entity / partition.
+        assert!(store
+            .record_page_and_cursor_batch("", "opencode", "v1", "{}", &[], ts(1))
+            .is_err());
+        assert!(store
+            .record_page_and_cursor_batch("opencode", "  ", "v1", "{}", &[], ts(1))
+            .is_err());
+        assert!(store
+            .record_page_and_cursor_batch("opencode", "opencode", "", "{}", &[], ts(1))
+            .is_err());
+
+        // Invalid or oversized cursor JSON.
+        assert!(store
+            .record_page_and_cursor_batch("opencode", "opencode", "v1", "not-json", &[], ts(1))
+            .is_err());
+        assert!(store
+            .record_page_and_cursor_batch(
+                "opencode",
+                "opencode",
+                "v1",
+                &oversized_cursor,
+                &[],
+                ts(1)
+            )
+            .is_err());
+
+        // Valid first event followed by invalid second event: neither must be written.
+        let bad_events_cases = [
+            vec![
+                BatchPageEvent {
+                    event_id: "evt-ok",
+                    event_type: "turn",
+                    payload_json: r#"{"ok":true}"#,
+                },
+                BatchPageEvent {
+                    event_id: "",
+                    event_type: "turn",
+                    payload_json: r#"{"ok":true}"#,
+                },
+            ],
+            vec![
+                BatchPageEvent {
+                    event_id: "evt-ok",
+                    event_type: "turn",
+                    payload_json: r#"{"ok":true}"#,
+                },
+                BatchPageEvent {
+                    event_id: "evt-2",
+                    event_type: "  ",
+                    payload_json: r#"{"ok":true}"#,
+                },
+            ],
+            vec![
+                BatchPageEvent {
+                    event_id: "evt-ok",
+                    event_type: "turn",
+                    payload_json: r#"{"ok":true}"#,
+                },
+                BatchPageEvent {
+                    event_id: "evt-2",
+                    event_type: "turn",
+                    payload_json: "not-json",
+                },
+            ],
+            vec![
+                BatchPageEvent {
+                    event_id: "evt-ok",
+                    event_type: "turn",
+                    payload_json: r#"{"ok":true}"#,
+                },
+                BatchPageEvent {
+                    event_id: "evt-2",
+                    event_type: "turn",
+                    payload_json: &oversized_payload,
+                },
+            ],
+        ];
+        for events in &bad_events_cases {
+            assert!(store
+                .record_page_and_cursor_batch("opencode", "opencode", "v1", "{}", events, ts(1))
+                .is_err());
+        }
+
+        // Empty outbox outcome batch opens 0 transactions.
+        let empty = store
+            .apply_outbox_outcomes_batch(&[])
+            .expect("empty outbox outcomes");
+        assert_eq!(empty, BatchOutboxUpdateOutcome::default());
+
+        // Empty event_id in outbox outcome fails before touching SQLite.
+        assert!(store
+            .apply_outbox_outcomes_batch(&[BatchOutboxOutcome::Acked {
+                event_id: "",
+                now: ts(2),
+            }])
+            .is_err());
+        assert!(store
+            .apply_outbox_outcomes_batch(&[BatchOutboxOutcome::Failed {
+                event_id: "  ",
+                next_attempt_at: ts(300),
+                error: "boom",
+            }])
+            .is_err());
+
+        let writes_after = store.db().metrics().write_count.load(Ordering::SeqCst);
+        assert_eq!(
+            writes_after - writes_before,
+            0,
+            "validation failures and empty outcome batches must not open write transactions"
+        );
+        assert_eq!(store.seen_count().expect("seen count"), 0);
+        assert_eq!(store.list_outbox(None, 10).expect("outbox").len(), 0);
+        assert!(store
+            .get_cursor("opencode", "opencode", "v1")
+            .expect("cursor")
+            .is_none());
+    }
+
+    #[test]
+    fn apply_outbox_outcomes_batch_updates_32_mixed_items_in_single_transaction() {
+        use std::sync::atomic::Ordering;
+
+        let temp = TempDb::new("outbox_batch_32");
+        let store = temp.store();
+
+        let count = 32usize;
+        let ids: Vec<String> = (0..count).map(|i| format!("outbox-evt-{i:02}")).collect();
+        let events: Vec<BatchPageEvent<'_>> = ids
+            .iter()
+            .map(|id| BatchPageEvent {
+                event_id: id.as_str(),
+                event_type: "turn",
+                payload_json: r#"{"ok":true}"#,
+            })
+            .collect();
+        store
+            .record_page_and_cursor_batch("opencode", "opencode", "v1", "{}", &events, ts(10))
+            .expect("seed 32 outbox items");
+
+        let claimed = store.claim_due_outbox(ts(11), 32).expect("claim 32");
+        assert_eq!(claimed.len(), count);
+
+        // Build 20 acked + 12 failed + 1 missing event_id.
+        let mut outcomes = Vec::with_capacity(count + 1);
+        for (i, id) in ids.iter().enumerate() {
+            if i % 3 == 0 {
+                outcomes.push(BatchOutboxOutcome::Failed {
+                    event_id: id.as_str(),
+                    next_attempt_at: ts(315 + i as i64),
+                    error: "bus receipt rejected event",
+                });
+            } else {
+                outcomes.push(BatchOutboxOutcome::Acked {
+                    event_id: id.as_str(),
+                    now: ts(15),
+                });
+            }
+        }
+        outcomes.push(BatchOutboxOutcome::Acked {
+            event_id: "nonexistent-evt",
+            now: ts(15),
+        });
+
+        let writes_before = store.db().metrics().write_count.load(Ordering::SeqCst);
+        let summary = store
+            .apply_outbox_outcomes_batch(&outcomes)
+            .expect("apply 32 mixed outcomes");
+        let writes_after = store.db().metrics().write_count.load(Ordering::SeqCst);
+
+        assert_eq!(
+            writes_after - writes_before,
+            1,
+            "applying 32 mixed outbox outcomes must execute exactly 1 SQLite write transaction"
+        );
+        let expected_failed = (0..count).filter(|i| i % 3 == 0).count();
+        let expected_acked = count - expected_failed;
+        assert_eq!(summary.acked_updated, expected_acked);
+        assert_eq!(summary.failed_updated, expected_failed);
+
+        for (i, id) in ids.iter().enumerate() {
+            let row = store
+                .get_outbox(id)
+                .expect("get outbox")
+                .expect("row exists");
+            if i % 3 == 0 {
+                assert_eq!(row.state, "retry");
+                assert_eq!(row.attempts, 1);
+                assert_eq!(row.next_attempt_at, format_ts(ts(315 + i as i64)));
+                assert_eq!(
+                    row.last_error.as_deref(),
+                    Some("bus receipt rejected event")
+                );
+            } else {
+                assert_eq!(row.state, "acked");
+                assert_eq!(row.attempts, 0);
+                assert_eq!(row.next_attempt_at, format_ts(ts(15)));
+                assert!(row.last_error.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn bench_batch_vs_single_row_shadow_writes() {
+        use std::sync::atomic::Ordering;
+        use std::time::Instant;
+
+        let page_size = 500usize;
+        let flush_size = 32usize;
+        let ids: Vec<String> = (0..page_size)
+            .map(|i| format!("bench-evt-{i:04}"))
+            .collect();
+        let payloads: Vec<String> = (0..page_size)
+            .map(|i| {
+                format!(
+                    r#"{{"agent":"shadow-opencode","event_type":"message","session":"s1","seq":{i}}}"#
+                )
+            })
+            .collect();
+
+        // Baseline: single-row transactions (2N + 1 for page, M for flush).
+        let single_db = TempDb::new("bench_single");
+        let single_store = single_db.store();
+        let single_page_writes_before = single_store
+            .db()
+            .metrics()
+            .write_count
+            .load(Ordering::SeqCst);
+        let single_page_start = Instant::now();
+        for (id, payload) in ids.iter().zip(payloads.iter()) {
+            single_store
+                .mark_seen_if_new("opencode", id, ts(1))
+                .expect("single seen");
+            single_store
+                .enqueue_outbox(id, "opencode", "message", payload, ts(1), ts(1))
+                .expect("single enqueue");
+        }
+        single_store
+            .upsert_cursor("opencode", "opencode", "v1", r#"{"watermark":500}"#, ts(1))
+            .expect("single cursor");
+        let single_page_elapsed = single_page_start.elapsed();
+        let single_page_writes = single_store
+            .db()
+            .metrics()
+            .write_count
+            .load(Ordering::SeqCst)
+            - single_page_writes_before;
+
+        let single_claimed = single_store
+            .claim_due_outbox(ts(2), flush_size as i64)
+            .expect("single claim");
+        let single_flush_writes_before = single_store
+            .db()
+            .metrics()
+            .write_count
+            .load(Ordering::SeqCst);
+        let single_flush_start = Instant::now();
+        for (idx, item) in single_claimed.iter().enumerate() {
+            if idx % 4 == 0 {
+                single_store
+                    .mark_outbox_failed(&item.event_id, ts(302), "bus receipt rejected event")
+                    .expect("single fail");
+            } else {
+                single_store
+                    .mark_outbox_acked(&item.event_id, ts(2))
+                    .expect("single ack");
+            }
+        }
+        let single_flush_elapsed = single_flush_start.elapsed();
+        let single_flush_writes = single_store
+            .db()
+            .metrics()
+            .write_count
+            .load(Ordering::SeqCst)
+            - single_flush_writes_before;
+
+        // Batched: 1 transaction for page, 1 transaction for flush.
+        let batch_db = TempDb::new("bench_batch");
+        let batch_store = batch_db.store();
+        let batch_events: Vec<BatchPageEvent<'_>> = ids
+            .iter()
+            .zip(payloads.iter())
+            .map(|(id, payload)| BatchPageEvent {
+                event_id: id.as_str(),
+                event_type: "message",
+                payload_json: payload.as_str(),
+            })
+            .collect();
+        let batch_page_writes_before = batch_store
+            .db()
+            .metrics()
+            .write_count
+            .load(Ordering::SeqCst);
+        let batch_page_start = Instant::now();
+        batch_store
+            .record_page_and_cursor_batch(
+                "opencode",
+                "opencode",
+                "v1",
+                r#"{"watermark":500}"#,
+                &batch_events,
+                ts(1),
+            )
+            .expect("batch page");
+        let batch_page_elapsed = batch_page_start.elapsed();
+        let batch_page_writes = batch_store
+            .db()
+            .metrics()
+            .write_count
+            .load(Ordering::SeqCst)
+            - batch_page_writes_before;
+
+        let batch_claimed = batch_store
+            .claim_due_outbox(ts(2), flush_size as i64)
+            .expect("batch claim");
+        let batch_outcomes: Vec<BatchOutboxOutcome<'_>> = batch_claimed
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                if idx % 4 == 0 {
+                    BatchOutboxOutcome::Failed {
+                        event_id: &item.event_id,
+                        next_attempt_at: ts(302),
+                        error: "bus receipt rejected event",
+                    }
+                } else {
+                    BatchOutboxOutcome::Acked {
+                        event_id: &item.event_id,
+                        now: ts(2),
+                    }
+                }
+            })
+            .collect();
+        let batch_flush_writes_before = batch_store
+            .db()
+            .metrics()
+            .write_count
+            .load(Ordering::SeqCst);
+        let batch_flush_start = Instant::now();
+        batch_store
+            .apply_outbox_outcomes_batch(&batch_outcomes)
+            .expect("batch flush");
+        let batch_flush_elapsed = batch_flush_start.elapsed();
+        let batch_flush_writes = batch_store
+            .db()
+            .metrics()
+            .write_count
+            .load(Ordering::SeqCst)
+            - batch_flush_writes_before;
+
+        eprintln!(
+            "[bench] 500-event page: single={} writes ({:?}) vs batch={} writes ({:?})",
+            single_page_writes, single_page_elapsed, batch_page_writes, batch_page_elapsed
+        );
+        eprintln!(
+            "[bench] 32-item flush: single={} writes ({:?}) vs batch={} writes ({:?})",
+            single_flush_writes, single_flush_elapsed, batch_flush_writes, batch_flush_elapsed
+        );
+
+        assert_eq!(single_page_writes, (2 * page_size + 1) as u64);
+        assert_eq!(batch_page_writes, 1);
+        assert_eq!(single_flush_writes, flush_size as u64);
+        assert_eq!(batch_flush_writes, 1);
     }
 }
