@@ -17,6 +17,8 @@ pub struct DbMetrics {
     pub retry_count: AtomicU64,
     /// Total number of successful transaction writes.
     pub write_count: AtomicU64,
+    /// Total number of direct connection lock acquisitions via `StateDb::conn()`.
+    pub conn_lock_count: AtomicU64,
 }
 
 /// Persistent SQLite-backed state store for agent orchestration.
@@ -298,9 +300,12 @@ impl StateDb {
     pub(crate) fn conn(
         &self,
     ) -> Result<std::sync::MutexGuard<'_, rusqlite::Connection>, anyhow::Error> {
-        self.conn
+        let guard = self
+            .conn
             .lock()
-            .map_err(|e| anyhow::anyhow!("DB lock poisoned: {e}"))
+            .map_err(|e| anyhow::anyhow!("DB lock poisoned: {e}"))?;
+        self.metrics.conn_lock_count.fetch_add(1, Ordering::Relaxed);
+        Ok(guard)
     }
 
     // ── Runs ──────────────────────────────────────────────────────────
