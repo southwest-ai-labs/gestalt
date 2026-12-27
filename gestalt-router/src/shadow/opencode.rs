@@ -2463,7 +2463,7 @@ mod tests {
             "SECRET_TOOL_ERROR",
             "SECRET_REASONING",
             "SECRET_TITLE",
-            "/home/belal/secret-project-path",
+            "/home/example-user/secret-project-path",
             "https://secret.example.com/token",
         ];
         let mut src = source_for(&db, &SqliteShadowConfig::default());

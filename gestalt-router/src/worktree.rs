@@ -1,4 +1,5 @@
 use crate::run::RouterError;
+use crate::worktree_hooks::{HookLoadOutcome, HookTrustPolicy, WorktreeHooksConfig};
 use async_trait::async_trait;
 use gestalt_core::ports::outbound::vfs::{BlockEdit, FileVersion, VfsError, VirtualFS};
 use sha2::{Digest, Sha256};
@@ -6,38 +7,77 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 /// Runs `.gestalt/worktree.toml` bootstrap hooks (env copy, shared caches,
-/// explicit-argv commands) for a freshly created worktree. No config = no-op.
-async fn run_bootstrap_hooks(repo_root: &Path, worktree_root: &Path) -> Result<(), RouterError> {
+/// allowlisted/approved explicit-argv commands) for a freshly created worktree
+/// only when the repository config is explicitly trusted by `policy`.
+/// No config = no-op; untrusted config = warn & skip (or error in strict mode).
+async fn run_bootstrap_hooks(
+    repo_root: &Path,
+    worktree_root: &Path,
+    policy: &HookTrustPolicy,
+) -> Result<(), RouterError> {
     let repo_root = repo_root.to_path_buf();
     let worktree_root = worktree_root.to_path_buf();
+    let policy = policy.clone();
     tokio::task::spawn_blocking(move || {
-        let Some(cfg) = crate::worktree_hooks::WorktreeHooksConfig::load_from_repo(&repo_root)?
-        else {
-            return Ok(());
-        };
-        let report = cfg.run_bootstrap(&repo_root, &worktree_root)?;
-        for w in &report.warnings {
-            tracing::warn!(worktree = %worktree_root.display(), "worktree bootstrap: {w}");
+        match WorktreeHooksConfig::load_trusted_from_repo(&repo_root, &policy)? {
+            HookLoadOutcome::Absent => Ok(()),
+            HookLoadOutcome::Untrusted { reason } => {
+                tracing::warn!(
+                    repo = %repo_root.display(),
+                    worktree = %worktree_root.display(),
+                    "skipping untrusted worktree bootstrap hooks: {reason}"
+                );
+                Ok(())
+            },
+            HookLoadOutcome::Trusted {
+                config,
+                approved_commands,
+            } => {
+                let report = config.run_bootstrap_with_approved(
+                    &repo_root,
+                    &worktree_root,
+                    &approved_commands,
+                )?;
+                for w in &report.warnings {
+                    tracing::warn!(worktree = %worktree_root.display(), "worktree bootstrap: {w}");
+                }
+                Ok(())
+            },
         }
-        Ok(())
     })
     .await
     .map_err(|e| RouterError::GitError(format!("worktree bootstrap task failed: {e}")))?
     .map_err(|e: String| RouterError::GitError(format!("worktree bootstrap hook failed: {e}")))
 }
 
-/// Runs teardown hooks before a worktree is removed. Never fails: errors are logged.
-async fn run_teardown_hooks(repo_root: &Path, worktree_root: &Path) {
+/// Runs teardown hooks before a worktree is removed when trusted by `policy`.
+/// Never fails: errors and untrusted skips are logged.
+async fn run_teardown_hooks(repo_root: &Path, worktree_root: &Path, policy: &HookTrustPolicy) {
     if !worktree_root.is_dir() {
         return;
     }
     let repo_root = repo_root.to_path_buf();
     let worktree_root = worktree_root.to_path_buf();
+    let policy = policy.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<(), String> {
-        if let Some(cfg) = crate::worktree_hooks::WorktreeHooksConfig::load_from_repo(&repo_root)? {
-            cfg.run_teardown(&worktree_root)?;
+        match WorktreeHooksConfig::load_trusted_from_repo(&repo_root, &policy)? {
+            HookLoadOutcome::Absent => Ok(()),
+            HookLoadOutcome::Untrusted { reason } => {
+                tracing::warn!(
+                    repo = %repo_root.display(),
+                    worktree = %worktree_root.display(),
+                    "skipping untrusted worktree teardown hooks: {reason}"
+                );
+                Ok(())
+            },
+            HookLoadOutcome::Trusted {
+                config,
+                approved_commands,
+            } => {
+                config.run_teardown_with_approved(&worktree_root, &approved_commands)?;
+                Ok(())
+            },
         }
-        Ok(())
     })
     .await;
     match res {
@@ -152,6 +192,7 @@ pub struct WorktreeManager {
     pub base_dir: PathBuf,
     pub write_set_allowed_paths:
         std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>>,
+    pub hook_trust_policy: HookTrustPolicy,
 }
 
 fn sha256_hex(content: &str) -> String {
@@ -173,7 +214,23 @@ impl WorktreeManager {
             write_set_allowed_paths: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
+            hook_trust_policy: HookTrustPolicy::from_env(),
         }
+    }
+
+    pub fn with_hook_trust_policy(mut self, policy: HookTrustPolicy) -> Self {
+        self.hook_trust_policy = policy;
+        self
+    }
+
+    pub fn with_strict_hooks(mut self, strict: bool) -> Self {
+        self.hook_trust_policy.strict_mode = strict;
+        self
+    }
+
+    pub fn with_allow_untrusted_hooks(mut self, allow: bool) -> Self {
+        self.hook_trust_policy.allow_untrusted = allow;
+        self
     }
 
     /// Declare / register the allowed write paths (write-set) for a specific agent.
@@ -230,7 +287,7 @@ impl WorktreeManager {
         )
         .await?;
 
-        run_bootstrap_hooks(&repo_dir, &wt_path).await?;
+        run_bootstrap_hooks(&repo_dir, &wt_path, &self.hook_trust_policy).await?;
         Ok(wt_path)
     }
 
@@ -344,7 +401,7 @@ impl WorktreeManager {
         )
         .await?;
 
-        run_bootstrap_hooks(repo_path, worktree_path).await?;
+        run_bootstrap_hooks(repo_path, worktree_path, &self.hook_trust_policy).await?;
         Ok(())
     }
 
@@ -358,7 +415,7 @@ impl WorktreeManager {
         repo_path: &Path,
         worktree_path: &Path,
     ) -> Result<(), RouterError> {
-        run_teardown_hooks(repo_path, worktree_path).await;
+        run_teardown_hooks(repo_path, worktree_path, &self.hook_trust_policy).await;
         self.remove_worktree_locked(repo_path, worktree_path).await
     }
 
@@ -842,5 +899,89 @@ mod tests {
             "Expected Write set violation, got: {}",
             err_str
         );
+    }
+
+    #[tokio::test]
+    async fn test_worktree_hooks_require_trust_approval() {
+        let repo_dir = TempDir::new("gestalt_hook_trust_repo");
+        let wt_parent = TempDir::new("gestalt_hook_trust_wt");
+        let trust_dir = TempDir::new("gestalt_hook_trust_store");
+        let trust_store_path = trust_dir.path.join("trusted_hooks.json");
+
+        run_git(&repo_dir.path, &["init"]);
+        run_git(&repo_dir.path, &["config", "user.name", "Gestalt Test"]);
+        run_git(&repo_dir.path, &["config", "user.email", "test@gestalt.ai"]);
+
+        fs::write(repo_dir.path.join("file.txt"), "hello").unwrap();
+        fs::write(repo_dir.path.join(".env"), "TOKEN=ok").unwrap();
+        fs::create_dir_all(repo_dir.path.join(".gestalt")).unwrap();
+        let toml_body = r#"
+env_copy = [".env"]
+[[bootstrap]]
+program = "git"
+args = ["status", "--short"]
+"#;
+        fs::write(repo_dir.path.join(".gestalt/worktree.toml"), toml_body).unwrap();
+        run_git(&repo_dir.path, &["add", "file.txt"]);
+        run_git(&repo_dir.path, &["commit", "-m", "initial commit"]);
+        let base_sha = run_git(&repo_dir.path, &["rev-parse", "HEAD"]);
+
+        // 1. Untrusted default mode: worktree is created, hooks are skipped (.env NOT copied)
+        let wt_untrusted = wt_parent.path.join("wt_untrusted");
+        let manager =
+            WorktreeManager::new(wt_parent.path.clone()).with_hook_trust_policy(HookTrustPolicy {
+                trust_store_path: Some(trust_store_path.clone()),
+                allow_untrusted: false,
+                strict_mode: false,
+            });
+        manager
+            .create_worktree_at(&repo_dir.path, &base_sha, "branch-untrusted", &wt_untrusted)
+            .await
+            .expect("untrusted non-strict should skip hooks without failing");
+        assert!(
+            !wt_untrusted.join(".env").exists(),
+            "untrusted hook must not copy .env"
+        );
+        manager
+            .remove_worktree(&repo_dir.path, &wt_untrusted)
+            .await
+            .unwrap();
+
+        // 2. Strict mode on untrusted repo: fails closed
+        let wt_strict = wt_parent.path.join("wt_strict");
+        let strict_mgr = manager.with_strict_hooks(true);
+        let strict_res = strict_mgr
+            .create_worktree_at(&repo_dir.path, &base_sha, "branch-strict", &wt_strict)
+            .await;
+        assert!(
+            strict_res.is_err(),
+            "strict mode must reject untrusted hooks"
+        );
+        let _ = strict_mgr.remove_worktree(&repo_dir.path, &wt_strict).await;
+
+        // 3. Trusted repo in trust store: hooks execute (.env IS copied)
+        let mut store = crate::worktree_hooks::TrustedHooksStore::default();
+        store
+            .trust_repo(
+                &repo_dir.path,
+                crate::worktree_hooks::compute_config_sha256(toml_body.as_bytes()),
+                vec![],
+            )
+            .unwrap();
+        store.save_to_path(&trust_store_path).unwrap();
+
+        let wt_trusted = wt_parent.path.join("wt_trusted");
+        strict_mgr
+            .create_worktree_at(&repo_dir.path, &base_sha, "branch-trusted", &wt_trusted)
+            .await
+            .expect("trusted repo hooks should succeed");
+        assert_eq!(
+            fs::read_to_string(wt_trusted.join(".env")).unwrap(),
+            "TOKEN=ok"
+        );
+        strict_mgr
+            .remove_worktree(&repo_dir.path, &wt_trusted)
+            .await
+            .unwrap();
     }
 }

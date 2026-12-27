@@ -18,7 +18,10 @@ use gestalt_router::shadow::{
     SqliteSourceConfig, T3Cursor, T3Source,
 };
 use gestalt_router::shadow_collector::ShadowCollectorConfig;
-use gestalt_state::{OutboxStats, ShadowOutboxItem, ShadowStore, XavierDeliveryStats};
+use gestalt_state::{
+    BatchOutboxOutcome, BatchPageEvent, OutboxStats, ShadowOutboxItem, ShadowStore,
+    XavierDeliveryStats,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -485,67 +488,56 @@ fn poll_sources_cycle(
             };
 
             stats.events += page.events.len();
-            let mut page_ok = true;
+            let mut serialized_payloads = Vec::with_capacity(page.events.len());
+            let mut serialization_failed = false;
             for event in &page.events {
-                if let Err(e) = store.mark_seen_if_new(&source.name, &event.event_id, now) {
-                    tracing::warn!(
-                        "[shadow-sqlite] failed marking event {} seen: {e}",
-                        event.event_id
-                    );
-                    stats.warnings += 1;
-                    page_ok = false;
-                }
                 let bus_event = event.to_bus_event();
-                let payload = match serde_json::to_string(&bus_event) {
-                    Ok(payload) => payload,
+                match serde_json::to_string(&bus_event) {
+                    Ok(payload) => serialized_payloads.push(payload),
                     Err(e) => {
                         tracing::warn!(
                             "[shadow-sqlite] failed serializing event {}: {e}",
                             event.event_id
                         );
                         stats.warnings += 1;
-                        page_ok = false;
-                        continue;
-                    },
-                };
-                match store.enqueue_outbox(
-                    &event.event_id,
-                    &source.name,
-                    &event.event_type,
-                    &payload,
-                    now,
-                    now,
-                ) {
-                    Ok(true) => stats.enqueued += 1,
-                    Ok(false) => {},
-                    Err(e) => {
-                        tracing::warn!(
-                            "[shadow-sqlite] failed enqueueing event {}: {e}",
-                            event.event_id
-                        );
-                        stats.warnings += 1;
-                        page_ok = false;
+                        serialization_failed = true;
                     },
                 }
             }
-            if !page_ok {
+            if serialization_failed {
                 source_failed = true;
                 break;
             }
-            if let Err(e) = store.upsert_cursor(
+            let batch_events: Vec<BatchPageEvent<'_>> = page
+                .events
+                .iter()
+                .zip(serialized_payloads.iter())
+                .map(|(event, payload)| BatchPageEvent {
+                    event_id: &event.event_id,
+                    event_type: &event.event_type,
+                    payload_json: payload.as_str(),
+                })
+                .collect();
+            match store.record_page_and_cursor_batch(
                 &source.name,
                 entity,
                 CURSOR_PARTITION,
                 &page.cursor_json,
+                &batch_events,
                 now,
             ) {
-                tracing::warn!(
-                    "[shadow-sqlite] failed persisting cursor for '{}': {e}",
-                    source.name
-                );
-                stats.warnings += 1;
-                source_failed = true;
-                break;
+                Ok(outcome) => {
+                    stats.enqueued += outcome.outbox_enqueued;
+                },
+                Err(e) => {
+                    tracing::warn!(
+                        "[shadow-sqlite] failed persisting page and cursor for '{}': {e}",
+                        source.name
+                    );
+                    stats.warnings += 1;
+                    source_failed = true;
+                    break;
+                },
             }
             cursor_json = Some(page.cursor_json);
             if !page.has_more {
@@ -643,20 +635,14 @@ async fn flush_outbox(
                 Ok(receipts) => {
                     let outcomes = batch_outcomes(chunk.len(), &receipts);
                     let ack_time = Utc::now();
+                    let mut batch_updates = Vec::with_capacity(chunk.len());
                     for (idx, (item, outcome)) in chunk.iter().zip(outcomes).enumerate() {
                         match outcome {
                             DeliveryOutcome::Acked => {
-                                match store.mark_outbox_acked(&item.event_id, ack_time) {
-                                    Ok(true) => stats.delivered += 1,
-                                    Ok(false) => {},
-                                    Err(e) => {
-                                        tracing::warn!(
-                                            "[shadow-sqlite] failed acking outbox item {}: {e}",
-                                            item.event_id
-                                        );
-                                        stats.warnings += 1;
-                                    },
-                                }
+                                batch_updates.push(BatchOutboxOutcome::Acked {
+                                    event_id: &item.event_id,
+                                    now: ack_time,
+                                });
                             },
                             DeliveryOutcome::Failed => {
                                 let next_attempt = ack_time
@@ -666,35 +652,44 @@ async fn flush_outbox(
                                 } else {
                                     "bus response missing receipt for event"
                                 };
-                                if let Err(e) =
-                                    store.mark_outbox_failed(&item.event_id, next_attempt, error)
-                                {
-                                    tracing::warn!(
-                                        "[shadow-sqlite] failed marking outbox item {} for retry: {e}",
-                                        item.event_id
-                                    );
-                                    stats.warnings += 1;
-                                }
+                                batch_updates.push(BatchOutboxOutcome::Failed {
+                                    event_id: &item.event_id,
+                                    next_attempt_at: next_attempt,
+                                    error,
+                                });
                                 stats.warnings += 1;
                             },
                         }
                     }
+                    match store.apply_outbox_outcomes_batch(&batch_updates) {
+                        Ok(summary) => {
+                            stats.delivered += summary.acked_updated;
+                        },
+                        Err(e) => {
+                            tracing::warn!(
+                                "[shadow-sqlite] failed persisting outbox batch outcomes: {e}"
+                            );
+                            stats.warnings += 1;
+                        },
+                    }
                 },
                 Err(error) => {
                     let fail_time = Utc::now();
-                    for item in chunk {
-                        let next_attempt =
-                            fail_time + ChronoDuration::seconds(retry_backoff_secs(item.attempts));
-                        if let Err(e) = store.mark_outbox_failed(
-                            &item.event_id,
-                            next_attempt,
-                            &truncate_error(&error),
-                        ) {
-                            tracing::warn!(
-                                "[shadow-sqlite] failed scheduling retry for {}: {e}",
-                                item.event_id
-                            );
-                        }
+                    let truncated_error = truncate_error(&error);
+                    let batch_updates: Vec<BatchOutboxOutcome<'_>> = chunk
+                        .iter()
+                        .map(|item| {
+                            let next_attempt = fail_time
+                                + ChronoDuration::seconds(retry_backoff_secs(item.attempts));
+                            BatchOutboxOutcome::Failed {
+                                event_id: &item.event_id,
+                                next_attempt_at: next_attempt,
+                                error: &truncated_error,
+                            }
+                        })
+                        .collect();
+                    if let Err(e) = store.apply_outbox_outcomes_batch(&batch_updates) {
+                        tracing::warn!("[shadow-sqlite] failed scheduling retry batch: {e}");
                     }
                     stats.warnings += 1;
                     tracing::warn!("[shadow-sqlite] batch delivery failed: {error}");
@@ -1180,5 +1175,298 @@ enabled = true
                 .contains("authorization: bearer collector-test-token"),
             "collector must send bearer auth header; got: {raw}"
         );
+    }
+
+    fn create_test_opencode_db(path: &Path, session_count: usize, now_ms: i64) {
+        let conn = rusqlite::Connection::open(path).expect("open opencode test db");
+        conn.execute_batch(
+            "CREATE TABLE session_v2 (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL DEFAULT 'proj',
+                parent_id TEXT,
+                directory TEXT,
+                title TEXT,
+                model TEXT,
+                agent TEXT,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL,
+                time_busy INTEGER,
+                time_idle INTEGER,
+                time_archived INTEGER,
+                idle_outcome TEXT
+            );
+            CREATE TABLE session_message (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                type TEXT NOT NULL,
+                seq INTEGER NOT NULL DEFAULT 0,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL,
+                data TEXT NOT NULL
+            );
+            CREATE TABLE session_part (
+                message_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                ordinal INTEGER NOT NULL,
+                type TEXT NOT NULL,
+                call_id TEXT,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL,
+                data TEXT NOT NULL,
+                PRIMARY KEY (message_id, ordinal)
+            );",
+        )
+        .expect("create opencode schema");
+
+        for i in 0..session_count {
+            let sid = format!("sess-{i:04}");
+            let ts = now_ms - 10_000 + (i as i64);
+            conn.execute(
+                "INSERT INTO session_v2 (id, model, time_created, time_updated, time_busy, time_idle, time_archived, idle_outcome)
+                 VALUES (?1, 'claude-sonnet', ?2, ?2, ?2, NULL, NULL, NULL)",
+                rusqlite::params![sid, ts],
+            )
+            .expect("insert session");
+        }
+    }
+
+    #[test]
+    fn poll_sources_cycle_batches_page_and_cursor_writes_and_handles_duplicates() {
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().unwrap();
+        let source_db_path = dir.path().join("opencode.db");
+        let now = Utc::now();
+        let now_ms = now.timestamp_millis();
+        let session_count = 40usize;
+        create_test_opencode_db(&source_db_path, session_count, now_ms);
+
+        let store = ShadowStore::open(dir.path().join("shadow.db")).unwrap();
+        let sqlite = SqliteShadowConfig {
+            enabled: true,
+            profile: PROFILE_WINDOWS_SQLITE.to_string(),
+            bootstrap: "active_only".to_string(),
+            active_within_secs: 900,
+            overlap_secs: 120,
+            max_rows_per_poll: 500,
+            busy_timeout_ms: 150,
+            sources: vec![SqliteSourceConfig {
+                name: "opencode".to_string(),
+                adapter: "opencode_v2".to_string(),
+                path: source_db_path.to_string_lossy().to_string(),
+                enabled: true,
+            }],
+            ..SqliteShadowConfig::default()
+        };
+
+        let (mut sources, startup_warnings) = init_sources(&sqlite, "demo", &store);
+        assert!(startup_warnings.is_empty());
+        assert_eq!(sources.len(), 1);
+
+        // First poll: ingests all events in 1 page transaction + 1 source status upsert = 2 writes.
+        let writes_before = store.db().metrics().write_count.load(Ordering::SeqCst);
+        let stats = poll_sources_cycle(&mut sources, &sqlite, "demo", &store, now);
+        let writes_used = store.db().metrics().write_count.load(Ordering::SeqCst) - writes_before;
+
+        assert!(
+            stats.events >= session_count,
+            "expected at least {session_count} events, got {}",
+            stats.events
+        );
+        assert_eq!(stats.enqueued, stats.events);
+        assert_eq!(stats.warnings, 0);
+        assert_eq!(
+            writes_used, 2,
+            "1 page batch write + 1 source upsert = 2 writes (not 2N+2)"
+        );
+        assert_eq!(store.seen_count().unwrap(), stats.events as i64);
+        assert_eq!(
+            store.outbox_stats(now).unwrap().pending,
+            stats.events as i64
+        );
+        assert!(store
+            .get_cursor("opencode", "opencode", CURSOR_PARTITION)
+            .unwrap()
+            .is_some());
+
+        // Reset cursor to re-poll the exact same rows as duplicates; idempotency must hold
+        // with the same bounded transaction count and 0 newly enqueued outbox rows.
+        assert!(store
+            .delete_cursor("opencode", "opencode", CURSOR_PARTITION)
+            .unwrap());
+        let writes_before = store.db().metrics().write_count.load(Ordering::SeqCst);
+        let dup_stats = poll_sources_cycle(&mut sources, &sqlite, "demo", &store, now);
+        let dup_writes = store.db().metrics().write_count.load(Ordering::SeqCst) - writes_before;
+
+        assert_eq!(dup_stats.events, stats.events);
+        assert_eq!(
+            dup_stats.enqueued, 0,
+            "duplicate events must not re-enqueue"
+        );
+        assert_eq!(dup_stats.warnings, 0);
+        assert_eq!(dup_writes, 2);
+        assert_eq!(store.seen_count().unwrap(), stats.events as i64);
+        assert_eq!(
+            store.outbox_stats(now).unwrap().pending,
+            stats.events as i64
+        );
+    }
+
+    async fn spawn_mock_bus(status_line: &'static str, response_body: String) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 65_536];
+            let _ = stream.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 {status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                response_body.len(),
+                response_body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn flush_outbox_batches_mixed_bus_receipts_in_single_update_transaction() {
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = ShadowStore::open(dir.path().join("shadow.db")).unwrap();
+        let now = Utc::now() - ChronoDuration::seconds(10);
+
+        let count = 32usize;
+        let ids: Vec<String> = (0..count).map(|i| format!("flush-evt-{i:02}")).collect();
+        let payloads: Vec<String> = (0..count)
+            .map(|i| format!(r#"{{"agent":"shadow-opencode","event_type":"turn","seq":{i}}}"#))
+            .collect();
+        let events: Vec<BatchPageEvent<'_>> = ids
+            .iter()
+            .zip(payloads.iter())
+            .map(|(id, payload)| BatchPageEvent {
+                event_id: id.as_str(),
+                event_type: "turn",
+                payload_json: payload.as_str(),
+            })
+            .collect();
+        store
+            .record_page_and_cursor_batch("opencode", "opencode", "v1", "{}", &events, now)
+            .unwrap();
+
+        // Build 30 receipts for 32 items:
+        // - 0..20: accepted
+        // - 20..25: duplicate (also acked)
+        // - 25..30: rejected (accepted=false, duplicate=false)
+        // - 30..32: missing receipt (treated as failed)
+        let mut receipts = Vec::new();
+        for i in 0..30 {
+            if i < 20 {
+                receipts.push(json!({"accepted": true, "duplicate": false, "seq": i + 1}));
+            } else if i < 25 {
+                receipts.push(json!({"accepted": false, "duplicate": true, "seq": i + 1}));
+            } else {
+                receipts.push(json!({"accepted": false, "duplicate": false, "seq": null}));
+            }
+        }
+        let body = json!({"status": "ok", "receipts": receipts}).to_string();
+        let bus_url = spawn_mock_bus("200 OK", body).await;
+
+        let client = bus_client_with_token(None);
+        let writes_before = store.db().metrics().write_count.load(Ordering::SeqCst);
+        let stats = flush_outbox(&client, &bus_url, &store, 32).await;
+        let writes_used = store.db().metrics().write_count.load(Ordering::SeqCst) - writes_before;
+
+        assert_eq!(stats.delivered, 25);
+        assert_eq!(stats.warnings, 7);
+        // Round 1: 1 claim + 1 batch outcome update; Round 2: 1 claim (0 due) -> 3 writes total
+        // (strictly bounded, versus 35 writes with per-item updates).
+        assert!(
+            writes_used <= 3,
+            "expected <= 3 write transactions for 32-item flush, got {writes_used}"
+        );
+
+        for (i, id) in ids.iter().enumerate() {
+            let row = store.get_outbox(id).unwrap().unwrap();
+            if i < 25 {
+                assert_eq!(row.state, "acked");
+                assert_eq!(row.attempts, 0);
+                assert!(row.last_error.is_none());
+            } else if i < 30 {
+                assert_eq!(row.state, "retry");
+                assert_eq!(row.attempts, 1);
+                assert_eq!(
+                    row.last_error.as_deref(),
+                    Some("bus receipt rejected event")
+                );
+            } else {
+                assert_eq!(row.state, "retry");
+                assert_eq!(row.attempts, 1);
+                assert_eq!(
+                    row.last_error.as_deref(),
+                    Some("bus response missing receipt for event")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn flush_outbox_batches_http_failure_retries_in_single_update_transaction() {
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = ShadowStore::open(dir.path().join("shadow.db")).unwrap();
+        let now = Utc::now() - ChronoDuration::seconds(10);
+
+        let count = 32usize;
+        let ids: Vec<String> = (0..count).map(|i| format!("http-err-evt-{i:02}")).collect();
+        let payloads: Vec<String> = (0..count)
+            .map(|i| format!(r#"{{"agent":"shadow-opencode","event_type":"turn","seq":{i}}}"#))
+            .collect();
+        let events: Vec<BatchPageEvent<'_>> = ids
+            .iter()
+            .zip(payloads.iter())
+            .map(|(id, payload)| BatchPageEvent {
+                event_id: id.as_str(),
+                event_type: "turn",
+                payload_json: payload.as_str(),
+            })
+            .collect();
+        store
+            .record_page_and_cursor_batch("opencode", "opencode", "v1", "{}", &events, now)
+            .unwrap();
+
+        let long_err = format!("upstream\n{}", "x".repeat(300));
+        let bus_url = spawn_mock_bus("500 Internal Server Error", long_err).await;
+
+        let client = bus_client_with_token(None);
+        let writes_before = store.db().metrics().write_count.load(Ordering::SeqCst);
+        let stats = flush_outbox(&client, &bus_url, &store, 32).await;
+        let writes_used = store.db().metrics().write_count.load(Ordering::SeqCst) - writes_before;
+
+        assert_eq!(stats.delivered, 0);
+        assert_eq!(stats.warnings, 1);
+        // 1 claim + 1 batch retry update = 2 writes (stops after error round).
+        assert_eq!(
+            writes_used, 2,
+            "expected exactly 2 write transactions (1 claim + 1 batch retry), got {writes_used}"
+        );
+
+        for id in &ids {
+            let row = store.get_outbox(id).unwrap().unwrap();
+            assert_eq!(row.state, "retry");
+            assert_eq!(row.attempts, 1);
+            let err = row.last_error.as_deref().expect("last_error recorded");
+            assert!(err.contains("HTTP 500"));
+            assert!(
+                !err.contains('\n'),
+                "error text must have newlines stripped"
+            );
+            assert!(
+                err.chars().count() <= 240,
+                "error text must be truncated to 240 chars"
+            );
+        }
     }
 }
