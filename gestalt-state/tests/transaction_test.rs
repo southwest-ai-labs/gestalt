@@ -8,8 +8,12 @@ fn rand_num_helper() -> usize {
 }
 
 fn setup_db() -> StateDb {
-    let db_path =
-        std::env::temp_dir().join(format!("test_transaction_test_{}.db", rand_num_helper()));
+    // The process id keeps runners that start one process per test from sharing a file.
+    let db_path = std::env::temp_dir().join(format!(
+        "test_transaction_test_{}_{}.db",
+        std::process::id(),
+        rand_num_helper()
+    ));
     if db_path.exists() {
         let _ = std::fs::remove_file(&db_path);
     }

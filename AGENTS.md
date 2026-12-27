@@ -93,7 +93,7 @@ bash skills/gestalt-agent-mesh/tests/skill_lint_test.sh
 ```
 
 ### SWAL Agent Runner (Node.js)
-When modifying `swal-agent-runner/**`, run the Node.js CI checks:
+When modifying `swal-agent-runner/**`, run the same TypeScript lint, Vitest suite, audit, and production build checks executed in CI:
 ```bash
 cd swal-agent-runner
 npm ci

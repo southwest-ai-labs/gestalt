@@ -21,8 +21,9 @@
 //! (agent, llm, provider, decision, requested_by) across all agents.
 
 use axum::{
-    extract::{DefaultBodyLimit, Query, Request, State},
-    http::StatusCode,
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
+    http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::IntoResponse,
     routing::{get, post},
@@ -179,6 +180,14 @@ pub fn build_router(state: BusState) -> Router {
         .route("/dashboard", get(dashboard_html))
         .route("/api/dashboard/events", get(dashboard_events_http))
         .route("/api/dashboard/thinking", get(dashboard_thinking_http))
+        .route(
+            "/api/dashboard/thinking/{id}/approve",
+            post(dashboard_thinking_approve_http),
+        )
+        .route(
+            "/api/dashboard/thinking/{id}/reject",
+            post(dashboard_thinking_reject_http),
+        )
         .route("/api/dashboard/quota", get(dashboard_quota_http))
         .route("/api/health/providers", get(providers_health_http))
         .route(
@@ -329,20 +338,43 @@ pub async fn handle_events_batch_http(
     State(state): State<BusState>,
     Json(events): Json<Vec<BusEvent>>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-    let _receipt_guard = BATCH_RECEIPT_LOCK.lock().await;
+    let receipt_guard = BATCH_RECEIPT_LOCK.lock().await;
 
     let event_count = events.len();
     let event_ids: Vec<Option<String>> = events.iter().map(extract_shadow_event_id).collect();
     let mut seqs: Vec<Option<i64>> = vec![None; event_count];
     let mut receipts: Vec<Option<BatchEventReceipt>> = vec![None; event_count];
     let mut pending_indices: Vec<usize> = Vec::with_capacity(event_count);
+    let mut first_seen_in_batch: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::new();
+    let mut intra_batch_dups: Vec<(usize, usize)> = Vec::new();
 
-    // Pre-check durable receipts: already-accepted ids skip timeline persistence.
-    for (i, _ev) in events.iter().enumerate() {
-        let shadow_id = event_ids[i].as_deref();
-        if let (Some(store), Some(event_id)) = (state.shadow_store.as_ref(), shadow_id) {
-            match store.get_receipt(event_id) {
-                Ok(Some(existing)) => {
+    // Pre-check durable receipts in one chunked query: already-accepted ids
+    // skip timeline persistence.
+    let existing_receipts = if let Some(store) = state.shadow_store.as_ref() {
+        let shadow_ids: Vec<&str> = event_ids.iter().filter_map(|id| id.as_deref()).collect();
+        if shadow_ids.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            match store.get_receipts_batch(&shadow_ids) {
+                Ok(map) => map,
+                Err(e) => {
+                    warn!(
+                        error = %e,
+                        "failed to read durable bus receipts batch; falling back to timeline dedup"
+                    );
+                    std::collections::HashMap::new()
+                },
+            }
+        }
+    } else {
+        std::collections::HashMap::new()
+    };
+
+    for i in 0..event_count {
+        if state.shadow_store.is_some() {
+            if let Some(event_id) = event_ids[i].as_deref() {
+                if let Some(existing) = existing_receipts.get(event_id) {
                     seqs[i] = Some(existing.timeline_seq);
                     receipts[i] = Some(BatchEventReceipt {
                         accepted: false,
@@ -350,15 +382,12 @@ pub async fn handle_events_batch_http(
                         seq: Some(existing.timeline_seq),
                     });
                     continue;
-                },
-                Ok(None) => {},
-                Err(e) => {
-                    warn!(
-                        event_id = %event_id,
-                        error = %e,
-                        "failed to read durable bus receipt; falling back to timeline dedup"
-                    );
-                },
+                }
+                if let Some(&first_idx) = first_seen_in_batch.get(event_id) {
+                    intra_batch_dups.push((i, first_idx));
+                    continue;
+                }
+                first_seen_in_batch.insert(event_id, i);
             }
         }
         pending_indices.push(i);
@@ -376,118 +405,144 @@ pub async fn handle_events_batch_http(
         seqs[i] = seq;
     }
 
-    // Record receipts for pending events and derive per-position outcomes.
-    for (i, ev) in events.iter().enumerate() {
-        if receipts[i].is_some() {
-            continue;
-        }
-        let shadow_id = event_ids[i].as_deref();
-        match (state.shadow_store.as_ref(), shadow_id) {
-            (Some(store), Some(event_id)) => {
+    // Record receipts and enqueue Xavier deliveries in a single transaction,
+    // and derive per-position outcomes for pending events.
+    if let Some(store) = state.shadow_store.as_ref() {
+        let mut to_record_indices: Vec<usize> = Vec::new();
+        let mut to_record_entries: Vec<gestalt_state::BatchReceiptEntry<'_>> = Vec::new();
+        let mut deduped_shadow_indices: Vec<usize> = Vec::new();
+
+        for &i in &pending_indices {
+            if let Some(event_id) = event_ids[i].as_deref() {
                 if let Some(seq) = seqs[i] {
-                    match store.insert_receipt(
+                    to_record_indices.push(i);
+                    to_record_entries.push(gestalt_state::BatchReceiptEntry {
                         event_id,
-                        receipt_source(ev),
-                        seq,
-                        chrono::Utc::now(),
-                    ) {
-                        Ok(true) => {
-                            receipts[i] = Some(BatchEventReceipt {
-                                accepted: true,
-                                duplicate: false,
-                                seq: Some(seq),
-                            });
-                        },
-                        Ok(false) => {
-                            // Receipt appeared concurrently; prefer the durable
-                            // receipt's sequence and report a duplicate.
-                            match store.get_receipt(event_id) {
-                                Ok(Some(existing)) => {
-                                    seqs[i] = Some(existing.timeline_seq);
-                                    receipts[i] = Some(BatchEventReceipt {
-                                        accepted: false,
-                                        duplicate: true,
-                                        seq: Some(existing.timeline_seq),
-                                    });
-                                },
-                                Ok(None) => {
-                                    receipts[i] = Some(BatchEventReceipt {
-                                        accepted: true,
-                                        duplicate: false,
-                                        seq: Some(seq),
-                                    });
-                                },
-                                Err(e) => {
-                                    warn!(
-                                        event_id = %event_id,
-                                        error = %e,
-                                        "failed to re-read durable bus receipt after conflict"
-                                    );
-                                    receipts[i] = Some(BatchEventReceipt {
-                                        accepted: true,
-                                        duplicate: false,
-                                        seq: Some(seq),
-                                    });
-                                },
-                            }
-                        },
-                        Err(e) => {
-                            warn!(
-                                event_id = %event_id,
-                                error = %e,
-                                "failed to persist durable bus receipt; event remains in timeline"
-                            );
-                            receipts[i] = Some(BatchEventReceipt {
-                                accepted: true,
-                                duplicate: false,
-                                seq: Some(seq),
-                            });
-                        },
-                    }
+                        source: receipt_source(&events[i]),
+                        timeline_seq: seq,
+                    });
                 } else {
-                    // Internal hash dedup yielded no seq; if a receipt exists
-                    // after the transaction, reuse its timeline sequence.
-                    match store.get_receipt(event_id) {
-                        Ok(Some(existing)) => {
-                            seqs[i] = Some(existing.timeline_seq);
-                            receipts[i] = Some(BatchEventReceipt {
-                                accepted: false,
-                                duplicate: true,
-                                seq: Some(existing.timeline_seq),
-                            });
-                        },
-                        Ok(None) => {
-                            receipts[i] = Some(BatchEventReceipt {
-                                accepted: false,
-                                duplicate: true,
-                                seq: None,
-                            });
-                        },
-                        Err(e) => {
-                            warn!(
-                                event_id = %event_id,
-                                error = %e,
-                                "failed to check durable bus receipt after internal dedup"
-                            );
-                            receipts[i] = Some(BatchEventReceipt {
-                                accepted: false,
-                                duplicate: true,
-                                seq: None,
-                            });
-                        },
-                    }
+                    deduped_shadow_indices.push(i);
                 }
-            },
-            _ => {
+            } else {
                 let seq = seqs[i];
                 receipts[i] = Some(BatchEventReceipt {
                     accepted: seq.is_some(),
                     duplicate: seq.is_none(),
                     seq,
                 });
-            },
+            }
+        }
+
+        if !to_record_entries.is_empty() {
+            let now = chrono::Utc::now();
+            match store.record_receipts_and_enqueue_xavier_batch(&to_record_entries, now) {
+                Ok(outcomes) => {
+                    for (&i, outcome) in to_record_indices.iter().zip(outcomes) {
+                        match outcome {
+                            gestalt_state::BatchReceiptWriteOutcome::Inserted => {
+                                receipts[i] = Some(BatchEventReceipt {
+                                    accepted: true,
+                                    duplicate: false,
+                                    seq: seqs[i],
+                                });
+                            },
+                            gestalt_state::BatchReceiptWriteOutcome::AlreadyExists(Some(
+                                existing,
+                            )) => {
+                                // Receipt appeared concurrently; prefer the durable
+                                // receipt's sequence and report a duplicate.
+                                seqs[i] = Some(existing.timeline_seq);
+                                receipts[i] = Some(BatchEventReceipt {
+                                    accepted: false,
+                                    duplicate: true,
+                                    seq: Some(existing.timeline_seq),
+                                });
+                            },
+                            gestalt_state::BatchReceiptWriteOutcome::AlreadyExists(None) => {
+                                receipts[i] = Some(BatchEventReceipt {
+                                    accepted: true,
+                                    duplicate: false,
+                                    seq: seqs[i],
+                                });
+                            },
+                        }
+                    }
+                },
+                Err(e) => {
+                    warn!(
+                        count = to_record_entries.len(),
+                        error = %e,
+                        "failed to persist durable bus receipts batch; events remain in timeline"
+                    );
+                    for &i in &to_record_indices {
+                        receipts[i] = Some(BatchEventReceipt {
+                            accepted: true,
+                            duplicate: false,
+                            seq: seqs[i],
+                        });
+                    }
+                },
+            }
+        }
+
+        if !deduped_shadow_indices.is_empty() {
+            // Internal hash dedup yielded no seq; if a receipt exists after the
+            // transaction, reuse its timeline sequence.
+            let deduped_ids: Vec<&str> = deduped_shadow_indices
+                .iter()
+                .filter_map(|&i| event_ids[i].as_deref())
+                .collect();
+            let fallback_receipts = match store.get_receipts_batch(&deduped_ids) {
+                Ok(map) => map,
+                Err(e) => {
+                    warn!(
+                        error = %e,
+                        "failed to check durable bus receipts after internal dedup"
+                    );
+                    std::collections::HashMap::new()
+                },
+            };
+            for &i in &deduped_shadow_indices {
+                let existing_seq = event_ids[i]
+                    .as_deref()
+                    .and_then(|id| fallback_receipts.get(id))
+                    .map(|r| r.timeline_seq);
+                if let Some(seq) = existing_seq {
+                    seqs[i] = Some(seq);
+                }
+                receipts[i] = Some(BatchEventReceipt {
+                    accepted: false,
+                    duplicate: true,
+                    seq: existing_seq,
+                });
+            }
+        }
+    } else {
+        for &i in &pending_indices {
+            let seq = seqs[i];
+            receipts[i] = Some(BatchEventReceipt {
+                accepted: seq.is_some(),
+                duplicate: seq.is_none(),
+                seq,
+            });
         }
     }
+
+    // Intra-batch duplicate shadow event_ids reuse the first occurrence's sequence.
+    for (dup_idx, first_idx) in intra_batch_dups {
+        let first_seq = seqs[first_idx];
+        seqs[dup_idx] = first_seq;
+        receipts[dup_idx] = Some(BatchEventReceipt {
+            accepted: false,
+            duplicate: true,
+            seq: first_seq,
+        });
+    }
+
+    // Database persistence is complete; release the lock before WebSocket
+    // fan-out, legacy sink spawning, and periodic maintenance.
+    drop(receipt_guard);
 
     let receipts: Vec<BatchEventReceipt> = receipts
         .into_iter()
@@ -519,30 +574,11 @@ pub async fn handle_events_batch_http(
             };
             gestalt_router::ws::gestalt_ws::publish_to_all_adapters(&ev_ws);
 
-            match (event_ids[i].as_deref(), state.shadow_store.as_ref()) {
-                (Some(event_id), Some(store)) => {
-                    // F08 batch events are enqueued only; the single background
-                    // worker claims and delivers them (no per-batch spawn).
-                    let now = chrono::Utc::now();
-                    if let Err(e) =
-                        store.enqueue_xavier_delivery(event_id, receipt_source(ev), now, now)
-                    {
-                        warn!(
-                            event_id = %event_id,
-                            error = %e,
-                            "failed to enqueue Xavier delivery for batch event (event preserved in StateDb)"
-                        );
-                    }
-                },
-                (Some(_event_id), None) => {
-                    // F08 event without a shadow store: never fall back to the
-                    // blind legacy sink (avoids double/unverified delivery).
-                },
-                (None, _) => {
-                    if state.sink.is_some() {
-                        legacy_sink_events.push(ev.clone());
-                    }
-                },
+            // F08 shadow events with a store were already enqueued in
+            // `record_receipts_and_enqueue_xavier_batch`; F08 events without a
+            // shadow store never fall back to the blind legacy sink.
+            if event_ids[i].is_none() && state.sink.is_some() {
+                legacy_sink_events.push(ev.clone());
             }
         } else {
             deduped += 1;
@@ -670,6 +706,149 @@ async fn dashboard_thinking_http(
     ))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct InsightDecisionRequest {
+    note: Option<String>,
+}
+
+/// Serializes load + modify + save of the insight queue file inside this
+/// process, so two simultaneous decisions cannot overwrite each other.
+static INSIGHT_QUEUE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+type ThinkingActionError = (StatusCode, Json<serde_json::Value>);
+
+fn thinking_action_error(status: StatusCode, error: &str, message: String) -> ThinkingActionError {
+    (
+        status,
+        Json(serde_json::json!({
+            "error": error,
+            "message": message,
+        })),
+    )
+}
+
+fn parse_insight_decision_note(body: &Bytes) -> Result<Option<String>, ThinkingActionError> {
+    if body.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(None);
+    }
+    let payload: InsightDecisionRequest = serde_json::from_slice(body).map_err(|e| {
+        thinking_action_error(
+            StatusCode::BAD_REQUEST,
+            "Bad Request",
+            format!("Invalid JSON payload: {e}"),
+        )
+    })?;
+    Ok(payload.note.and_then(|n| {
+        let trimmed = n.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }))
+}
+
+/// Requires a JSON content type even when the body is empty. Browsers must then
+/// send a CORS preflight, so another website cannot submit a decision to a
+/// loopback bus that runs without a token.
+fn require_json_content_type(headers: &HeaderMap) -> Result<(), ThinkingActionError> {
+    let is_json = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"));
+    if is_json {
+        return Ok(());
+    }
+    Err(thinking_action_error(
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        "Unsupported Media Type",
+        "Expected Content-Type: application/json".to_string(),
+    ))
+}
+
+fn update_dashboard_thinking_status(
+    id: &str,
+    status: gestalt_router::xavier_cognitive::InsightStatus,
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> Result<
+    (
+        gestalt_router::xavier_cognitive::PendingInsight,
+        gestalt_router::dashboard_api::DashboardThinkingResponse,
+    ),
+    ThinkingActionError,
+> {
+    require_json_content_type(headers)?;
+    let note = parse_insight_decision_note(body)?;
+    let _guard = INSIGHT_QUEUE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let path = repo_root().join(".gestalt").join("pending-insights.json");
+    let mut queue = gestalt_router::xavier_cognitive::InsightApprovalQueue::load_or_default(&path)
+        .map_err(|e| {
+            thinking_action_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal Server Error",
+                e,
+            )
+        })?;
+    let item = queue
+        .set_status(id, status, note)
+        .map_err(|e| thinking_action_error(StatusCode::NOT_FOUND, "Not Found", e))?
+        .clone();
+    queue.save(&path).map_err(|e| {
+        thinking_action_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal Server Error",
+            e,
+        )
+    })?;
+    Ok((
+        item,
+        gestalt_router::dashboard_api::build_thinking_dashboard(&queue),
+    ))
+}
+
+/// `POST /api/dashboard/thinking/{id}/approve` — approve a pending insight and
+/// promote it to the bus, like `gestalt insights approve`. Promotion is
+/// fail-open: the approval stays saved if the event cannot be stored.
+async fn dashboard_thinking_approve_http(
+    State(state): State<BusState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<gestalt_router::dashboard_api::DashboardThinkingResponse>, ThinkingActionError> {
+    let (item, dashboard) = update_dashboard_thinking_status(
+        &id,
+        gestalt_router::xavier_cognitive::InsightStatus::Approved,
+        &headers,
+        &body,
+    )?;
+    let ev = BusEvent::new("gestalt", "insight_approved", item.content.clone())
+        .with_project(item.project_id.clone())
+        .with_metadata(serde_json::to_value(&item).unwrap_or_default());
+    if let Err((_, e)) = handle_event_http(State(state), Json(ev)).await {
+        warn!(insight_id = %item.id, error = %e, "approved insight was not promoted to the bus");
+    }
+    Ok(Json(dashboard))
+}
+
+/// `POST /api/dashboard/thinking/{id}/reject` — reject a pending insight.
+async fn dashboard_thinking_reject_http(
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<gestalt_router::dashboard_api::DashboardThinkingResponse>, ThinkingActionError> {
+    update_dashboard_thinking_status(
+        &id,
+        gestalt_router::xavier_cognitive::InsightStatus::Rejected,
+        &headers,
+        &body,
+    )
+    .map(|(_, dashboard)| Json(dashboard))
+}
+
 /// `GET /api/dashboard/quota` — today's usage vs `.gestalt/quota.toml` budgets.
 async fn dashboard_quota_http(
 ) -> Result<Json<gestalt_router::dashboard_api::DashboardQuotaResponse>, (StatusCode, String)> {
@@ -773,6 +952,7 @@ pub async fn serve(
     println!("   POST /api/event  — push a BusEvent");
     println!("   GET  /api/events — tail recent events");
     println!("   GET  /healthz    — liveness");
+    println!("   GET  /dashboard  — observability dashboard (http://{addr}/dashboard)");
     println!("   GET  /api/health/providers — provider CLI health (?force=true)");
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
