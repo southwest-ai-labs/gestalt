@@ -272,6 +272,7 @@ pub async fn serve_with_shutdown(
     println!("   GET  /api/events — tail recent events");
     println!("   POST /api/task   — declarative routing task API");
     println!("   GET  /healthz    — liveness");
+    println!("   GET  /dashboard  — observability dashboard (http://{addr}/dashboard)");
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
 
