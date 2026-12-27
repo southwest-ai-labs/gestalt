@@ -56,6 +56,14 @@ pub enum WsEvent {
         path: String,
         message: String,
     },
+    /// A live log line emitted by a running agent's stdout or stderr.
+    AgentLog {
+        run_id: String,
+        agent_id: String,
+        stream: String,
+        line: String,
+        timestamp: String,
+    },
 }
 
 impl WsEvent {
@@ -102,6 +110,13 @@ mod tests {
                 agent_b: "agent-2".into(),
                 path: "src/file.rs".into(),
                 message: "Conflict: agents agent-1 and agent-2 both locked src/file.rs".into(),
+            },
+            WsEvent::AgentLog {
+                run_id: "run-1".into(),
+                agent_id: "agent-1".into(),
+                stream: "stdout".into(),
+                line: "compiling crate gestalt-router".into(),
+                timestamp: "2026-12-27T00:00:00Z".into(),
             },
         ];
 
