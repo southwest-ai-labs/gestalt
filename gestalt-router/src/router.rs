@@ -1059,6 +1059,10 @@ impl Router {
             let _ = self.worktrees.cleanup_worktree(wt).await;
         }
 
+        // Compute real run outcome: success only when every agent ends in
+        // Success or NoChanges and there are no merge conflicts or review-blocked branches.
+        let run_success = compute_run_success(&agent_results, &conflicts, &review_blocked_branches);
+
         // 10. Fire RunFinished Event and complete StateDb run
         let summary = format!(
             "Completed run with {} agents. Merged: {}. Conflicts: {}.",
@@ -1077,7 +1081,7 @@ impl Router {
             BusEvent::new("gestalt", "run_finished", summary.clone())
                 .with_run_id(run_id_str_for_bus.clone())
                 .with_project(crate::project_scope::current_project_label())
-                .with_state("Success")
+                .with_state(if run_success { "Success" } else { "Failed" })
                 .with_metadata(serde_json::json!({
                     "agents": agent_results.len(),
                     "merged_branches": merged_branches.len(),
@@ -1115,14 +1119,14 @@ impl Router {
         // 11. POST: Archive run results — local BM25 (always) + Xavier (if available)
         let report = RunReport {
             run_id,
-            task: spec.task.clone(),
-            agents: agent_results.clone(),
+            task: spec.task,
+            agents: agent_results,
             duration_ms,
-            merged_branches: merged_branches.clone(),
-            conflicts: conflicts.clone(),
-            events_path: events_path.clone(),
-            success: true,
-            review_blocked_branches: review_blocked_branches.clone(),
+            merged_branches,
+            conflicts,
+            events_path,
+            success: run_success,
+            review_blocked_branches,
         };
         let content =
             serde_json::to_string_pretty(&report.to_json()).unwrap_or_else(|_| "{}".to_string());
@@ -1145,10 +1149,10 @@ impl Router {
         if let Some(ref xavier) = xavier_opt {
             let metadata = serde_json::json!({
                 "run_id": run_id.to_string(),
-                "task": spec.task,
-                "agents": agent_results.len(),
+                "task": report.task,
+                "agents": report.agents.len(),
                 "duration_ms": duration_ms,
-                "success": true,
+                "success": run_success,
             });
 
             match xavier.archive_run(&content, &run_id_str, metadata).await {
@@ -1165,18 +1169,25 @@ impl Router {
             }
         }
 
-        Ok(RunReport {
-            run_id,
-            task: spec.task,
-            agents: agent_results,
-            duration_ms,
-            merged_branches,
-            conflicts,
-            events_path,
-            success: true,
-            review_blocked_branches,
-        })
+        Ok(report)
     }
+}
+
+/// Computes whether a completed router run succeeded.
+///
+/// A run succeeds only when every agent finishes in `AgentState::Success` or
+/// `AgentState::NoChanges`, no merge conflicts occurred, and no branches were
+/// blocked by cross-model review.
+pub fn compute_run_success(
+    agents: &[AgentResult],
+    conflicts: &[ConflictInfo],
+    review_blocked_branches: &[String],
+) -> bool {
+    agents
+        .iter()
+        .all(|a| matches!(a.state, AgentState::Success | AgentState::NoChanges))
+        && conflicts.is_empty()
+        && review_blocked_branches.is_empty()
 }
 
 // --- Retry with exponential backoff ---------------------------------------
@@ -1944,5 +1955,134 @@ mod retry_tests {
             annotate_retry_count(None, 2),
             "transient failure after 2 retry attempt(s)"
         );
+    }
+
+    #[test]
+    fn compute_run_success_reflects_agent_states_conflicts_and_review_blocks() {
+        // Success and NoChanges with no conflicts or blocked branches => true
+        assert!(compute_run_success(
+            &[
+                agent_result(AgentState::Success, None),
+                agent_result(AgentState::NoChanges, None),
+            ],
+            &[],
+            &[],
+        ));
+
+        // Any failing or non-terminal agent state => false
+        for bad_state in [
+            AgentState::Crashed,
+            AgentState::Timeout,
+            AgentState::Quarantined,
+            AgentState::Pending,
+            AgentState::Running,
+        ] {
+            assert!(
+                !compute_run_success(
+                    &[
+                        agent_result(AgentState::Success, None),
+                        agent_result(bad_state.clone(), Some("boom")),
+                    ],
+                    &[],
+                    &[],
+                ),
+                "expected false for agent state {bad_state:?}"
+            );
+        }
+
+        // Merge conflict => false
+        assert!(!compute_run_success(
+            &[agent_result(AgentState::Success, None)],
+            &[ConflictInfo {
+                agent_id: "agent-0".to_string(),
+                path: "src/lib.rs".to_string(),
+            }],
+            &[],
+        ));
+
+        // Review-blocked branch => false
+        assert!(!compute_run_success(
+            &[agent_result(AgentState::Success, None)],
+            &[],
+            &["gestalt/run/agent-0".to_string()],
+        ));
+    }
+
+    fn setup_router_test_repo(dir: &Path) {
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .expect("git command failed");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Router Test"]);
+        run(&["config", "user.email", "router@test.local"]);
+        std::fs::write(dir.join("README.md"), "hello\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "init"]);
+    }
+
+    #[tokio::test]
+    async fn router_execute_propagates_success_and_failure_to_report_and_bus() {
+        for (outcome, expected_success, expected_bus_state) in [
+            (MockOutcome::SuccessResult, true, "Success"),
+            (MockOutcome::PermanentResult, false, "Failed"),
+        ] {
+            let repo_dir = std::env::temp_dir()
+                .join(format!("gestalt_router_status_{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&repo_dir).unwrap();
+            setup_router_test_repo(&repo_dir);
+
+            let db_path = repo_dir.join("state.db");
+            let state_db = Arc::new(StateDb::open(&db_path).unwrap());
+            let runner = Arc::new(MockRunner::with_outcomes(vec![outcome]));
+            let mut router =
+                Router::new(None, runner, state_db.clone(), MemState::new(), None, None);
+            router.worktrees = Arc::new(WorktreeManager::new(repo_dir.clone()));
+
+            let spec = RunSpec {
+                base_ref: "main".to_string(),
+                task: "verify run status".to_string(),
+                agents: vec![mock_spec()],
+                max_parallel: 1,
+                timeout: 10,
+                push: false,
+                integration_branch: None,
+            };
+
+            let report = router.execute(spec).await.unwrap();
+            assert_eq!(report.success, expected_success);
+            assert_eq!(report.to_json()["success"], expected_success);
+
+            // Allow spawned bus event persistence task to flush to StateDb.
+            let mut found_state = None;
+            let expected_run_id = report.run_id.to_string();
+            for _ in 0..40 {
+                let events = state_db
+                    .query_timeline(None, Some("run_finished"), None, None, 10)
+                    .unwrap_or_default();
+                if let Some(ev) = events.into_iter().find(|e| e.run_id == expected_run_id) {
+                    if let Ok(payload) = serde_json::from_str::<serde_json::Value>(&ev.payload) {
+                        found_state = payload
+                            .get("state")
+                            .and_then(|s| s.as_str())
+                            .map(str::to_string);
+                    }
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            assert_eq!(found_state.as_deref(), Some(expected_bus_state));
+
+            let _ = std::fs::remove_dir_all(&repo_dir);
+        }
     }
 }

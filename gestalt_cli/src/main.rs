@@ -459,7 +459,7 @@ enum Commands {
         task: String,
 
         /// Agent commands (can be specified multiple times, e.g. --agents "python agent.py")
-        #[arg(long, value_name = "COMMAND")]
+        #[arg(long, value_name = "COMMAND", required = true)]
         agents: Vec<String>,
 
         /// Base git ref (branch or commit SHA)
@@ -1568,6 +1568,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             telemetry_json,
             telemetry_out,
         } => {
+            let telemetry_to_stdout = telemetry_json && telemetry_out.is_none();
+            if json && telemetry_to_stdout {
+                eprintln!(
+                    "Error: --json and --telemetry-json cannot both write to stdout; pass --telemetry-out <PATH> to write telemetry to a file."
+                );
+                std::process::exit(2);
+            }
+            let machine_stdout = json || telemetry_to_stdout;
+
             info!(
                 "Starting Gestalt Router run: task='{}', agents={}, max_parallel={}, timeout={}s",
                 task,
@@ -1576,13 +1585,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 timeout
             );
 
-            println!("🚀 Gestalt Router Run");
-            println!("   Task: {}", task);
-            println!("   Agents: {}", agents.len());
-            println!("   Base ref: {}", base_ref);
-            println!("   Max parallel: {}", max_parallel);
-            println!("   Timeout: {}s", timeout);
-            println!();
+            if !machine_stdout {
+                println!("🚀 Gestalt Router Run");
+                println!("   Task: {}", task);
+                println!("   Agents: {}", agents.len());
+                println!("   Base ref: {}", base_ref);
+                println!("   Max parallel: {}", max_parallel);
+                println!("   Timeout: {}s", timeout);
+                println!();
+            }
 
             // 1. Create SubprocessRunner with the configured timeout
             let timeout_dur = std::time::Duration::from_secs(timeout);
@@ -1655,8 +1666,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join(".gestalt")
                 .join("state.db");
-            let state_db =
-                Arc::new(StateDb::open(&state_db_path).expect("Failed to open state database"));
+            let state_db = match StateDb::open(&state_db_path) {
+                Ok(db) => Arc::new(db),
+                Err(e) => {
+                    error!(
+                        "Failed to open state database at {}: {}",
+                        state_db_path.display(),
+                        e
+                    );
+                    eprintln!(
+                        "❌ Failed to open state database at {}: {}",
+                        state_db_path.display(),
+                        e
+                    );
+                    std::process::exit(1);
+                },
+            };
             let mem_state = MemState::new();
 
             let mut router = Router::new(
@@ -1671,7 +1696,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(engine) = search_engine {
                 router = router.with_search_engine(engine);
             }
-            println!("⚙️  Executing run...");
+            if !machine_stdout {
+                println!("⚙️  Executing run...");
+            }
 
             // The router future owns the agent subprocesses and the worktrees;
             // dropping it on shutdown aborts the in-flight agents.
@@ -1704,60 +1731,67 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             commands::telemetry::record_from_report(&report, telemetry_started);
                         commands::telemetry::emit(&rec, telemetry_out.as_deref())?;
                     }
-                    println!();
-                    println!("📊 Run Report:");
-                    println!("   Run ID: {}", report.run_id);
-                    println!("   Success: {}", report.success);
-                    println!("   Agents: {}", report.agents.len());
-                    println!("   Merged branches: {}", report.merged_branches.len());
-                    println!("   Conflicts: {}", report.conflicts.len());
-                    println!("   Events log: {}", report.events_path);
-                    println!();
-
-                    // Print individual agent results
-                    for agent in &report.agents {
-                        let icon = match agent.state {
-                            AgentState::Success => "✅",
-                            AgentState::NoChanges => "⏭️",
-                            AgentState::Timeout => "⏰",
-                            AgentState::Crashed => "💥",
-                            AgentState::Quarantined => "⚠️",
-                            AgentState::Pending => "⏳",
-                            AgentState::Running => "🔄",
-                        };
-                        println!("   {} [{}] {:?}", icon, agent.agent_id, agent.state);
-                        if let Some(ref err) = agent.error {
-                            println!("      Error: {}", err);
-                        }
-                        if let Some(ref out) = agent.output {
-                            if !out.is_empty() {
-                                println!("      Output: {}...", &out[..out.len().min(200)]);
-                            }
-                        }
-                        if !agent.changed_files.is_empty() {
-                            println!("      Changed files: {}", agent.changed_files.len());
-                        }
-                        println!("      Duration: {}ms", agent.duration_ms);
-                    }
-
-                    // Print conflicts if any
-                    if !report.conflicts.is_empty() {
-                        println!();
-                        println!("   ⚠️  Conflicts:");
-                        for conflict in &report.conflicts {
-                            println!("      - {}: {}", conflict.agent_id, conflict.path);
-                        }
-                    }
 
                     if json {
-                        println!();
                         println!("{}", serde_json::to_string_pretty(&report)?);
+                    } else if !telemetry_to_stdout {
+                        println!();
+                        println!("📊 Run Report:");
+                        println!("   Run ID: {}", report.run_id);
+                        println!("   Success: {}", report.success);
+                        println!("   Agents: {}", report.agents.len());
+                        println!("   Merged branches: {}", report.merged_branches.len());
+                        println!("   Conflicts: {}", report.conflicts.len());
+                        println!("   Events log: {}", report.events_path);
+                        println!();
+
+                        // Print individual agent results
+                        for agent in &report.agents {
+                            let icon = match agent.state {
+                                AgentState::Success => "✅",
+                                AgentState::NoChanges => "⏭️",
+                                AgentState::Timeout => "⏰",
+                                AgentState::Crashed => "💥",
+                                AgentState::Quarantined => "⚠️",
+                                AgentState::Pending => "⏳",
+                                AgentState::Running => "🔄",
+                            };
+                            println!("   {} [{}] {:?}", icon, agent.agent_id, agent.state);
+                            if let Some(ref err) = agent.error {
+                                println!("      Error: {}", err);
+                            }
+                            if let Some(ref out) = agent.output {
+                                if !out.is_empty() {
+                                    let preview =
+                                        gestalt_router::perf_tuning::compact_cli_output(out, 200);
+                                    println!("      Output: {}", preview);
+                                }
+                            }
+                            if !agent.changed_files.is_empty() {
+                                println!("      Changed files: {}", agent.changed_files.len());
+                            }
+                            println!("      Duration: {}ms", agent.duration_ms);
+                        }
+
+                        // Print conflicts if any
+                        if !report.conflicts.is_empty() {
+                            println!();
+                            println!("   ⚠️  Conflicts:");
+                            for conflict in &report.conflicts {
+                                println!("      - {}: {}", conflict.agent_id, conflict.path);
+                            }
+                        }
                     }
+
                     run_guard.finish();
+                    if !report.success {
+                        std::process::exit(1);
+                    }
                 },
                 Some(Err(e)) => {
                     error!("Router execution failed: {}", e);
                     eprintln!("❌ Router execution failed: {}", e);
+                    run_guard.finish();
                     std::process::exit(1);
                 },
             }
