@@ -2,7 +2,14 @@ use colored::*;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::signal;
-use tokio_tungstenite::{connect_async, tungstenite::protocol::Message};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{
+        client::IntoClientRequest,
+        http::{header::AUTHORIZATION, HeaderValue, Request},
+        protocol::Message,
+    },
+};
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct BusEvent {
@@ -15,6 +22,26 @@ pub struct BusEvent {
     pub run_id: Option<String>,
     #[serde(default)]
     pub ts: Option<String>,
+}
+
+/// Reads the bus bearer token from `GESTALT_BUS_TOKEN`, falling back to `GESTALT_API_TOKEN`.
+pub fn bus_auth_token() -> Option<String> {
+    ["GESTALT_BUS_TOKEN", "GESTALT_API_TOKEN"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .map(|t| t.trim().to_string())
+        .find(|t| !t.is_empty())
+}
+
+/// Builds a WebSocket handshake request, attaching `Authorization: Bearer <token>` when set.
+pub fn build_ws_request(ws_url: &str, token: Option<&str>) -> anyhow::Result<Request<()>> {
+    let mut request = ws_url.into_client_request()?;
+    if let Some(tok) = token.map(str::trim).filter(|t| !t.is_empty()) {
+        let header_value = HeaderValue::from_str(&format!("Bearer {tok}"))
+            .map_err(|_| anyhow::anyhow!("Invalid characters in bus auth token header"))?;
+        request.headers_mut().insert(AUTHORIZATION, header_value);
+    }
+    Ok(request)
 }
 
 pub fn matches_filter(
@@ -43,16 +70,26 @@ pub fn format_event(event: &BusEvent) -> String {
     format!("{} {} {} {}", time_str, agent_str, type_str, event.summary)
 }
 
+pub fn format_event_json(event: &BusEvent) -> anyhow::Result<String> {
+    Ok(serde_json::to_string(event)?)
+}
+
 #[allow(dead_code)]
 pub async fn run_subscribe(
     ws_url: &str,
     filter_agent: Option<String>,
     filter_type: Option<String>,
+    json: bool,
 ) -> anyhow::Result<()> {
-    println!("🔌 Connecting to WebSocket at {}", ws_url);
+    if !json {
+        println!("🔌 Connecting to WebSocket at {}", ws_url);
+    }
 
-    let (ws_stream, _) = connect_async(ws_url).await?;
-    println!("✅ Connected! Waiting for events...");
+    let request = build_ws_request(ws_url, bus_auth_token().as_deref())?;
+    let (ws_stream, _) = connect_async(request).await?;
+    if !json {
+        println!("✅ Connected! Waiting for events...");
+    }
 
     let (_, mut read) = ws_stream.split();
 
@@ -66,12 +103,18 @@ pub async fn run_subscribe(
                     Some(Ok(Message::Text(text))) => {
                         if let Ok(event) = serde_json::from_str::<BusEvent>(&text) {
                             if matches_filter(&event, filter_agent_ref, filter_type_ref) {
-                                println!("{}", format_event(&event));
+                                if json {
+                                    println!("{}", format_event_json(&event)?);
+                                } else {
+                                    println!("{}", format_event(&event));
+                                }
                             }
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => {
-                        println!("🔌 Connection closed by server.");
+                        if !json {
+                            println!("🔌 Connection closed by server.");
+                        }
                         break;
                     }
                     Some(Err(e)) => {
@@ -82,7 +125,9 @@ pub async fn run_subscribe(
                 }
             }
             _ = signal::ctrl_c() => {
-                println!("\n👋 Exiting...");
+                if !json {
+                    println!("\n👋 Exiting...");
+                }
                 break;
             }
         }

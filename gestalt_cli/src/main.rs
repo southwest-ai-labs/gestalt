@@ -1,6 +1,6 @@
-//! OpenClaw ↔ Gestalt CLI
+//! Gestalt Zero-MCP CLI
 //!
-//! CLI tool for interacting with Gestalt MCP Server and managing tasks.
+//! CLI-first multi-agent orchestration, universal event bus, and Xavier cognitive loop.
 
 // async_trait expands async fns to #[must_use] Future-returning fns, which the
 // new clippy::double_must_use lint (stable 1.99) flags as redundant. The
@@ -23,7 +23,6 @@ pub mod xavier_plugin;
 use crate::config::CliConfig;
 use crate::repl::{EchoHandler, InteractiveRepl};
 use clap::{Parser, Subcommand};
-use gestalt_core::ports::outbound::vfs::VirtualFS;
 use serde_json::json;
 use std::collections::HashMap;
 use std::fs;
@@ -228,7 +227,10 @@ impl Default for AdapterRegistry {
 #[derive(Parser, Debug)]
 #[command(name = "gestalt")]
 #[command(version)]
-#[command(about = "OpenClaw ↔ Gestalt Bridge CLI", long_about = None)]
+#[command(
+    about = "Gestalt Zero-MCP CLI — multi-agent orchestration, universal event bus, and Xavier cognitive loop",
+    long_about = None
+)]
 struct Args {
     #[command(subcommand)]
     command: Commands,
@@ -288,7 +290,8 @@ enum Commands {
         action: McpAction,
     },
 
-    /// Start the MCP server
+    /// Start the MCP server (legacy alias; use `gestalt mcp serve`)
+    #[command(hide = true)]
     Serve {
         /// Host to bind to
         #[arg(long, default_value = "127.0.0.1")]
@@ -309,10 +312,12 @@ enum Commands {
     /// Check environment sanity (doctor check)
     Doctor,
 
-    /// List available tools
+    /// List available MCP tools (legacy)
+    #[command(hide = true)]
     Tools,
 
-    /// Execute a tool
+    /// Execute an MCP tool (legacy)
+    #[command(hide = true)]
     Exec {
         /// Tool name
         #[arg()]
@@ -323,7 +328,8 @@ enum Commands {
         args: String,
     },
 
-    /// Create a task
+    /// Create a task (legacy)
+    #[command(hide = true)]
     TaskCreate {
         /// Task ID
         #[arg(short, long)]
@@ -342,7 +348,8 @@ enum Commands {
         db: Option<String>,
     },
 
-    /// List tasks
+    /// List tasks (legacy)
+    #[command(hide = true)]
     TaskList {
         /// Filter by status
         #[arg(short, long)]
@@ -353,7 +360,8 @@ enum Commands {
         db: Option<String>,
     },
 
-    /// Get task status
+    /// Get task status (legacy)
+    #[command(hide = true)]
     TaskStatus {
         /// Task ID
         #[arg()]
@@ -364,14 +372,16 @@ enum Commands {
         db: Option<String>,
     },
 
-    /// Analyze a project
+    /// Analyze a project via MCP (legacy)
+    #[command(hide = true)]
     Analyze {
         /// Project path
         #[arg(default_value = ".")]
         path: String,
     },
 
-    /// Search code
+    /// Search code via MCP (legacy)
+    #[command(hide = true)]
     Search {
         /// Search pattern
         #[arg()]
@@ -386,7 +396,8 @@ enum Commands {
         ext: String,
     },
 
-    /// Git operations
+    /// Git operations via MCP (legacy)
+    #[command(hide = true)]
     Git {
         /// Git command (status, log, branch)
         #[arg(default_value = "status")]
@@ -397,7 +408,8 @@ enum Commands {
         path: String,
     },
 
-    /// Read a file
+    /// Read a file via MCP (legacy)
+    #[command(hide = true)]
     Read {
         /// File path
         #[arg()]
@@ -408,7 +420,8 @@ enum Commands {
         lines: usize,
     },
 
-    /// Get file tree
+    /// Get file tree via MCP (legacy)
+    #[command(hide = true)]
     Tree {
         /// Directory path
         #[arg(default_value = ".")]
@@ -419,10 +432,12 @@ enum Commands {
         depth: usize,
     },
 
-    /// System info
+    /// System info via MCP (legacy)
+    #[command(hide = true)]
     SysInfo,
 
-    /// Start interactive REPL
+    /// Start interactive REPL (legacy)
+    #[command(hide = true)]
     Repl,
 
     /// Deprecated legacy stub (does not execute agents; use `gestalt run` or scripts/swarm_bridge.py)
@@ -443,7 +458,7 @@ enum Commands {
         #[arg(long)]
         task: String,
 
-        /// Agent commands (can be specified multiple times, e.g. --agent "python agent.py")
+        /// Agent commands (can be specified multiple times, e.g. --agents "python agent.py")
         #[arg(long, value_name = "COMMAND")]
         agents: Vec<String>,
 
@@ -458,6 +473,10 @@ enum Commands {
         /// Timeout in seconds for each agent
         #[arg(long, default_value_t = 300)]
         timeout: u64,
+
+        /// Emit the full run report as pretty-printed JSON to stdout
+        #[arg(long)]
+        json: bool,
 
         /// Emit an ATLAS ADR-003 TelemetryRunRecord (compact JSON) when the run ends
         #[arg(long)]
@@ -480,7 +499,7 @@ enum Commands {
         action: BusAction,
     },
 
-    /// Xavier Thinking Loop: synthesize insights from recent executions
+    /// Xavier Thinking Loop: synthesize and promote insights from recent executions (stored in Xavier memory)
     Thinking {
         #[command(subcommand)]
         action: Option<ThinkingAction>,
@@ -530,7 +549,7 @@ enum Commands {
         remember: bool,
     },
 
-    /// Review synthesized insights queued in .gestalt/pending-insights.json
+    /// Local insight approval queue: list, approve, or reject pending insights in .gestalt/pending-insights.json
     Insights {
         #[command(subcommand)]
         action: InsightsAction,
@@ -950,6 +969,12 @@ fn legacy_swarm_result() -> anyhow::Result<()> {
     anyhow::bail!(SWARM_DEPRECATED_MESSAGE)
 }
 
+fn warn_deprecated_legacy_command(command: &str, guidance: &str) {
+    eprintln!(
+        "⚠️  Deprecated: 'gestalt {command}' is a legacy command hidden from top-level help. {guidance}"
+    );
+}
+
 /// Wait for a spawned child process, or stop it when a shutdown is requested.
 ///
 /// Returns `Some(status)` when the child exited on its own, and `None` when we
@@ -1132,6 +1157,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
 
         Commands::Serve { host, port } => {
+            warn_deprecated_legacy_command("serve", "Use 'gestalt mcp serve' instead.");
             crate::bus::validate_bind_host_and_token(&host)?;
             info!("Starting MCP Server on {}:{}", host, port);
             println!("🚀 Starting Gestalt MCP Server on {}:{}", host, port);
@@ -1187,6 +1213,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
 
         Commands::Tools => {
+            warn_deprecated_legacy_command(
+                "tools",
+                "Use Zero-MCP CLI subcommands (run `gestalt --help`).",
+            );
             let tools_url = format!("{}/tools", url);
             let client = http_client.clone();
             let response =
@@ -1206,6 +1236,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
 
         Commands::Exec { tool, args } => {
+            warn_deprecated_legacy_command(
+                "exec",
+                "Use Zero-MCP CLI subcommands or `gestalt agent exec` instead.",
+            );
             info!("Executing tool: {}", tool);
             let args_json: serde_json::Value = serde_json::from_str(&args).unwrap_or(json!({}));
 
@@ -1238,6 +1272,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             description,
             db,
         } => {
+            warn_deprecated_legacy_command(
+                "task-create",
+                "Legacy local task store; prefer `gestalt run` or `gestalt bus push`.",
+            );
             let db_path = db.unwrap_or_else(|| default_db.to_string());
             info!("Creating task {} in database {}", id, db_path);
             let mut tasks = load_tasks(&db_path);
@@ -1258,6 +1296,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
 
         Commands::TaskList { status, db } => {
+            warn_deprecated_legacy_command(
+                "task-list",
+                "Legacy local task store; prefer `gestalt bus events`.",
+            );
             let db_path = db.unwrap_or_else(|| default_db.to_string());
             let tasks = load_tasks(&db_path);
 
@@ -1284,6 +1326,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
 
         Commands::TaskStatus { id, db } => {
+            warn_deprecated_legacy_command(
+                "task-status",
+                "Legacy local task store; prefer `gestalt status` or `gestalt bus events`.",
+            );
             let db_path = db.unwrap_or_else(|| default_db.to_string());
             let tasks = load_tasks(&db_path);
 
@@ -1304,6 +1350,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
 
         Commands::Analyze { path } => {
+            warn_deprecated_legacy_command(
+                "analyze",
+                "Legacy MCP file utility; use local CLI tools directly.",
+            );
             let args = json!({ "path": path });
             let url_clone = url.clone();
             let client = http_client.clone();
@@ -1332,6 +1382,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
 
         Commands::Search { pattern, path, ext } => {
+            warn_deprecated_legacy_command(
+                "search",
+                "Legacy MCP file utility; use `rg` or `gestalt xavier search` instead.",
+            );
             let args = json!({
                 "pattern": pattern,
                 "path": path,
@@ -1370,6 +1424,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
 
         Commands::Git { subcommand, path } => {
+            warn_deprecated_legacy_command("git", "Legacy MCP git wrapper; use `git` directly.");
             let tool = match subcommand.as_str() {
                 "status" => "git_status",
                 "log" => "git_log",
@@ -1396,6 +1451,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
 
         Commands::Read { path, lines } => {
+            warn_deprecated_legacy_command(
+                "read",
+                "Legacy MCP file utility; use standard shell tools directly.",
+            );
             let args = json!({ "path": path, "lines": lines });
             let url_clone = url.clone();
             let client = http_client.clone();
@@ -1416,6 +1475,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
 
         Commands::Tree { path, depth } => {
+            warn_deprecated_legacy_command(
+                "tree",
+                "Legacy MCP file utility; use standard shell tools directly.",
+            );
             let args = json!({ "path": path, "depth": depth });
             let url_clone = url.clone();
             let client = http_client.clone();
@@ -1443,6 +1506,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
 
         Commands::SysInfo => {
+            warn_deprecated_legacy_command(
+                "sys-info",
+                "Legacy MCP utility; use `gestalt doctor` or `gestalt status` instead.",
+            );
             let args = json!({});
             let url_clone = url.clone();
             let client = http_client.clone();
@@ -1475,6 +1542,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
 
         Commands::Repl => {
+            warn_deprecated_legacy_command(
+                "repl",
+                "Legacy interactive REPL; invoke `gestalt` subcommands directly.",
+            );
             info!("Starting interactive REPL");
             let mut repl = InteractiveRepl::with_handler(EchoHandler)?;
             repl.run().await?;
@@ -1493,6 +1564,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             base_ref,
             max_parallel,
             timeout,
+            json,
             telemetry_json,
             telemetry_out,
         } => {
@@ -1538,8 +1610,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 })
                 .collect();
 
-            // Save agent specs and count before moving into RunSpec
-            let agent_specs_clone = agent_specs.clone();
+            // Save agent count before moving into RunSpec
             let agent_count = agent_specs.len();
 
             // 5. Build the RunSpec from CLI arguments
@@ -1678,41 +1749,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
 
-                    // ── AgentWrapper block-level editing integration ──
-                    // After router execution, wrap each agent through AgentWrapper
-                    // to capture diffs and send BlockEdit operations to a VirtualFS.
-                    // The tracked paths are the worktree directories created by the router.
-                    if agent_count > 0 {
-                        let wrapper_vfs: std::sync::Arc<dyn VirtualFS> =
-                            std::sync::Arc::new(agent_wrapper::InMemoryVfs::new());
-                        info!(
-                            "AgentWrapper: {} agents ready for block-level diff capture",
-                            agent_count
-                        );
+                    if json {
                         println!();
-                        println!("📦 AgentWrapper block-level editing:");
-                        for agent_spec in &agent_specs_clone {
-                            let _wrapper = agent_wrapper::AgentWrapper::new(
-                                wrapper_vfs.clone(),
-                                agent_spec.id.clone(),
-                                report.run_id.to_string(),
-                                agent_spec.command.clone(),
-                            );
-                            // In production, call wrapper.execute().await to run the
-                            // agent through AgentWrapper and capture block-level diffs.
-                            // For now we log the setup — the actual execution is handled
-                            // by the Router above.
-                            info!(
-                                "AgentWrapper setup: id={}, command={}",
-                                agent_spec.id, agent_spec.command,
-                            );
-                        }
-                        println!("   ✅ {} AgentWrapper(s) configured", agent_count);
+                        println!("{}", serde_json::to_string_pretty(&report)?);
                     }
-
-                    // Also output the full report as JSON for machine consumption
-                    println!();
-                    println!("{}", serde_json::to_string_pretty(&report)?);
                     run_guard.finish();
                 },
                 Some(Err(e)) => {
@@ -2141,9 +2181,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 url,
                 agent,
                 event_type,
-                ..
+                json,
             } => {
-                crate::commands::bus_subscribe::run_subscribe(&url, agent, event_type).await?;
+                crate::commands::bus_subscribe::run_subscribe(&url, agent, event_type, json)
+                    .await?;
             },
 
             BusAction::Replay {
