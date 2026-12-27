@@ -115,6 +115,23 @@ jobs:
           name: gestalt-cli-macos
           path: release-assets
 
+      - name: Verify Assets And Generate Checksums
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          for asset in gestalt-cli-windows.exe gestalt-cli-linux gestalt-cli-macos; do
+            if ! test -s "$asset"; then
+              echo "Missing or empty release asset: release-assets/$asset" >&2
+              exit 1
+            fi
+          done
+          sha256sum \
+            gestalt-cli-windows.exe \
+            gestalt-cli-linux \
+            gestalt-cli-macos \
+            > SHA256SUMS.txt
+          test -s SHA256SUMS.txt
+
       - name: Generate Release Tag
         id: tag
         env:
@@ -136,9 +153,11 @@ jobs:
           name: Gestalt ${{ steps.tag.outputs.release_tag }}
           draft: false
           prerelease: false
+          fail_on_unmatched_files: true
           files: |
-            release-assets/gestalt-cli-windows/gestalt-cli-windows.exe
-            release-assets/gestalt-cli-linux/gestalt-cli-linux
-            release-assets/gestalt-cli-macos/gestalt-cli-macos
+            release-assets/gestalt-cli-windows.exe
+            release-assets/gestalt-cli-linux
+            release-assets/gestalt-cli-macos
+            release-assets/SHA256SUMS.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
