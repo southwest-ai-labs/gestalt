@@ -58,12 +58,6 @@ Install the local pre-commit, commit-msg, post-commit, and pre-push hooks on POS
 ```
 The POSIX pre-commit hook (`hooks/pre-commit.sh`) works on both Nix and non-Nix hosts and runs workspace formatting, strict Clippy, workspace build, targeted unit tests, security checks, plus staged subproject checks when files under `gestalt_swarm/` or `swal-agent-runner/` are modified.
 
-### Running Router Tests
-Ensure all orchestration router unit and integration tests are passing:
-```bash
-cargo test -p gestalt-router
-```
-
 ### Formatting & Linting
 Enforce style guidelines across the workspace and standalone subprojects:
 ```bash
@@ -79,10 +73,55 @@ cargo clippy --manifest-path gestalt_swarm/Cargo.toml --all-targets -- -D warnin
 (cd swal-agent-runner && npm run lint && npm test)
 ```
 
-### SWAL Agent Runner Checks
-Run the same TypeScript lint, Vitest suite, and production build checks executed in CI:
+### Workspace, Doc-Test, Router, and `gestalt_swarm` Tests
+Run the full Rust test suites matching CI (or target a single crate when iterating):
 ```bash
-cd swal-agent-runner && npm run lint && npm test && npm run build
+# Full workspace unit/integration tests and doc-tests
+cargo test --workspace --all-targets
+cargo test --workspace --doc
+
+# Single-crate fast iteration (e.g., orchestration router)
+cargo test -p gestalt-router
+
+# Standalone legacy nested workspace
+(cd gestalt_swarm && cargo test --all-targets)
+```
+
+### WASM & Release Binary Builds
+Verify the WebAssembly target and release CLI binary:
+```bash
+cargo build -p gestalt-wasm --target wasm32-unknown-unknown
+cargo build --release -p gestalt_cli
+```
+
+### Security Audit
+Audit `Cargo.lock` against the RustSec advisory database (respecting `.cargo/audit_ignore.txt`):
+```bash
+./scripts/audit-cargo.sh
+```
+
+### Skill Lint Tests
+Run the skill frontmatter and coverage lint scripts:
+```bash
+bash skills/gestalt-acp-ide/tests/skill_lint_test.sh
+bash skills/gestalt-agent-mesh/tests/skill_lint_test.sh
+```
+
+### SWAL Agent Runner (Node.js)
+When modifying `swal-agent-runner/**`, run the same TypeScript lint, Vitest suite, audit, and production build checks executed in CI:
+```bash
+cd swal-agent-runner
+npm ci
+npm audit --audit-level=high
+npm run lint
+npm test
+npm run build
+```
+
+### Benchmarks
+When modifying `gestalt_core/**` or root Cargo manifests:
+```bash
+cargo bench -p gestalt_core --bench core_bench
 ```
 
 ### Workflow Security Linting
