@@ -2375,7 +2375,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         println!("🔍 Listing recent insights from Xavier...");
                         let search_limit = (limit * 3).max(50);
                         match xavier
-                            .search("gestalt/thinking/", search_limit, "hybrid")
+                            .search_including_activity("gestalt/thinking/", search_limit, "hybrid")
                             .await
                         {
                             Ok(resp) => {
@@ -2411,7 +2411,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         println!("🔍 Searching for insight ID: {}...", id);
                         let mut found_memory = None;
 
-                        if let Ok(resp) = xavier.search(&id, 10, "hybrid").await {
+                        if let Ok(resp) = xavier.search_including_activity(&id, 10, "hybrid").await
+                        {
                             for r in resp.results {
                                 if r.id == id {
                                     found_memory = Some(r);
@@ -2421,8 +2422,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
 
                         if found_memory.is_none() {
-                            if let Ok(resp) =
-                                xavier.search("gestalt/thinking/", 100, "hybrid").await
+                            if let Ok(resp) = xavier
+                                .search_including_activity("gestalt/thinking/", 100, "hybrid")
+                                .await
                             {
                                 for r in resp.results {
                                     if r.id == id {
