@@ -3,8 +3,14 @@ name: SWAL Agent Runner CI
 on:
   push:
     branches: [ main ]
+    paths:
+      - 'swal-agent-runner/**'
+      - '.github/workflows/swal-agent-runner-ci.yml'
   pull_request:
     branches: [ main ]
+    paths:
+      - 'swal-agent-runner/**'
+      - '.github/workflows/swal-agent-runner-ci.yml'
 
 concurrency:
   group: swal-agent-runner-${{ github.ref }}

@@ -11,16 +11,66 @@ concurrency:
 
 permissions:
   contents: read
-  security-events: write
 
 env:
   CARGO_TARGET_DIR: target
 
 jobs:
+  changes:
+    name: Detect Changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      swarm: ${{ steps.filter.outputs.swarm }}
+      skills: ${{ steps.filter.outputs.skills }}
+      workflows: ${{ steps.filter.outputs.workflows }}
+    steps:
+      - name: Detect changed paths
+        if: github.event_name == 'pull_request'
+        id: filter
+        uses: dorny/paths-filter@v3
+        with:
+          filters: |
+            rust:
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '.rustfmt.toml'
+              - 'clippy.toml'
+              - '.cargo/**'
+              - 'scripts/audit-cargo.sh'
+              - 'gestalt_core/**'
+              - 'gestalt_cli/**'
+              - 'gestalt_mcp/**'
+              - 'synapse-agentic/**'
+              - 'gestalt-router/**'
+              - 'gestalt-merge/**'
+              - 'gestalt-state/**'
+              - 'gestalt-ws/**'
+              - 'gestalt-search/**'
+              - 'gestalt-proto/**'
+              - 'gestalt-wasm/**'
+              - 'gestalt_acp/**'
+              - '.github/workflows/ci.yml'
+            swarm:
+              - 'gestalt_swarm/**'
+              - '.github/workflows/ci.yml'
+            skills:
+              - 'skills/**'
+              - '.github/workflows/**'
+            workflows:
+              - '.github/workflows/**'
+              - '.github/zizmor.yml'
+
   fmt:
     name: Formatting
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    needs: [changes]
+    if: github.event_name == 'push' || needs.changes.outputs.rust == 'true'
     steps:
       - uses: actions/checkout@v6
       - name: Install Rust Toolchain
@@ -34,6 +84,8 @@ jobs:
     name: Clippy
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    needs: [changes]
+    if: github.event_name == 'push' || needs.changes.outputs.rust == 'true'
     steps:
       - uses: actions/checkout@v6
       - name: Install Rust Toolchain
@@ -43,104 +95,17 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "gestalt-rust"
+          shared-key: "gestalt-clippy"
           cache-on-failure: true
       - name: Cargo Clippy
         run: cargo clippy --all-targets -- -D warnings
-
-  test-core:
-    name: Test (Core)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v6
-      - name: Install Rust Toolchain
-        uses: dtolnay/rust-toolchain@stable
-      - name: Rust Cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: "gestalt-rust"
-          cache-on-failure: true
-      - name: Cargo Test (Core)
-        run: cargo test -p gestalt_core --all-targets
-
-  test-cli:
-    name: Test (CLI)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v6
-      - name: Install Rust Toolchain
-        uses: dtolnay/rust-toolchain@stable
-      - name: Rust Cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: "gestalt-rust"
-          cache-on-failure: true
-      - name: Cargo Test (CLI)
-        run: cargo test -p gestalt_cli --all-targets
-
-  test-router:
-    name: Test (Router+State+WS)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v6
-      - name: Install Rust Toolchain
-        uses: dtolnay/rust-toolchain@stable
-      - name: Rust Cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: "gestalt-rust"
-          cache-on-failure: true
-      - name: Cargo Test (Router + State + WS)
-        run: |
-          cargo test -p gestalt-router --all-targets
-          cargo test -p gestalt-state --all-targets
-          cargo test -p gestalt-ws --all-targets
-
-  test-search:
-    name: Test (Search)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v6
-      - name: Install Rust Toolchain
-        uses: dtolnay/rust-toolchain@stable
-      - name: Rust Cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: "gestalt-rust"
-          cache-on-failure: true
-      - name: Cargo Test (Search)
-        run: cargo test -p gestalt-search --all-targets
-
-  check-other:
-    name: Check (Other packages)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v6
-      - name: Install Rust Toolchain
-        uses: dtolnay/rust-toolchain@stable
-      - name: Rust Cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: "gestalt-rust"
-          cache-on-failure: true
-      - name: Cargo Check (Other packages)
-        run: |
-          cargo check \
-            -p synapse-agentic \
-            -p gestalt-merge \
-            -p gestalt_mcp \
-            -p gestalt-proto \
-            --all-targets
 
   test-workspace:
     name: Test (Workspace)
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    needs: [changes]
+    if: github.event_name == 'push' || needs.changes.outputs.rust == 'true'
     steps:
       - uses: actions/checkout@v6
       - name: Install Rust Toolchain
@@ -148,11 +113,8 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "gestalt-rust"
+          shared-key: "gestalt-test-workspace"
           cache-on-failure: true
-      # The per-crate jobs above give fast, granular signal, but they only cover
-      # six of the eleven workspace members and never run a member's tests for
-      # the crates that merely get `cargo check`ed. This job runs every member.
       - name: Cargo Test (whole workspace)
         run: cargo test --workspace --all-targets
 
@@ -160,6 +122,8 @@ jobs:
     name: Test (Doc-tests)
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    needs: [changes]
+    if: github.event_name == 'push' || needs.changes.outputs.rust == 'true'
     steps:
       - uses: actions/checkout@v6
       - name: Install Rust Toolchain
@@ -167,10 +131,9 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "gestalt-rust"
+          shared-key: "gestalt-test-doctests"
           cache-on-failure: true
-      # `--all-targets` deliberately EXCLUDES doc-tests, so they had no CI
-      # coverage at all and a broken one could sit on main indefinitely.
+      # `--all-targets` deliberately EXCLUDES doc-tests, so they are run explicitly.
       - name: Cargo Test (doc-tests)
         run: cargo test --workspace --doc
 
@@ -178,6 +141,8 @@ jobs:
     name: Test (gestalt_swarm)
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    needs: [changes]
+    if: github.event_name == 'push' || needs.changes.outputs.swarm == 'true'
     steps:
       - uses: actions/checkout@v6
       - name: Install Rust Toolchain
@@ -198,7 +163,8 @@ jobs:
     name: Cargo Build (WASM)
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    needs: [fmt, clippy, test-core, test-cli, test-router, test-search, check-other, test-workspace, test-doctests, test-swarm]
+    needs: [changes, fmt, clippy, test-workspace, test-doctests]
+    if: github.event_name == 'push' || needs.changes.outputs.rust == 'true'
     steps:
       - uses: actions/checkout@v6
       - name: Install Rust Toolchain
@@ -208,17 +174,16 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "gestalt-rust"
+          shared-key: "gestalt-build-wasm"
       - name: Build WASM package
-        run: |
-          rustup target add wasm32-unknown-unknown
-          cargo build -p gestalt-wasm --target wasm32-unknown-unknown
+        run: cargo build -p gestalt-wasm --target wasm32-unknown-unknown
 
   build-binary:
     name: Build Binary
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    needs: [fmt, clippy, test-core, test-cli, test-router, test-search, check-other, test-workspace, test-doctests, test-swarm]
+    needs: [changes, fmt, clippy, test-workspace, test-doctests]
+    if: github.event_name == 'push' || needs.changes.outputs.rust == 'true'
     steps:
       - uses: actions/checkout@v6
       - name: Install Rust Toolchain
@@ -226,7 +191,7 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "gestalt-rust"
+          shared-key: "gestalt-build-release"
       - name: Build CLI binary
         run: cargo build --release -p gestalt_cli
       - name: Upload binary artifact
@@ -239,12 +204,34 @@ jobs:
   security-audit:
     name: Security Audit
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [changes]
+    if: github.event_name == 'push' || needs.changes.outputs.rust == 'true'
     steps:
       - uses: actions/checkout@v6
       - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
+        uses: taiki-e/install-action@cargo-audit
       - name: Run security audit
         run: ./scripts/audit-cargo.sh
+
+  skill-lint:
+    name: Skill Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [changes]
+    if: github.event_name == 'push' || needs.changes.outputs.skills == 'true'
+    steps:
+      - uses: actions/checkout@v6
+      - name: Run Skill Lint Tests
+        run: |
+          if [ -f skills/gestalt-acp-ide/tests/skill_lint_test.sh ]; then
+            echo "Running gestalt-acp-ide skill lint test..."
+            bash skills/gestalt-acp-ide/tests/skill_lint_test.sh
+          fi
+          if [ -f skills/gestalt-agent-mesh/tests/skill_lint_test.sh ]; then
+            echo "Running gestalt-agent-mesh skill lint test..."
+            bash skills/gestalt-agent-mesh/tests/skill_lint_test.sh
+          fi
 
   workflow-lint:
     name: Workflow Security Lint
@@ -252,6 +239,8 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
+    needs: [changes]
+    if: github.event_name == 'push' || needs.changes.outputs.workflows == 'true'
     steps:
       - uses: actions/checkout@v6
         with:
@@ -264,3 +253,48 @@ jobs:
         run: |
           python3 -m pip install --quiet zizmor==1.33.1
           zizmor --offline --no-progress .github/workflows/
+
+  ci-gate:
+    name: CI Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: always()
+    needs:
+      - changes
+      - fmt
+      - clippy
+      - test-workspace
+      - test-doctests
+      - test-swarm
+      - build-wasm
+      - build-binary
+      - security-audit
+      - skill-lint
+      - workflow-lint
+    steps:
+      - name: Verify all required CI jobs passed or skipped
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          failed = []
+          for job, info in sorted(needs.items()):
+              result = info.get("result", "unknown")
+              print(f"{job}: {result}")
+              if job == "changes":
+                  if result != "success":
+                      failed.append((job, result))
+              elif result not in ("success", "skipped"):
+                  failed.append((job, result))
+
+          if failed:
+              print("\nCI Gate failed due to non-passing jobs:", file=sys.stderr)
+              for job, result in failed:
+                  print(f"  - {job}: {result}", file=sys.stderr)
+              sys.exit(1)
+
+          print("\nCI Gate passed.")
+          PY
