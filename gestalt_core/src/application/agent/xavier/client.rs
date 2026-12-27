@@ -299,18 +299,25 @@ impl XavierClient {
             .send()
             .await?;
 
-        if !resp.status().is_success() {
-            anyhow::bail!("Xavier add failed: {}", resp.status());
+        let status = resp.status();
+        if !status.is_success() {
+            let err_body = resp.text().await.unwrap_or_default();
+            if let Some(reason) = extract_blocked_reason(&err_body) {
+                anyhow::bail!("Xavier add blocked (HTTP {status}): {reason}");
+            }
+            anyhow::bail!("{}", classify_http_error("add", status, &err_body));
         }
 
-        Ok(resp.json().await?)
+        let data: serde_json::Value = resp.json().await?;
+        check_json_envelope("add", status, &data).map_err(|msg| anyhow::anyhow!(msg))?;
+        Ok(serde_json::from_value(data)?)
     }
 
     /// Fetch one memory by id (`GET /v1/memories/{id}`).
     ///
     /// Uses the same `X-Xavier-Token` header as the other endpoints, a
     /// bounded request timeout, and returns a clear error on non-2xx HTTP
-    /// responses or invalid JSON. Never panics.
+    /// responses, non-ok JSON envelopes, or invalid JSON. Never panics.
     pub async fn get_memory(&self, id: &str) -> anyhow::Result<XavierMemoryResponse> {
         let id = id.trim();
         if id.is_empty() {
@@ -329,10 +336,18 @@ impl XavierClient {
 
         let status = resp.status();
         if !status.is_success() {
-            anyhow::bail!("Xavier get_memory failed for id {id}: HTTP {status}");
+            let body = resp.text().await.unwrap_or_default();
+            anyhow::bail!("{}", format_get_memory_error(id, status, &body));
         }
 
-        let parsed = resp.json::<XavierMemoryResponse>().await.map_err(|e| {
+        let data: serde_json::Value = resp.json().await.map_err(|e| {
+            anyhow::anyhow!("Xavier get_memory response parse failed for id {id}: {e}")
+        })?;
+        if let Err(msg) = check_json_envelope(&format!("get_memory({id})"), status, &data) {
+            anyhow::bail!("{msg}");
+        }
+
+        let parsed = serde_json::from_value::<XavierMemoryResponse>(data).map_err(|e| {
             anyhow::anyhow!("Xavier get_memory response parse failed for id {id}: {e}")
         })?;
         Ok(parsed)
@@ -469,13 +484,25 @@ impl XavierClient {
         let status = resp.status();
         if !status.is_success() {
             let err_body = resp.text().await.unwrap_or_default();
+            if let Some(reason) = extract_blocked_reason(&err_body) {
+                return Err(format!(
+                    "Xavier add_memory blocked (HTTP {status}): {reason}"
+                ));
+            }
             return Err(classify_http_error("add_memory", status, &err_body));
         }
         let data: serde_json::Value = resp
             .json()
             .await
             .map_err(|e| format!("Xavier response parse failed: {}", e))?;
-        Ok(data["id"].as_str().unwrap_or("ok").to_string())
+        check_json_envelope("add_memory", status, &data)?;
+        if let Some(id) = data["id"].as_str().filter(|s| !s.trim().is_empty()) {
+            Ok(id.to_string())
+        } else if data["status"].as_str() == Some("ok") {
+            Ok("ok".to_string())
+        } else {
+            Err("Xavier add_memory response missing id and ok status".to_string())
+        }
     }
 
     /// Health check: returns status string
@@ -520,6 +547,85 @@ impl XavierClient {
         let mode = data["mode"].as_str().unwrap_or("unknown");
         Ok(mode.to_string())
     }
+}
+
+/// Extract a security-block reason from a JSON response body, if present.
+fn extract_blocked_reason(body: &str) -> Option<String> {
+    let parsed = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    let is_blocked = parsed.get("status").and_then(|v| v.as_str()) == Some("blocked")
+        || parsed.get("blocked").and_then(|v| v.as_bool()) == Some(true);
+    if !is_blocked {
+        return None;
+    }
+    let reason = parsed
+        .get("reason")
+        .or_else(|| parsed.get("message"))
+        .or_else(|| parsed.get("error"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("security_policy_violation");
+    Some(reason.to_string())
+}
+
+/// Reject non-ok JSON envelopes (`status: "error"`, `status: "blocked"`, or `blocked: true`).
+fn check_json_envelope(
+    op: &str,
+    status: reqwest::StatusCode,
+    data: &serde_json::Value,
+) -> Result<(), String> {
+    let json_status = data.get("status").and_then(|v| v.as_str());
+    let is_blocked = json_status == Some("blocked")
+        || data.get("blocked").and_then(|v| v.as_bool()) == Some(true);
+    let code = data.get("code").and_then(|v| v.as_str());
+    let detail = data
+        .get("reason")
+        .or_else(|| data.get("message"))
+        .or_else(|| data.get("error"))
+        .and_then(|v| v.as_str());
+
+    if is_blocked {
+        let reason = detail.unwrap_or("security_policy_violation");
+        return Err(format!("Xavier {op} blocked (HTTP {status}): {reason}"));
+    }
+
+    if let Some(st) = json_status {
+        if !st.is_empty() && !st.eq_ignore_ascii_case("ok") {
+            return match (code, detail) {
+                (Some(c), Some(d)) => Err(format!("Xavier {op} failed ({c}, HTTP {status}): {d}")),
+                (Some(c), None) => Err(format!("Xavier {op} failed ({c}, HTTP {status})")),
+                (None, Some(d)) => Err(format!(
+                    "Xavier {op} failed (status={st}, HTTP {status}): {d}"
+                )),
+                (None, None) => Err(format!("Xavier {op} failed (status={st}, HTTP {status})")),
+            };
+        }
+    }
+
+    Ok(())
+}
+
+/// Format a clear, token-free error for a non-2xx `get_memory` response.
+fn format_get_memory_error(id: &str, status: reqwest::StatusCode, body: &str) -> String {
+    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body) {
+        let code = parsed.get("code").and_then(|v| v.as_str());
+        let detail = parsed
+            .get("message")
+            .or_else(|| parsed.get("reason"))
+            .or_else(|| parsed.get("error"))
+            .and_then(|v| v.as_str());
+        match (code, detail) {
+            (Some(c), Some(d)) => {
+                return format!("Xavier get_memory failed for id {id} ({c}, HTTP {status}): {d}");
+            },
+            (Some(c), None) => {
+                return format!("Xavier get_memory failed for id {id} ({c}, HTTP {status})");
+            },
+            (None, Some(d)) => {
+                return format!("Xavier get_memory failed for id {id} (HTTP {status}): {d}");
+            },
+            (None, None) => {},
+        }
+    }
+    format!("Xavier get_memory failed for id {id}: HTTP {status}")
 }
 
 /// Pure helper to build a decision payload matching Xavier's AddMemoryPayload schema.
@@ -595,9 +701,11 @@ mod tests {
                 }
                 let reason = match status {
                     200 => "OK",
+                    400 => "Bad Request",
                     401 => "Unauthorized",
                     403 => "Forbidden",
                     404 => "Not Found",
+                    422 => "Unprocessable Entity",
                     500 => "Internal Server Error",
                     _ => "Unknown",
                 };
@@ -764,5 +872,73 @@ mod tests {
         assert_eq!(stats.total_pages, 0);
         assert_eq!(stats.version, "0.2.30");
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_get_memory_surfaces_forbidden_and_bad_request_codes() {
+        for (status, code, msg) in [
+            (
+                403u16,
+                "FORBIDDEN",
+                "Access denied by classification clearance",
+            ),
+            (400u16, "BAD_REQUEST", "Invalid memory ID"),
+        ] {
+            let body = serde_json::json!({
+                "status": "error",
+                "code": code,
+                "message": msg,
+            })
+            .to_string();
+            let (url, handle) = spawn_single_json(status, body).await;
+            let client = XavierClient::new(url, "tok".into()).unwrap();
+
+            let err = client.get_memory("mem-1").await.unwrap_err().to_string();
+            assert!(err.contains(code), "missing code {code} in: {err}");
+            assert!(
+                err.contains(&status.to_string()),
+                "missing status {status} in: {err}"
+            );
+            assert!(err.contains(msg), "missing message in: {err}");
+            handle.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_get_memory_rejects_http_200_error_and_blocked_envelopes() {
+        for body in [
+            r#"{"status":"error","code":"FORBIDDEN","message":"Access denied"}"#,
+            r#"{"status":"blocked","reason":"security_policy_violation"}"#,
+        ] {
+            let (url, handle) = spawn_single_json(200, body.to_string()).await;
+            let client = XavierClient::new(url, "tok".into()).unwrap();
+
+            let err = client.get_memory("mem-1").await.unwrap_err().to_string();
+            assert!(err.contains("get_memory"), "unexpected error: {err}");
+            handle.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_add_memory_rejects_blocked_200_and_403_responses() {
+        let blocked_body = r#"{"status":"blocked","reason":"security_policy_violation","detection":{"is_injection":true}}"#;
+        for status in [200u16, 403u16] {
+            let (url, handle) = spawn_single_json(status, blocked_body.to_string()).await;
+            let client = XavierClient::new(url, "tok".into()).unwrap();
+
+            let err = client
+                .add_memory("blocked payload", "gestalt/decision/1", "decision")
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains("blocked"),
+                "expected blocked error, got: {err}"
+            );
+            assert!(
+                err.contains("security_policy_violation"),
+                "expected reason in error, got: {err}"
+            );
+            handle.abort();
+        }
     }
 }
