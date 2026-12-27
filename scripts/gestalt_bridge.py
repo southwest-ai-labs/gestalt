@@ -17,8 +17,10 @@ from typing import Dict, List, Optional, Any
 from pathlib import Path
 
 # Configuration
-GESTALT_CLI = r"E:\scripts-python\gestalt-rust\target\debug\gestalt_cli.exe"
-GESTALT_MCP_URL = "http://127.0.0.1:3000"
+_DEFAULT_CLI_NAME = "gestalt_cli.exe" if os.name == "nt" else "gestalt_cli"
+_DEFAULT_CLI_PATH = Path(__file__).resolve().parent.parent / "target" / "debug" / _DEFAULT_CLI_NAME
+GESTALT_CLI = os.environ.get("GESTALT_CLI", str(_DEFAULT_CLI_PATH))
+GESTALT_MCP_URL = os.environ.get("GESTALT_MCP_URL", "http://127.0.0.1:3000")
 
 
 class GestaltBridge:

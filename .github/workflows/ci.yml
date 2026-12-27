@@ -261,6 +261,19 @@ jobs:
           python3 -m pip install --quiet zizmor==1.33.1
           zizmor --offline --no-progress .github/workflows/
 
+  public-hygiene:
+    name: Public Hygiene
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Run public repository hygiene check
+        run: python3 scripts/check-public-hygiene.py
+
   ci-gate:
     name: CI Gate
     runs-on: ubuntu-latest
@@ -278,6 +291,7 @@ jobs:
       - security-audit
       - skill-lint
       - workflow-lint
+      - public-hygiene
     steps:
       - name: Verify all required CI jobs passed or skipped
         env:
@@ -291,7 +305,7 @@ jobs:
           for job, info in sorted(needs.items()):
               result = info.get("result", "unknown")
               print(f"{job}: {result}")
-              if job == "changes":
+              if job in ("changes", "public-hygiene"):
                   if result != "success":
                       failed.append((job, result))
               elif result not in ("success", "skipped"):
