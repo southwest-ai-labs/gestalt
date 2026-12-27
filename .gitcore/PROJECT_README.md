@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-**Location:** `/home/belal/proyectosSWAL/gestalt`
+**Location:** `<repo-root>`
 **Last Updated:** 2026-07-27
 **Status:** Active
 

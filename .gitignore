@@ -20,6 +20,14 @@ metrics.db
 Thumbs.db
 # Patch files
 *.patch
+# Compiler and clippy output dumps
+clippy_output.txt
+clippy*.txt
+cargo_check*.txt
+cargo_test*.txt
+errors.txt
+**/errors.txt
+compiler_errors*.txt
 # Audit notes
 audit_notes.md
 # Existing checkout

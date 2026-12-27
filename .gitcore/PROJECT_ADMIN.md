@@ -119,7 +119,7 @@ role_permissions:
 gitcore team create --name "Backend" --description "Backend developers"
 
 # Add member
-gitcore team add-member --team backend --user belal --role lead
+gitcore team add-member --team backend --user example-user --role lead
 
 # List team members
 gitcore team list --name backend

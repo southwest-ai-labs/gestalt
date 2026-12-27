@@ -34,14 +34,16 @@ function Get-GitCoreSource {
         $dir = $parent
     }
 
-    # Common SWAL monorepo path
-    $defaults = @(
-        "E:\proyectosSWAL\GitCore",
-        "E:\scripts-python\GitCore",
-        (Join-Path $env:USERPROFILE "proyectosSWAL\GitCore")
-    )
+    # Portable fallback under user profile
+    $defaults = @()
+    if ($env:USERPROFILE) {
+        $defaults += (Join-Path $env:USERPROFILE "GitCore")
+    }
+    if ($env:HOME) {
+        $defaults += (Join-Path $env:HOME "GitCore")
+    }
     foreach ($d in $defaults) {
-        if (Test-Path (Join-Path $d "VERSION")) { return (Resolve-Path $d).Path }
+        if ($d -and (Test-Path (Join-Path $d "VERSION"))) { return (Resolve-Path $d).Path }
     }
 
     return $null
