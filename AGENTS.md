@@ -64,6 +64,12 @@ cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
 ```
 
+### SWAL Agent Runner Checks
+Run the same TypeScript lint, Vitest suite, and production build checks executed in CI:
+```bash
+cd swal-agent-runner && npm run lint && npm test && npm run build
+```
+
 ### Workflow Security Linting
 Lint GitHub Actions workflows locally before opening a pull request:
 ```bash
