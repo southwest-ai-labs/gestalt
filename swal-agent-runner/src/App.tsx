@@ -1,4 +1,5 @@
-import React, { useState, useEffect } from "react";
+import React, { useCallback, useState, useEffect } from "react";
+import { useEscapeDismiss } from "./hooks/useEscapeDismiss";
 import {
   GestaltWasmBridge,
   RunSpec,
@@ -91,6 +92,8 @@ const INITIAL_FEATURES = [
 
 export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const handleCloseSidebar = useCallback(() => setSidebarOpen(false), []);
+  useEscapeDismiss(sidebarOpen, handleCloseSidebar);
   const [activeTab, setActiveTab] = useState("dashboard");
   const [features] = useState(INITIAL_FEATURES);
   const [wasmBridge] = useState(() => new GestaltWasmBridge());
@@ -181,8 +184,10 @@ export default function App() {
       {/* Mobile sidebar overlay */}
       {sidebarOpen && (
         <div
+          aria-hidden="true"
+          data-testid="mobile-sidebar-backdrop"
           className="fixed inset-0 z-40 bg-slate-950/80 backdrop-blur-sm lg:hidden"
-          onClick={() => setSidebarOpen(false)}
+          onClick={handleCloseSidebar}
         />
       )}
 

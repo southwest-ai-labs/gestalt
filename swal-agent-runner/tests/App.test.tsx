@@ -139,4 +139,23 @@ describe("SWAL Agent Runner Universal Dashboard", () => {
     expect(screen.getByText("WASM Run Report Viewer")).toBeTruthy();
     expect(screen.getByRole("button", { name: /Spawn Parallel Run/i })).toBeTruthy();
   });
+
+  it("should dismiss the mobile sidebar overlay on Escape and mark backdrop aria-hidden", async () => {
+    const { container } = render(<App />);
+    await screen.findByText(/Gestalt WASM Engine initialized successfully\./);
+
+    expect(screen.queryByTestId("mobile-sidebar-backdrop")).toBeNull();
+
+    // Open mobile sidebar using the header menu button
+    const headerMenuButton = container.querySelector("header button");
+    expect(headerMenuButton).not.toBeNull();
+    fireEvent.click(headerMenuButton as HTMLButtonElement);
+
+    const backdrop = screen.getByTestId("mobile-sidebar-backdrop");
+    expect(backdrop.getAttribute("aria-hidden")).toBe("true");
+
+    // Pressing Escape closes the mobile sidebar overlay
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByTestId("mobile-sidebar-backdrop")).toBeNull();
+  });
 });
