@@ -54,9 +54,16 @@ jobs:
               - 'gestalt-proto/**'
               - 'gestalt-wasm/**'
               - 'gestalt_acp/**'
+              # Compiled into, or read by, gestalt_cli.
+              - 'dashboard/**'
+              - '.gestalt/**'
               - '.github/workflows/ci.yml'
             swarm:
               - 'gestalt_swarm/**'
+              # Path dependencies of gestalt_swarm.
+              - 'gestalt_core/**'
+              - 'synapse-agentic/**'
+              - 'Cargo.toml'
               - '.github/workflows/ci.yml'
             skills:
               - 'skills/**'
