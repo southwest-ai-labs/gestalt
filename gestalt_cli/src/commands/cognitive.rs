@@ -28,29 +28,13 @@ pub enum BusPostOutcome {
     Unreachable,
 }
 
-fn bus_auth_token() -> Option<String> {
-    ["GESTALT_BUS_TOKEN", "GESTALT_API_TOKEN"]
-        .iter()
-        .filter_map(|k| std::env::var(k).ok())
-        .map(|t| t.trim().to_string())
-        .find(|t| !t.is_empty())
-}
-
 /// Posts one event to the bus using an optional bearer token; fail-open with structured status.
 pub async fn post_bus_with_token(
     bus_url: &str,
     ev: &BusEvent,
     token: Option<&str>,
 ) -> BusPostOutcome {
-    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(2));
-    if let Some(tok) = token.map(str::trim).filter(|t| !t.is_empty()) {
-        if let Ok(value) = reqwest::header::HeaderValue::from_str(&format!("Bearer {tok}")) {
-            let mut headers = reqwest::header::HeaderMap::new();
-            headers.insert(reqwest::header::AUTHORIZATION, value);
-            builder = builder.default_headers(headers);
-        }
-    }
-    let client = builder.build().unwrap_or_else(|_| reqwest::Client::new());
+    let client = crate::bus_auth::build_bus_client(Duration::from_secs(2), token);
     let url = format!("{}/api/event", bus_url.trim_end_matches('/'));
     match client.post(url).json(ev).send().await {
         Ok(r) if r.status().is_success() => BusPostOutcome::Ok,
@@ -67,7 +51,8 @@ pub async fn post_bus_with_token(
 
 /// Posts one event to the bus; fail-open, returns structured outcome.
 async fn post_bus(bus_url: &str, ev: &BusEvent) -> BusPostOutcome {
-    post_bus_with_token(bus_url, ev, bus_auth_token().as_deref()).await
+    let token = gestalt_router::bus_security::configured_bus_token();
+    post_bus_with_token(bus_url, ev, token.as_deref()).await
 }
 
 fn format_bus_outcome(outcome: &BusPostOutcome, local_suffix: &str) -> String {
