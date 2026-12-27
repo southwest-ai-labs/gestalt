@@ -1,8 +1,60 @@
 use crate::run::{AgentResult, AgentSpec, RouterError};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+const UNIX_ENV_ALLOWLIST: &[&str] = &["PATH", "HOME", "USER", "TERM", "LANG", "LC_ALL"];
+const UNIX_FALLBACK_PATH: &str = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+const WINDOWS_ENV_ALLOWLIST: &str = "PATH PATHEXT SystemRoot WINDIR COMSPEC USERPROFILE APPDATA LOCALAPPDATA TEMP TMP SystemDrive HOMEDRIVE HOMEPATH";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetPlatform {
+    Unix,
+    Windows,
+}
+
+/// Build a sanitized child-process environment for the target platform.
+pub fn build_sanitized_env(
+    host_env: &HashMap<String, String>,
+    spec_env: Option<&HashMap<String, String>>,
+    task: &str,
+    platform: TargetPlatform,
+) -> HashMap<String, String> {
+    let mut env = HashMap::new();
+    match platform {
+        TargetPlatform::Unix => {
+            for &var in UNIX_ENV_ALLOWLIST {
+                if let Some(val) = host_env.get(var) {
+                    env.insert(var.to_string(), val.clone());
+                }
+            }
+            env.entry("PATH".into())
+                .or_insert_with(|| UNIX_FALLBACK_PATH.into());
+        },
+        TargetPlatform::Windows => {
+            for (k, v) in host_env {
+                if WINDOWS_ENV_ALLOWLIST
+                    .split_ascii_whitespace()
+                    .any(|a| a.eq_ignore_ascii_case(k))
+                {
+                    env.insert(k.clone(), v.clone());
+                }
+            }
+        },
+    }
+    if let Some(extra) = spec_env {
+        for (k, v) in extra {
+            if platform == TargetPlatform::Windows {
+                env.retain(|ek, _| !ek.eq_ignore_ascii_case(k));
+            }
+            env.insert(k.clone(), v.clone());
+        }
+    }
+    env.insert("GESTALT_TASK".into(), task.into());
+    env
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentOutcome {
@@ -36,6 +88,18 @@ impl SubprocessRunner {
     }
 }
 
+#[cfg(any(windows, test))]
+fn parse_tasklist_pid_alive(output: &str, pid: u32) -> bool {
+    let target = pid.to_string();
+    output.lines().any(|l| {
+        let t = l.trim();
+        t.starts_with('"')
+            && t.split("\",\"")
+                .nth(1)
+                .is_some_and(|c| c.trim_matches('"') == target)
+    })
+}
+
 /// Helper function to check if a process with a given PID is alive.
 /// Under Unix, `kill(pid, 0)` is used to query the process's existence.
 ///
@@ -52,85 +116,146 @@ pub fn is_process_alive(pid: u32) -> bool {
         // and calling `kill` with signal 0 is standard, safe, and does not alter process state.
         unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        if pid == 0 {
+            return false;
+        }
+        match std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                parse_tasklist_pid_alive(&String::from_utf8_lossy(&out.stdout), pid)
+            },
+            _ => true,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         false
     }
 }
 
 // Helpers for process tree and cgroup tracking
-#[cfg(unix)]
-fn get_all_pids() -> Vec<u32> {
-    let mut pids = Vec::new();
-    if let Ok(entries) = std::fs::read_dir("/proc") {
-        for entry in entries.flatten() {
-            if let Ok(file_type) = entry.file_type() {
-                if file_type.is_dir() {
-                    if let Some(name) = entry.file_name().to_str() {
-                        if let Ok(pid) = name.parse::<u32>() {
-                            pids.push(pid);
-                        }
-                    }
-                }
-            }
-        }
+fn collect_descendants_from_pairs(parent: u32, pairs: &[(u32, u32)]) -> Vec<u32> {
+    let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
+    for &(pid, ppid) in pairs {
+        children_map.entry(ppid).or_default().push(pid);
     }
-    pids
-}
-
-#[cfg(unix)]
-fn get_ppid(pid: u32) -> Option<u32> {
-    let stat_path = format!("/proc/{}/stat", pid);
-    if let Ok(content) = std::fs::read_to_string(&stat_path) {
-        if let Some(last_paren) = content.rfind(')') {
-            let rest = &content[last_paren + 1..];
-            let parts: Vec<&str> = rest.split_whitespace().collect();
-            if parts.len() >= 2 {
-                if let Ok(ppid) = parts[1].parse::<u32>() {
-                    return Some(ppid);
-                }
-            }
-        }
-    }
-    None
-}
-
-#[cfg(unix)]
-fn get_descendants(parent: u32) -> Vec<u32> {
-    let pids = get_all_pids();
-    let mut parent_to_children: std::collections::HashMap<u32, Vec<u32>> =
-        std::collections::HashMap::new();
-    for pid in pids {
-        if let Some(ppid) = get_ppid(pid) {
-            parent_to_children.entry(ppid).or_default().push(pid);
-        }
-    }
-
     let mut descendants = Vec::new();
+    let mut visited = HashSet::from([parent]);
     let mut queue = vec![parent];
-    while let Some(current) = queue.pop() {
-        if let Some(children) = parent_to_children.get(&current) {
+    while let Some(cur) = queue.pop() {
+        if let Some(children) = children_map.get(&cur) {
             for &child in children {
-                descendants.push(child);
-                queue.push(child);
+                if visited.insert(child) {
+                    descendants.push(child);
+                    queue.push(child);
+                }
             }
         }
     }
     descendants
 }
 
+fn read_proc_pid_ppid_pairs(proc_root: &Path) -> Result<Vec<(u32, u32)>, String> {
+    let entries = std::fs::read_dir(proc_root).map_err(|e| {
+        format!(
+            "Process tree inspection via {} failed: {e}",
+            proc_root.display()
+        )
+    })?;
+    let mut pairs = Vec::new();
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_type()
+            .ok()
+            .filter(|ft| ft.is_dir())
+            .and_then(|_| entry.file_name().to_str()?.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if let Some(ppid) = std::fs::read_to_string(entry.path().join("stat"))
+            .ok()
+            .and_then(|c| {
+                c[c.rfind(')')? + 1..]
+                    .split_whitespace()
+                    .nth(1)?
+                    .parse()
+                    .ok()
+            })
+        {
+            pairs.push((pid, ppid));
+        }
+    }
+    Ok(pairs)
+}
+
+fn parse_ps_pid_ppid_output(output: &str) -> Result<Vec<(u32, u32)>, String> {
+    let pairs: Vec<(u32, u32)> = output
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+        })
+        .collect();
+    if pairs.is_empty() {
+        return Err("Process tree inspection via `ps -axo pid=,ppid=` produced no entries".into());
+    }
+    Ok(pairs)
+}
+
 #[cfg(unix)]
-fn find_writable_cgroup_base() -> Option<PathBuf> {
+fn get_descendants(parent: u32) -> Result<Vec<u32>, String> {
+    let pairs = if Path::new("/proc").is_dir() {
+        read_proc_pid_ppid_pairs(Path::new("/proc"))
+    } else {
+        Err("`/proc` unavailable".into())
+    }
+    .or_else(|_| {
+        let out = std::process::Command::new("ps")
+            .args(["-axo", "pid=,ppid="])
+            .output()
+            .map_err(|e| format!("Process tree inspection via `ps` unavailable: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "`ps -axo pid=,ppid=` failed ({:?})",
+                out.status.code()
+            ));
+        }
+        parse_ps_pid_ppid_output(&String::from_utf8_lossy(&out.stdout))
+    })?;
+    Ok(collect_descendants_from_pairs(parent, &pairs))
+}
+
+#[cfg(windows)]
+fn run_taskkill(pid: u32, force: bool) {
+    if pid > 0 {
+        let p = pid.to_string();
+        let args: &[&str] = if force {
+            &["/PID", &p, "/T", "/F"]
+        } else {
+            &["/PID", &p, "/T"]
+        };
+        if let Err(e) = std::process::Command::new("taskkill").args(args).output() {
+            tracing::warn!(pid, force, error = %e, "taskkill failed");
+        }
+    }
+}
+
+#[cfg(unix)]
+fn find_writable_cgroup_base() -> Result<PathBuf, String> {
     // SAFETY: libc::getuid() is a standard system call that does not dereference raw pointers or modify any process/system state.
     let uid = unsafe { libc::getuid() };
     let mut candidates = vec![
         PathBuf::from(format!(
             "/sys/fs/cgroup/user.slice/user-{}.slice/user@{}.service/app.slice",
-            uid, uid
+            uid, uid,
         )),
         PathBuf::from(format!(
             "/sys/fs/cgroup/user.slice/user-{}.slice/user@{}.service",
-            uid, uid
+            uid, uid,
         )),
     ];
 
@@ -154,11 +279,11 @@ fn find_writable_cgroup_base() -> Option<PathBuf> {
             let temp_dir = path.join(format!("gestalt-probe-{}", uuid::Uuid::new_v4()));
             if std::fs::create_dir(&temp_dir).is_ok() {
                 let _ = std::fs::remove_dir(&temp_dir);
-                return Some(path);
+                return Ok(path);
             }
         }
     }
-    None
+    Err("cgroup v2 isolation unavailable: no writable hierarchy under /sys/fs/cgroup".to_string())
 }
 
 #[derive(Debug)]
@@ -177,7 +302,10 @@ impl ProcessReaper {
         {
             let mut descendants = Vec::new();
             if let Some(p) = self.pid {
-                descendants = get_descendants(p);
+                descendants = get_descendants(p).unwrap_or_else(|e| {
+                    tracing::warn!(pid = p, error = %e, "Descendant lookup unavailable during graceful kill");
+                    Vec::new()
+                });
                 descendants.push(p);
             }
 
@@ -201,6 +329,12 @@ impl ProcessReaper {
                 }
             }
         }
+        #[cfg(windows)]
+        if let Some(p) = self.pid {
+            run_taskkill(p, false);
+        }
+        #[cfg(not(any(unix, windows)))]
+        tracing::warn!(pid = ?self.pid, "Graceful process-tree termination unavailable on this OS");
     }
 
     pub fn kill_forcefully(&self) {
@@ -210,7 +344,10 @@ impl ProcessReaper {
 
             let mut descendants = Vec::new();
             if let Some(p) = self.pid {
-                descendants = get_descendants(p);
+                descendants = get_descendants(p).unwrap_or_else(|e| {
+                    tracing::warn!(pid = p, error = %e, "Descendant lookup unavailable during forceful kill");
+                    Vec::new()
+                });
                 descendants.push(p);
             }
 
@@ -234,6 +371,12 @@ impl ProcessReaper {
                 }
             }
         }
+        #[cfg(windows)]
+        if let Some(p) = self.pid {
+            run_taskkill(p, true);
+        }
+        #[cfg(not(any(unix, windows)))]
+        tracing::warn!(pid = ?self.pid, "Forceful process-tree termination unavailable on this OS");
     }
 
     fn kill_cgroup(&self) -> bool {
@@ -322,27 +465,15 @@ impl AgentRunner for SubprocessRunner {
 
         // Sanitize environment variables: clear everything, then add safe essential variables plus user-specified ones.
         cmd.env_clear();
-        let mut has_path = false;
-        for var in &["PATH", "HOME", "USER", "TERM", "LANG", "LC_ALL"] {
-            if let Ok(val) = std::env::var(var) {
-                cmd.env(var, val);
-                if *var == "PATH" {
-                    has_path = true;
-                }
-            }
+        let host_env: HashMap<String, String> = std::env::vars().collect();
+        let platform = if cfg!(windows) {
+            TargetPlatform::Windows
+        } else {
+            TargetPlatform::Unix
+        };
+        for (k, v) in build_sanitized_env(&host_env, spec.env.as_ref(), task, platform) {
+            cmd.env(k, v);
         }
-        if !has_path {
-            cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
-        }
-
-        if let Some(ref env) = spec.env {
-            for (k, v) in env.iter() {
-                cmd.env(k, v);
-            }
-        }
-
-        // Add the task itself as an environment variable or context if needed, but the main thing is sanitizing env
-        cmd.env("GESTALT_TASK", task);
 
         // Configure process group on Unix (safe, no unsafe)
         #[cfg(unix)]
@@ -354,11 +485,14 @@ impl AgentRunner for SubprocessRunner {
         let mut cgroup_path = None;
         #[cfg(unix)]
         {
-            if let Some(base) = find_writable_cgroup_base() {
-                let cg_dir = base.join(format!("gestalt-agent-{}", uuid::Uuid::new_v4()));
-                if std::fs::create_dir(&cg_dir).is_ok() {
-                    cgroup_path = Some(cg_dir);
-                }
+            match find_writable_cgroup_base() {
+                Ok(base) => {
+                    let cg_dir = base.join(format!("gestalt-agent-{}", uuid::Uuid::new_v4()));
+                    if std::fs::create_dir(&cg_dir).is_ok() {
+                        cgroup_path = Some(cg_dir);
+                    }
+                },
+                Err(reason) => tracing::debug!(reason = %reason, "cgroup isolation unavailable"),
             }
         }
 
@@ -398,14 +532,11 @@ impl AgentRunner for SubprocessRunner {
             tokio::spawn(async move { tokio::io::copy(&mut child_stderr, &mut stderr_file).await });
 
         // 4. Wait with timeout and graceful termination/SIGKILL pattern
-        let wait_fut = child.wait();
-        tokio::pin!(wait_fut);
-
         #[allow(unused_assignments)]
         let mut exit_code = None;
         let mut is_timeout = false;
 
-        match tokio::time::timeout(timeout, &mut wait_fut).await {
+        match tokio::time::timeout(timeout, child.wait()).await {
             Ok(Ok(status)) => {
                 exit_code = status.code();
             },
@@ -424,7 +555,7 @@ impl AgentRunner for SubprocessRunner {
 
                 // Wait up to 5 seconds for the process to exit gracefully
                 let grace_duration = Duration::from_secs(5);
-                match tokio::time::timeout(grace_duration, &mut wait_fut).await {
+                match tokio::time::timeout(grace_duration, child.wait()).await {
                     Ok(Ok(status)) => {
                         exit_code = status.code();
                     },
@@ -437,9 +568,10 @@ impl AgentRunner for SubprocessRunner {
                     Err(_) => {
                         // Grace period expired! Send SIGKILL to the process group and descendants forcefully
                         reaper.kill_forcefully();
+                        let _ = child.start_kill();
 
                         // Final wait to reap the process
-                        match wait_fut.await {
+                        match child.wait().await {
                             Ok(status) => {
                                 exit_code = status.code();
                             },
@@ -642,5 +774,95 @@ mod tests {
                 bg_pid
             );
         }
+    }
+
+    #[test]
+    fn test_build_sanitized_env_windows_and_unix() {
+        let win_host = HashMap::from([
+            ("SystemRoot".into(), r"C:\Windows".into()),
+            ("COMSPEC".into(), r"C:\Windows\System32\cmd.exe".into()),
+            ("PATHEXT".into(), ".COM;.EXE;.BAT;.CMD".into()),
+            ("USERPROFILE".into(), r"C:\Users\alice".into()),
+            ("APPDATA".into(), r"C:\Users\alice\AppData\Roaming".into()),
+            ("SECRET_TOKEN".into(), "strip-me".into()),
+        ]);
+        let win_env = build_sanitized_env(&win_host, None, "win-task", TargetPlatform::Windows);
+        for key in ["SystemRoot", "COMSPEC", "PATHEXT", "USERPROFILE", "APPDATA"] {
+            assert_eq!(win_env.get(key), win_host.get(key));
+        }
+        assert_eq!(
+            win_env.get("GESTALT_TASK").map(String::as_str),
+            Some("win-task")
+        );
+        assert!(!win_env.contains_key("SECRET_TOKEN") && !win_env.contains_key("PATH"));
+
+        let unix_host = HashMap::from([
+            ("HOME".into(), "/home/a".into()),
+            ("SECRET".into(), "x".into()),
+        ]);
+        let unix_env = build_sanitized_env(&unix_host, None, "u", TargetPlatform::Unix);
+        assert_eq!(
+            unix_env.get("PATH").map(String::as_str),
+            Some(UNIX_FALLBACK_PATH)
+        );
+        assert_eq!(unix_env.get("HOME").map(String::as_str), Some("/home/a"));
+        assert!(!unix_env.contains_key("SECRET"));
+    }
+
+    #[test]
+    fn test_descendant_discovery_and_tasklist_fixtures() {
+        let temp_dir = TestTempDir::new();
+        for (pid, comm, ppid) in [
+            (100, "agent", 1),
+            (101, "child (p)", 100),
+            (102, "gc", 101),
+            (200, "x", 1),
+        ] {
+            let d = temp_dir.path().join(pid.to_string());
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("stat"), format!("{pid} ({comm}) S {ppid} 1 1\n")).unwrap();
+        }
+        let mut proc_d = collect_descendants_from_pairs(
+            100,
+            &read_proc_pid_ppid_pairs(temp_dir.path()).unwrap(),
+        );
+        proc_d.sort_unstable();
+        assert_eq!(proc_d, vec![101, 102]);
+        assert!(read_proc_pid_ppid_pairs(&temp_dir.path().join("missing")).is_err());
+
+        let ps_pairs =
+            parse_ps_pid_ppid_output("  100 1\n  101 100\n  102 101\n  200 1\n").unwrap();
+        let mut ps_d = collect_descendants_from_pairs(100, &ps_pairs);
+        ps_d.sort_unstable();
+        assert_eq!(ps_d, vec![101, 102]);
+        assert!(parse_ps_pid_ppid_output(" \n")
+            .unwrap_err()
+            .contains("ps -axo pid=,ppid="));
+
+        let alive = "\"agent.exe\",\"4242\",\"Console\",\"1\",\"12,340 K\"\r\n";
+        assert!(parse_tasklist_pid_alive(alive, 4242) && !parse_tasklist_pid_alive(alive, 9999));
+        assert!(!parse_tasklist_pid_alive("INFO: No tasks.\r\n", 4242));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_timeout_force_kills_sigterm_ignoring_child_promptly() {
+        let temp_dir = TestTempDir::new();
+        let runner = SubprocessRunner::new(Duration::from_millis(200));
+        let spec = AgentSpec {
+            id: "sigterm-ignoring-agent".into(),
+            command: "sh".into(),
+            args: vec!["-c".into(), "trap '' TERM; sleep 60".into()],
+            allowed_paths: None,
+            env: None,
+            capabilities: Vec::new(),
+        };
+        let start = Instant::now();
+        let res = runner
+            .run(&spec, temp_dir.path(), "force", Duration::from_millis(200))
+            .await
+            .unwrap();
+        assert_eq!(res.state, AgentState::Timeout);
+        assert!(start.elapsed() < Duration::from_secs(15));
     }
 }
