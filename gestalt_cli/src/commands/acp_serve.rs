@@ -1,14 +1,17 @@
 use tracing::{error, info};
 
+use crate::commands::companion_bin::{
+    resolve_companion_binary, resolve_companion_binary_with_env, CompanionBinarySpec, LookupEnv,
+    GESTALT_ACP_SPEC,
+};
+
 /// Resolve the `gestalt_acp` binary path.
 ///
-/// Resolves `gestalt_acp` relative to `current_exe().parent()` (accounting for
-/// `.exe` on Windows), falling back to an explicitly configured `GESTALT_ACP_BIN`
-/// environment variable only if it is an absolute path to an existing file.
+/// Resolves `gestalt_acp` via `GESTALT_ACP_BIN` (if set to an absolute path),
+/// relative to `current_exe().parent()` (accounting for `.exe` on Windows),
+/// or on `PATH`.
 pub fn resolve_acp_binary() -> anyhow::Result<std::path::PathBuf> {
-    let current_exe = std::env::current_exe().ok();
-    let env_bin = std::env::var_os("GESTALT_ACP_BIN").map(std::path::PathBuf::from);
-    resolve_acp_binary_impl(current_exe.as_deref(), env_bin.as_deref())
+    resolve_companion_binary(&GESTALT_ACP_SPEC)
 }
 
 /// Core binary resolution logic decoupled from system environment for testability.
@@ -30,39 +33,17 @@ pub fn resolve_acp_binary_with_name(
     env_bin: Option<&std::path::Path>,
     bin_name: &str,
 ) -> anyhow::Result<std::path::PathBuf> {
-    if let Some(exe) = current_exe {
-        if let Some(parent) = exe.parent() {
-            let candidate = parent.join(bin_name);
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-        }
-    }
-
-    if let Some(env_path) = env_bin {
-        if !env_path.is_absolute() {
-            anyhow::bail!(
-                "GESTALT_ACP_BIN must be an absolute path, got: {}",
-                env_path.display()
-            );
-        }
-        if !env_path.is_file() {
-            anyhow::bail!(
-                "GESTALT_ACP_BIN points to non-existent file: {}",
-                env_path.display()
-            );
-        }
-        return Ok(env_path.to_path_buf());
-    }
-
-    let candidate_desc = current_exe
-        .and_then(|p| p.parent().map(|d| d.join(bin_name)))
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| bin_name.to_string());
-
-    anyhow::bail!(
-        "Failed to resolve {bin_name} binary: candidate '{candidate_desc}' does not exist and GESTALT_ACP_BIN is unset or invalid"
-    )
+    let spec = CompanionBinarySpec {
+        base_name: bin_name,
+        env_var: GESTALT_ACP_SPEC.env_var,
+    };
+    let env = LookupEnv {
+        current_exe,
+        env_bin,
+        is_windows: bin_name.to_ascii_lowercase().ends_with(".exe"),
+        ..LookupEnv::default()
+    };
+    resolve_companion_binary_with_env(&spec, &env)
 }
 
 /// Evaluate child exit status, logging exit details and returning Err on failure.

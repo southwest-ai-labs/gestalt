@@ -1117,79 +1117,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 transport,
             } => {
                 crate::bus::validate_bind_host_and_token(&host)?;
-                info!("Starting standalone MCP Server on {}:{}", host, port);
-                println!(
-                    "🚀 Starting Standalone MCP Server on {}:{} ({})",
-                    host, port, transport
-                );
-
-                info!("Building gestalt_mcp...");
-                println!("🔨 Building gestalt_mcp...");
-
-                let build_status = tokio::process::Command::new("cargo")
-                    .args(["build", "-p", "gestalt_mcp"])
-                    .status()
-                    .await?;
-
-                if !build_status.success() {
-                    error!("Failed to build gestalt_mcp");
-                    std::process::exit(1);
-                }
-
-                info!("Starting MCP Server...");
-
-                let mut child = tokio::process::Command::new("./target/debug/gestalt_mcp")
-                    .arg("--transport")
-                    .arg(transport)
-                    .arg("--bind")
-                    .arg(format!("{}:{}", host, port))
-                    .spawn()?;
-
-                match wait_for_child_or_shutdown(&mut child, shutdown, "standalone MCP server")
-                    .await?
-                {
-                    Some(status) => std::process::exit(status.code().unwrap_or(0)),
-                    None => {
-                        shutdown.record_cancelled(1);
-                    },
-                }
+                crate::commands::mcp_serve::serve(&host, port, &transport, shutdown).await?;
             },
         },
 
         Commands::Serve { host, port } => {
             warn_deprecated_legacy_command("serve", "Use 'gestalt mcp serve' instead.");
             crate::bus::validate_bind_host_and_token(&host)?;
-            info!("Starting MCP Server on {}:{}", host, port);
-            println!("🚀 Starting Gestalt MCP Server on {}:{}", host, port);
-            println!("📍 URL: http://{}:{}", host, port);
-            println!();
-
-            // Build gestalt_mcp first, then run the binary directly (avoids blocking runtime panic)
-            info!("Building gestalt_mcp...");
-            println!("🔨 Building gestalt_mcp...");
-
-            let build_status = tokio::process::Command::new("cargo")
-                .args(["build", "-p", "gestalt_mcp"])
-                .status()
-                .await?;
-
-            if !build_status.success() {
-                error!("Failed to build gestalt_mcp");
-                std::process::exit(1);
-            }
-
-            info!("Starting MCP Server...");
-
-            let mut child = tokio::process::Command::new("./target/debug/gestalt_mcp")
-                .args(["--transport", "http"])
-                .spawn()?;
-
-            match wait_for_child_or_shutdown(&mut child, shutdown, "MCP server").await? {
-                Some(status) => std::process::exit(status.code().unwrap_or(0)),
-                None => {
-                    shutdown.record_cancelled(1);
-                },
-            }
+            crate::commands::mcp_serve::serve(&host, port, "http", shutdown).await?;
         },
 
         Commands::Status { json } => {

@@ -3,13 +3,28 @@ set -euo pipefail
 
 echo "=== [Gestalt v1.0+ F07] Despliegue Local (Binario + Skills Zero-MCP + Configs) ==="
 
-# 1. Compilar binario release e instalar en ~/.local/bin
-cargo build --release -p gestalt_cli --bin gestalt_cli
+# 1. Compilar binarios release e instalar atómicamente en ~/.local/bin
+cargo build --release -p gestalt_cli -p gestalt_mcp -p gestalt_acp
 INSTALL_DIR="${GESTALT_INSTALL_DIR:-$HOME/.local/bin}"
 mkdir -p "$INSTALL_DIR"
-cp target/release/gestalt_cli "$INSTALL_DIR/gestalt"
-chmod +x "$INSTALL_DIR/gestalt"
-echo "[OK] Binario instalado en $INSTALL_DIR/gestalt"
+
+install_binary() {
+  local src="$1"
+  local dst="$2"
+  local tmp="${dst}.tmp.$$"
+  cp "$src" "$tmp"
+  chmod +x "$tmp"
+  mv -f "$tmp" "$dst"
+  echo "[OK] Binario instalado en $dst"
+}
+
+install_binary "target/release/gestalt_cli" "$INSTALL_DIR/gestalt"
+install_binary "target/release/gestalt_mcp" "$INSTALL_DIR/gestalt_mcp"
+if [[ -f "target/release/gestalt_acp" ]]; then
+  install_binary "target/release/gestalt_acp" "$INSTALL_DIR/gestalt_acp"
+else
+  echo "[SKIP] target/release/gestalt_acp no presente (gestalt_acp sin target binario todavía)"
+fi
 
 # 2. Inicializar configs locales sin sobrescribir existentes
 mkdir -p .gestalt
