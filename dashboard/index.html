@@ -67,6 +67,29 @@
       display: none !important;
     }
 
+    .skip-link {
+      position: fixed;
+      top: -100%;
+      left: 8px;
+      z-index: 100;
+      background: var(--primary-container);
+      color: var(--on-primary-fixed);
+      padding: 8px 16px;
+      border-radius: 4px;
+      text-decoration: none;
+      font-weight: 600;
+    }
+
+    .skip-link:focus {
+      top: 8px;
+      outline: 2px solid #ffffff;
+      outline-offset: 2px;
+    }
+
+    main:focus {
+      outline: none;
+    }
+
     /* Header */
     header {
       width: 100%;
@@ -823,6 +846,7 @@
   </style>
 </head>
 <body>
+  <a href="#main-content" class="skip-link">Skip to main content</a>
   <header>
     <div class="header-inner">
       <div class="brand">
@@ -939,7 +963,7 @@
     </div>
   </div>
 
-  <main>
+  <main id="main-content" tabindex="-1">
     <div class="dashboard-grid">
       <section class="card" aria-labelledby="events-heading">
         <div class="card-header">

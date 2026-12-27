@@ -139,4 +139,36 @@ describe("SWAL Agent Runner Universal Dashboard", () => {
     expect(screen.getByText("WASM Run Report Viewer")).toBeTruthy();
     expect(screen.getByRole("button", { name: /Spawn Parallel Run/i })).toBeTruthy();
   });
+
+  it("should provide a skip link that moves focus to #main-content", async () => {
+    render(<App />);
+    await screen.findByText(/Gestalt WASM Engine initialized successfully\./);
+
+    const skipLink = screen.getByRole("link", { name: /Skip to main content/i });
+    expect(skipLink.getAttribute("href")).toBe("#main-content");
+
+    fireEvent.click(skipLink);
+
+    const main = document.getElementById("main-content");
+    expect(main).not.toBeNull();
+    expect(main?.tagName).toBe("MAIN");
+    expect(main?.getAttribute("tabindex")).toBe("-1");
+    expect(document.activeElement).toBe(main);
+  });
+
+  it("should update document.title across dashboard, roadmap, and orchestration tabs", async () => {
+    render(<App />);
+    await screen.findByText(/Gestalt WASM Engine initialized successfully\./);
+
+    expect(document.title).toBe("Control Dashboard - SWAL Agent Runner");
+
+    fireEvent.click(screen.getByRole("button", { name: /Feature Roadmap/i }));
+    expect(document.title).toBe("Feature Roadmap - SWAL Agent Runner");
+
+    fireEvent.click(screen.getByRole("button", { name: /Run Orchestration/i }));
+    expect(document.title).toBe("Run Orchestration - SWAL Agent Runner");
+
+    fireEvent.click(screen.getByRole("button", { name: /Control Dashboard/i }));
+    expect(document.title).toBe("Control Dashboard - SWAL Agent Runner");
+  });
 });

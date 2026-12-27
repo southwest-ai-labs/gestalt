@@ -1,4 +1,6 @@
 import React, { useState, useEffect } from "react";
+import SkipLink from "./components/SkipLink";
+import { useDocumentTitle } from "./hooks/useDocumentTitle";
 import {
   GestaltWasmBridge,
   RunSpec,
@@ -89,9 +91,16 @@ const INITIAL_FEATURES = [
   }
 ];
 
+const TAB_TITLES: Record<string, string> = {
+  dashboard: "Control Dashboard",
+  roadmap: "Feature Roadmap",
+  orchestration: "Run Orchestration",
+};
+
 export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [activeTab, setActiveTab] = useState("dashboard");
+  useDocumentTitle(TAB_TITLES[activeTab] ?? "Control Dashboard");
   const [features] = useState(INITIAL_FEATURES);
   const [wasmBridge] = useState(() => new GestaltWasmBridge());
   const [wasminited, setWasmInited] = useState(false);
@@ -178,6 +187,7 @@ export default function App() {
 
   return (
     <div className="flex h-screen bg-slate-950 text-slate-100 overflow-hidden font-sans">
+      <SkipLink />
       {/* Mobile sidebar overlay */}
       {sidebarOpen && (
         <div
@@ -256,7 +266,7 @@ export default function App() {
           </div>
         </header>
 
-        <main className="flex-1 overflow-y-auto p-6 space-y-6">
+        <main id="main-content" tabIndex={-1} className="flex-1 overflow-y-auto p-6 space-y-6 outline-none">
           {activeTab === "dashboard" && (
             <div className="space-y-6">
               {/* Metric Row */}
