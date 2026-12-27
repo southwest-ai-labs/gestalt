@@ -1,6 +1,5 @@
 use crate::checkpoint;
-use crate::run::ConflictInfo;
-use crate::run::RouterError;
+use crate::run::{ConflictInfo, ConflictKind, RouterError};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -171,8 +170,7 @@ fn integrate_branches_attempt(
     integration_branch: &str,
     branches: &[(String, String)],
 ) -> Result<IntegrateResult, RouterError> {
-    let _ = integration_branch; // will be used when updating the integration branch ref
-                                // 1. Detect binary files modified by each agent and check for binary conflicts.
+    // 1. Detect binary files modified by each agent and check for binary conflicts.
     let mut binary_mods: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
 
@@ -209,9 +207,12 @@ fn integrate_branches_attempt(
                 .map(|f| ConflictInfo {
                     agent_id: binary_mods
                         .get(f)
-                        .and_then(|v| v.first().cloned())
+                        .and_then(|v| v.last().cloned())
                         .unwrap_or_default(),
                     path: f.clone(),
+                    kind: Some(ConflictKind::BinaryConflict),
+                    target_branch: Some(integration_branch.to_string()),
+                    worktree_path: None,
                 })
                 .collect(),
         });
@@ -219,9 +220,9 @@ fn integrate_branches_attempt(
 
     // 2. Perform sequential merge using git merge-tree
     let mut current_tree = base_sha.to_string();
-    let mut conflicted_files = Vec::new();
+    let mut conflicted_entries: Vec<(String, String)> = Vec::new();
 
-    for (_agent_id, branch_or_sha) in branches {
+    for (agent_id, branch_or_sha) in branches {
         let args = [
             "merge-tree",
             "--write-tree",
@@ -230,70 +231,88 @@ fn integrate_branches_attempt(
             &current_tree,
             branch_or_sha,
         ];
-        let result = checkpoint::run_git_cmd(repo_dir, &args);
+        let merge_output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo_dir)
+            .output()
+            .map_err(|e| {
+                RouterError::GitError(format!("Failed to execute git merge-tree: {}", e))
+            })?;
 
-        match result {
-            Ok(stdout) => {
-                let merged_tree = stdout.trim().to_string();
-                // Create an intermediate commit so that we have a commit object for the next merge-tree
-                let intermediate_args = [
-                    "-c",
-                    "core.hooksPath=/dev/null",
-                    "commit-tree",
-                    &merged_tree,
-                    "-p",
-                    &current_tree,
-                    "-p",
-                    branch_or_sha,
-                    "-m",
-                    "gestalt: intermediate merge",
-                ];
-                match checkpoint::run_git_cmd(repo_dir, &intermediate_args) {
-                    Ok(sha) => {
-                        current_tree = sha.trim().to_string();
-                    },
-                    Err(e) => {
-                        conflicted_files.push(format!("commit-tree-failed: {}", e));
-                    },
-                }
-            },
-            Err(e) => {
-                // There is a merge conflict. stdout contains the conflict info.
-                let err_msg = e.to_string();
-                let mut files = Vec::new();
-                for line in err_msg.lines() {
-                    if line.starts_with("Conflict") || line.contains("conflict") {
-                        if let Some(idx) = line.find("in ") {
-                            let p = &line[idx + 3..];
-                            files.push(p.trim().to_string());
-                        } else {
-                            let words: Vec<&str> = line.split_whitespace().collect();
-                            if !words.is_empty() {
-                                files.push(words[words.len() - 1].trim().to_string());
-                            }
+        if merge_output.status.success() {
+            let merged_tree = String::from_utf8_lossy(&merge_output.stdout)
+                .trim()
+                .to_string();
+            // Create an intermediate commit so that we have a commit object for the next merge-tree
+            let intermediate_args = [
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit-tree",
+                &merged_tree,
+                "-p",
+                &current_tree,
+                "-p",
+                branch_or_sha,
+                "-m",
+                "gestalt: intermediate merge",
+            ];
+            match checkpoint::run_git_cmd(repo_dir, &intermediate_args) {
+                Ok(sha) => {
+                    current_tree = sha.trim().to_string();
+                },
+                Err(e) => {
+                    conflicted_entries
+                        .push((agent_id.clone(), format!("commit-tree-failed: {}", e)));
+                },
+            }
+        } else {
+            // There is a merge conflict. git merge-tree writes conflict lines to stdout (and/or stderr).
+            let err_msg = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&merge_output.stdout),
+                String::from_utf8_lossy(&merge_output.stderr)
+            );
+            let mut files = Vec::new();
+            for line in err_msg.lines() {
+                if line.starts_with("CONFLICT")
+                    || line.starts_with("Conflict")
+                    || line.contains("conflict")
+                {
+                    if let Some(idx) = line.find("in ") {
+                        let p = &line[idx + 3..];
+                        files.push(p.trim().to_string());
+                    } else {
+                        let words: Vec<&str> = line.split_whitespace().collect();
+                        if !words.is_empty() {
+                            files.push(words[words.len() - 1].trim().to_string());
                         }
                     }
                 }
-                if files.is_empty() {
-                    files.push(format!("conflict-in-branch-{}", branch_or_sha));
-                }
-                conflicted_files.extend(files);
-            },
+            }
+            if files.is_empty() {
+                files.push(format!("conflict-in-branch-{}", branch_or_sha));
+            }
+            for file in files {
+                conflicted_entries.push((agent_id.clone(), file));
+            }
         }
     }
 
-    if !conflicted_files.is_empty() {
-        conflicted_files.sort();
-        conflicted_files.dedup();
+    if !conflicted_entries.is_empty() {
+        conflicted_entries.sort();
+        conflicted_entries.dedup();
         let branch_names: Vec<String> = branches.iter().map(|(_, b)| b.clone()).collect();
         return Ok(IntegrateResult {
             merge_sha: String::new(),
             merged_branches: branch_names,
-            conflicts: conflicted_files
-                .iter()
-                .map(|f| ConflictInfo {
-                    agent_id: String::new(),
-                    path: f.clone(),
+            conflicts: conflicted_entries
+                .into_iter()
+                .map(|(agent_id, path)| ConflictInfo {
+                    agent_id,
+                    path,
+                    kind: Some(ConflictKind::MergeConflict),
+                    target_branch: Some(integration_branch.to_string()),
+                    worktree_path: None,
                 })
                 .collect(),
         });
@@ -592,5 +611,168 @@ mod tests {
         TEST_HOOK.with(|h| {
             *h.borrow_mut() = None;
         });
+    }
+
+    #[tokio::test]
+    async fn test_integrate_branches_populates_agent_id_and_metadata_on_conflicts() {
+        let temp = TempDir::new();
+        let repo_path = temp.path.clone();
+        init_git_repo(&repo_path);
+
+        let base_sha = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo_path)
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap();
+
+        // Branch A modifies file.txt line 2 to "A"
+        Command::new("git")
+            .args(["checkout", "-b", "branch_a"])
+            .current_dir(&repo_path)
+            .status()
+            .unwrap();
+        fs::write(
+            repo_path.join("file.txt"),
+            "line 1\nA\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\n",
+        )
+        .unwrap();
+        Command::new("git")
+            .args(["commit", "-am", "commit A"])
+            .current_dir(&repo_path)
+            .status()
+            .unwrap();
+        let sha_a = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo_path)
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap();
+
+        // Branch B conflicts on file.txt line 2
+        Command::new("git")
+            .args(["checkout", "main"])
+            .current_dir(&repo_path)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["checkout", "-b", "branch_b"])
+            .current_dir(&repo_path)
+            .status()
+            .unwrap();
+        fs::write(
+            repo_path.join("file.txt"),
+            "line 1\nB\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\n",
+        )
+        .unwrap();
+        Command::new("git")
+            .args(["commit", "-am", "commit B"])
+            .current_dir(&repo_path)
+            .status()
+            .unwrap();
+        let sha_b = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo_path)
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap();
+
+        let text_branches = vec![
+            ("agent-alpha".to_string(), sha_a),
+            ("agent-beta".to_string(), sha_b),
+        ];
+        let text_res =
+            integrate_branches(&repo_path, &base_sha, "integration/main", &text_branches)
+                .await
+                .unwrap();
+        assert!(text_res.merge_sha.is_empty());
+        assert_eq!(text_res.conflicts.len(), 1);
+        assert_eq!(text_res.conflicts[0].agent_id, "agent-beta");
+        assert_eq!(text_res.conflicts[0].path, "file.txt");
+        assert_eq!(
+            text_res.conflicts[0].kind,
+            Some(ConflictKind::MergeConflict)
+        );
+        assert_eq!(
+            text_res.conflicts[0].target_branch.as_deref(),
+            Some("integration/main")
+        );
+
+        // Binary conflict between agent-bin-1 and agent-bin-2
+        Command::new("git")
+            .args(["checkout", "main"])
+            .current_dir(&repo_path)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["checkout", "-b", "bin_1"])
+            .current_dir(&repo_path)
+            .status()
+            .unwrap();
+        fs::write(repo_path.join("asset.bin"), b"\x00\x01\x02one").unwrap();
+        Command::new("git")
+            .args(["add", "asset.bin"])
+            .current_dir(&repo_path)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-m", "bin 1"])
+            .current_dir(&repo_path)
+            .status()
+            .unwrap();
+        let sha_bin_1 = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo_path)
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap();
+
+        Command::new("git")
+            .args(["checkout", "main"])
+            .current_dir(&repo_path)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["checkout", "-b", "bin_2"])
+            .current_dir(&repo_path)
+            .status()
+            .unwrap();
+        fs::write(repo_path.join("asset.bin"), b"\x00\x01\x02two").unwrap();
+        Command::new("git")
+            .args(["add", "asset.bin"])
+            .current_dir(&repo_path)
+            .status()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-m", "bin 2"])
+            .current_dir(&repo_path)
+            .status()
+            .unwrap();
+        let sha_bin_2 = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo_path)
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap();
+
+        let bin_branches = vec![
+            ("agent-bin-1".to_string(), sha_bin_1),
+            ("agent-bin-2".to_string(), sha_bin_2),
+        ];
+        let bin_res = integrate_branches(&repo_path, &base_sha, "integration/bin", &bin_branches)
+            .await
+            .unwrap();
+        assert!(bin_res.merge_sha.is_empty());
+        assert_eq!(bin_res.conflicts.len(), 1);
+        assert_eq!(bin_res.conflicts[0].agent_id, "agent-bin-2");
+        assert_eq!(bin_res.conflicts[0].path, "asset.bin");
+        assert_eq!(
+            bin_res.conflicts[0].kind,
+            Some(ConflictKind::BinaryConflict)
+        );
+        assert_eq!(
+            bin_res.conflicts[0].target_branch.as_deref(),
+            Some("integration/bin")
+        );
     }
 }

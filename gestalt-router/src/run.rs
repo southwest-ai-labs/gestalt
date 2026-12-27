@@ -57,10 +57,16 @@ pub enum ConflictKind {
     BinaryConflict,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConflictInfo {
     pub agent_id: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ConflictKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,6 +82,9 @@ pub struct RunReport {
     /// Branches the cross-model review gate refused to merge (F03 follow-up).
     #[serde(default)]
     pub review_blocked_branches: Vec<String>,
+    /// Preserved integration worktree path when the run paused on a merge conflict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserved_worktree_path: Option<String>,
 }
 
 impl RunReport {
@@ -95,10 +104,14 @@ impl RunReport {
             }).collect::<Vec<_>>(),
             "merged_branches": self.merged_branches,
             "review_blocked_branches": self.review_blocked_branches,
+            "preserved_worktree_path": self.preserved_worktree_path,
             "conflicts": self.conflicts.iter().map(|c| {
                 serde_json::json!({
                     "agent_id": c.agent_id,
                     "path": c.path,
+                    "kind": c.kind,
+                    "target_branch": c.target_branch,
+                    "worktree_path": c.worktree_path,
                 })
             }).collect::<Vec<_>>(),
             "duration_ms": self.duration_ms,

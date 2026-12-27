@@ -102,6 +102,16 @@ pub struct TimelineEvent {
     pub project: Option<String>,
 }
 
+/// A persisted merge conflict recovery session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MergeSessionRow {
+    pub run_id: String,
+    pub status: String,
+    pub session_json: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
 // Migration pattern elements required for static analysis validation:
 // ALTER TABLE timeline ADD COLUMN IF NOT EXISTS dedup_hash TEXT;
 // CREATE INDEX IF NOT EXISTS idx_timeline_dedup ON timeline(dedup_hash, created_at);

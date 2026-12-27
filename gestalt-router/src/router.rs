@@ -17,11 +17,16 @@ use crate::event_bus::BusEvent;
 use crate::health::{HealthCache, HealthCheck, HealthReport};
 use crate::overlap::{LiveConflictDetector, OverlapDetector};
 use crate::run::{
-    AgentResult, AgentSpec, ConflictInfo, RouterError, RouterErrorKind, RunReport, RunSpec,
+    AgentResult, AgentSpec, ConflictInfo, ConflictKind, RouterError, RouterErrorKind, RunReport,
+    RunSpec,
 };
 use crate::timeline::{Event, EventLog};
 use crate::worktree::WorktreeManager;
 use gestalt_core::ports::outbound::vfs::VirtualFS;
+use gestalt_merge::{
+    mark_worktree_preserved, save_session, MergeConflictEntry, MergeSession, MergeSessionStatus,
+    QueuedBranch,
+};
 
 pub struct Router {
     pub vfs: Option<Arc<dyn VirtualFS>>,
@@ -924,6 +929,12 @@ impl Router {
         let mut merged_branches = Vec::new();
         let mut review_blocked_branches: Vec<String> = Vec::new();
         let mut conflicts = Vec::new();
+        let mut has_merge_conflict = false;
+        let mut preserved_worktree_path: Option<String> = None;
+        let target_branch = spec
+            .integration_branch
+            .clone()
+            .unwrap_or_else(|| "main".to_string());
 
         let branches_to_merge: Vec<(String, String)> = agent_results
             .iter()
@@ -956,7 +967,8 @@ impl Router {
                         integrate_wt_path.clone(),
                         base_sha.clone(),
                         self.dry_run,
-                    );
+                    )
+                    .with_target_branch(target_branch.clone());
 
                     // Optional pre-merge cross-model review (`.gestalt/review.toml`).
                     let review_gate = match std::env::current_dir()
@@ -976,7 +988,7 @@ impl Router {
                         },
                     };
 
-                    for (agent_id, branch) in &branches_to_merge {
+                    for (idx, (agent_id, branch)) in branches_to_merge.iter().enumerate() {
                         if let Some(gate) = &review_gate {
                             let gate = gate.clone();
                             let repo = integrate_wt_path.clone();
@@ -1019,21 +1031,112 @@ impl Router {
                             }
                             return Err(e);
                         }
+
+                        if !queue.conflicts.is_empty() {
+                            has_merge_conflict = true;
+                            if !self.dry_run {
+                                // Materialize the conflicted state in the preserved integration worktree
+                                // so the user can edit conflict markers, stage, and run `gestalt merge continue`.
+                                let _ = run_git_command(
+                                    &integrate_wt_path,
+                                    &["reset", "--hard", &queue.current_commit_or_tree],
+                                );
+                                let _ = run_git_command(
+                                    &integrate_wt_path,
+                                    &[
+                                        "-c",
+                                        "core.hooksPath=/dev/null",
+                                        "merge",
+                                        "--no-commit",
+                                        "--no-ff",
+                                        branch,
+                                    ],
+                                );
+
+                                // Protect preserved worktrees from automatic garbage collection.
+                                mark_worktree_preserved(&integrate_wt_path, &run_id_str);
+                                for wt in &created_wts {
+                                    mark_worktree_preserved(wt, &run_id_str);
+                                }
+
+                                let remaining_branches: Vec<QueuedBranch> = branches_to_merge
+                                    [idx + 1..]
+                                    .iter()
+                                    .map(|(aid, br)| QueuedBranch {
+                                        agent_id: aid.clone(),
+                                        branch: br.clone(),
+                                    })
+                                    .collect();
+
+                                let conflicted_files: Vec<MergeConflictEntry> = queue
+                                    .conflicts
+                                    .iter()
+                                    .map(|c| MergeConflictEntry {
+                                        agent_id: c.agent_id.clone(),
+                                        path: c.path.clone(),
+                                        kind: match c.kind {
+                                            Some(ConflictKind::BinaryConflict) => {
+                                                "binary_conflict".to_string()
+                                            },
+                                            Some(ConflictKind::Overlap) => "overlap".to_string(),
+                                            _ => "merge_conflict".to_string(),
+                                        },
+                                    })
+                                    .collect();
+
+                                let repo_dir = std::env::current_dir()
+                                    .and_then(std::fs::canonicalize)
+                                    .unwrap_or_else(|_| std::path::PathBuf::from("."));
+                                let now = chrono::Utc::now();
+                                let session = MergeSession {
+                                    run_id: run_id_str.clone(),
+                                    repo_dir,
+                                    base_sha: base_sha.clone(),
+                                    current_commit: queue.current_commit_or_tree.clone(),
+                                    target_branch: target_branch.clone(),
+                                    integration_worktree: integrate_wt_path.clone(),
+                                    agent_worktrees: created_wts.clone(),
+                                    merged_branches: queue.merged_branches.clone(),
+                                    conflicting_branch: QueuedBranch {
+                                        agent_id: agent_id.clone(),
+                                        branch: branch.clone(),
+                                    },
+                                    remaining_branches,
+                                    conflicted_files,
+                                    status: MergeSessionStatus::Conflicted,
+                                    created_at: now,
+                                    updated_at: now,
+                                };
+
+                                if let Err(e) = save_session(&self.state_db, &session) {
+                                    tracing::error!(
+                                        "Failed to persist merge conflict session for run {}: {}",
+                                        run_id,
+                                        e
+                                    );
+                                }
+                                preserved_worktree_path =
+                                    Some(integrate_wt_path.to_string_lossy().to_string());
+                            }
+                            break;
+                        }
                     }
 
                     merged_branches = queue.merged_branches.clone();
                     conflicts = queue.conflicts.clone();
 
-                    if let Err(e) = queue.finish(spec.integration_branch.as_deref()) {
-                        let _ = self.worktrees.cleanup_worktree(&integrate_wt_path).await;
-                        // Cleanup other worktrees
-                        for wt in &created_wts {
-                            let _ = self.worktrees.cleanup_worktree(wt).await;
+                    if !has_merge_conflict {
+                        if let Err(e) = queue.finish(spec.integration_branch.as_deref()) {
+                            let _ = self.worktrees.cleanup_worktree(&integrate_wt_path).await;
+                            // Cleanup other worktrees
+                            for wt in &created_wts {
+                                let _ = self.worktrees.cleanup_worktree(wt).await;
+                            }
+                            return Err(e);
                         }
-                        return Err(e);
-                    }
 
-                    let _ = self.worktrees.cleanup_worktree(&integrate_wt_path).await;
+                        let _ = self.worktrees.cleanup_worktree(&integrate_wt_path).await;
+                    }
                 },
                 Err(e) => {
                     // Cleanup other worktrees
@@ -1054,18 +1157,32 @@ impl Router {
             });
         }
 
-        // 9. Cleanup agent worktrees
-        for wt in &created_wts {
-            let _ = self.worktrees.cleanup_worktree(wt).await;
+        // 9. Cleanup agent worktrees ONLY when there are no unresolved merge conflicts.
+        if !has_merge_conflict {
+            for wt in &created_wts {
+                let _ = self.worktrees.cleanup_worktree(wt).await;
+            }
         }
 
-        // 10. Fire RunFinished Event and complete StateDb run
-        let summary = format!(
-            "Completed run with {} agents. Merged: {}. Conflicts: {}.",
-            agent_results.len(),
-            merged_branches.len(),
-            conflicts.len()
-        );
+        let run_success = conflicts.is_empty();
+
+        // 10. Fire RunFinished Event and record final StateDb run status
+        let summary = if has_merge_conflict {
+            format!(
+                "Run paused with {} merge conflict(s) across {} agents. Merged: {}. Preserved worktree: {}",
+                conflicts.len(),
+                agent_results.len(),
+                merged_branches.len(),
+                preserved_worktree_path.as_deref().unwrap_or("none")
+            )
+        } else {
+            format!(
+                "Completed run with {} agents. Merged: {}. Conflicts: {}.",
+                agent_results.len(),
+                merged_branches.len(),
+                conflicts.len()
+            )
+        };
         self.log_event(Event::RunFinished {
             run_id,
             summary: summary.clone(),
@@ -1073,15 +1190,22 @@ impl Router {
 
         // 10b. Emit RunFinished on the universal event bus (traceability).
         let run_id_str_for_bus = run_id.to_string();
+        let bus_state = if has_merge_conflict {
+            "Conflict"
+        } else {
+            "Success"
+        };
         self.emit_bus_event(
             BusEvent::new("gestalt", "run_finished", summary.clone())
                 .with_run_id(run_id_str_for_bus.clone())
                 .with_project(crate::project_scope::current_project_label())
-                .with_state("Success")
+                .with_state(bus_state)
                 .with_metadata(serde_json::json!({
                     "agents": agent_results.len(),
                     "merged_branches": merged_branches.len(),
                     "conflicts": conflicts.len(),
+                    "success": run_success,
+                    "preserved_worktree_path": preserved_worktree_path,
                     "requested_by": std::env::var("GESTALT_REQUESTED_BY").unwrap_or_else(|_| "cli".into()),
                 })),
         );
@@ -1090,14 +1214,19 @@ impl Router {
             summary: summary.clone(),
         });
 
-        // Mark run as completed in StateDb
+        // Mark run status in StateDb ("conflicted" when paused on conflict, "completed" otherwise).
+        let db_status = if has_merge_conflict {
+            "conflicted"
+        } else {
+            "completed"
+        };
         self.state_db
-            .complete_run(&run_id_str, "completed")
+            .complete_run(&run_id_str, db_status)
             .map_err(|e| {
                 RouterError::InvalidSpec(format!("Failed to complete run in StateDb: {}", e))
             })?;
 
-        // Clear cancellation tracking on successful completion.
+        // Clear cancellation tracking on run exit.
         *self.current_run_id.lock().unwrap() = None;
         self.current_worktrees.lock().unwrap().clear();
         self.active_agent_handles.lock().unwrap().clear();
@@ -1121,8 +1250,9 @@ impl Router {
             merged_branches: merged_branches.clone(),
             conflicts: conflicts.clone(),
             events_path: events_path.clone(),
-            success: true,
+            success: run_success,
             review_blocked_branches: review_blocked_branches.clone(),
+            preserved_worktree_path: preserved_worktree_path.clone(),
         };
         let content =
             serde_json::to_string_pretty(&report.to_json()).unwrap_or_else(|_| "{}".to_string());
@@ -1148,7 +1278,7 @@ impl Router {
                 "task": spec.task,
                 "agents": agent_results.len(),
                 "duration_ms": duration_ms,
-                "success": true,
+                "success": run_success,
             });
 
             match xavier.archive_run(&content, &run_id_str, metadata).await {
@@ -1173,8 +1303,9 @@ impl Router {
             merged_branches,
             conflicts,
             events_path,
-            success: true,
+            success: run_success,
             review_blocked_branches,
+            preserved_worktree_path,
         })
     }
 }
@@ -1376,6 +1507,7 @@ pub struct SerialMergeQueue {
     pub conflicts: Vec<ConflictInfo>,
     pub repo_dir: std::path::PathBuf,
     pub binary_mods: HashMap<String, String>, // file_path -> agent_id
+    pub target_branch: Option<String>,
 }
 
 impl SerialMergeQueue {
@@ -1388,6 +1520,20 @@ impl SerialMergeQueue {
             conflicts: Vec::new(),
             repo_dir,
             binary_mods: HashMap::new(),
+            target_branch: None,
+        }
+    }
+
+    pub fn with_target_branch(mut self, target_branch: String) -> Self {
+        self.target_branch = Some(target_branch);
+        self
+    }
+
+    fn conflict_worktree_path(&self) -> Option<String> {
+        if self.dry_run {
+            None
+        } else {
+            Some(self.repo_dir.to_string_lossy().to_string())
         }
     }
 
@@ -1423,12 +1569,16 @@ impl SerialMergeQueue {
 
         // Check for binary conflicts
         let mut has_conflict = false;
+        let wt_path = self.conflict_worktree_path();
         for path in &branch_binary_mods {
             if let Some(_existing_agent) = self.binary_mods.get(path) {
                 // Conflict detected!
                 self.conflicts.push(ConflictInfo {
                     agent_id: agent_id.to_string(),
                     path: path.clone(),
+                    kind: Some(ConflictKind::BinaryConflict),
+                    target_branch: self.target_branch.clone(),
+                    worktree_path: wt_path.clone(),
                 });
                 has_conflict = true;
             }
@@ -1502,6 +1652,9 @@ impl SerialMergeQueue {
                     self.conflicts.push(ConflictInfo {
                         agent_id: agent_id.to_string(),
                         path: format!("commit-tree-failed: {}", commit_out.stderr),
+                        kind: Some(ConflictKind::MergeConflict),
+                        target_branch: self.target_branch.clone(),
+                        worktree_path: wt_path.clone(),
                     });
                 }
             }
@@ -1531,6 +1684,9 @@ impl SerialMergeQueue {
                 self.conflicts.push(ConflictInfo {
                     agent_id: agent_id.to_string(),
                     path: f,
+                    kind: Some(ConflictKind::MergeConflict),
+                    target_branch: self.target_branch.clone(),
+                    worktree_path: wt_path.clone(),
                 });
             }
         }
@@ -1539,9 +1695,11 @@ impl SerialMergeQueue {
     }
 
     /// Complete integration and return the final merge commit SHA (if not dry-run).
+    ///
+    /// Never updates `refs/heads/<integration_branch>` while unresolved conflicts remain.
     pub fn finish(self, integration_branch: Option<&str>) -> Result<String, RouterError> {
-        if self.dry_run {
-            // In dry-run mode, we return an empty string
+        if self.dry_run || !self.conflicts.is_empty() {
+            // In dry-run mode or when conflicts exist, do not update the target ref.
             Ok(String::new())
         } else {
             let final_sha = self.current_commit_or_tree.clone();
@@ -1686,6 +1844,56 @@ mod tests {
 
         let final_sha = queue.finish(None).unwrap();
         assert!(final_sha.is_empty());
+
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn test_serial_merge_queue_finish_does_not_update_target_ref_on_conflict() {
+        let temp = std::env::temp_dir().join(format!(
+            "gestalt_test_no_ref_update_{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&temp).unwrap();
+
+        let base_sha = setup_test_git_repo(&temp);
+
+        // create branch 1
+        run_git_command(&temp, &["checkout", "-b", "agent-1-branch"]).unwrap();
+        fs::write(temp.join("file1.txt"), "Agent 1 conflict\n").unwrap();
+        run_git_command(&temp, &["commit", "-am", "agent 1 change"]).unwrap();
+
+        // create branch 2 conflicting on file1.txt
+        run_git_command(&temp, &["checkout", "main"]).unwrap();
+        run_git_command(&temp, &["checkout", "-b", "agent-2-branch"]).unwrap();
+        fs::write(temp.join("file1.txt"), "Agent 2 conflict\n").unwrap();
+        run_git_command(&temp, &["commit", "-am", "agent 2 change"]).unwrap();
+
+        run_git_command(&temp, &["checkout", "main"]).unwrap();
+
+        let mut queue = SerialMergeQueue::new(temp.clone(), base_sha.clone(), false)
+            .with_target_branch("main".to_string());
+        queue
+            .enqueue_and_merge("agent-1", "agent-1-branch")
+            .unwrap();
+        queue
+            .enqueue_and_merge("agent-2", "agent-2-branch")
+            .unwrap();
+
+        assert_eq!(queue.conflicts.len(), 1);
+        assert_eq!(queue.conflicts[0].agent_id, "agent-2");
+        assert_eq!(queue.conflicts[0].path, "file1.txt");
+        assert_eq!(queue.conflicts[0].kind, Some(ConflictKind::MergeConflict));
+        assert_eq!(queue.conflicts[0].target_branch.as_deref(), Some("main"));
+        assert!(queue.conflicts[0].worktree_path.is_some());
+
+        // Calling finish on a conflicted queue MUST NOT update refs/heads/main
+        let final_sha = queue.finish(Some("main")).unwrap();
+        assert!(final_sha.is_empty());
+        let main_sha = run_git_command(&temp, &["rev-parse", "refs/heads/main"])
+            .unwrap()
+            .stdout;
+        assert_eq!(main_sha, base_sha);
 
         let _ = fs::remove_dir_all(&temp);
     }

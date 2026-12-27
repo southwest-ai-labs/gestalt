@@ -24,6 +24,7 @@ async-trait = { workspace = true }
 libc = { workspace = true }
 dirs = { workspace = true }
 gestalt_core = { workspace = true }
+gestalt_merge = { workspace = true }
 gestalt_state = { workspace = true }
 gestalt_ws = { workspace = true }
 sha2 = { workspace = true }

@@ -1,4 +1,4 @@
-use crate::schema::{AgentRecord, FileLock, RunRecord, TimelineEvent};
+use crate::schema::{AgentRecord, FileLock, MergeSessionRow, RunRecord, TimelineEvent};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension};
@@ -234,6 +234,17 @@ impl StateDb {
                 value TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS merge_sessions (
+                run_id TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                session_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_merge_sessions_status
+                ON merge_sessions(status, updated_at DESC);
             ",
         )
         .context("Failed to run migrations")?;
@@ -966,6 +977,133 @@ impl StateDb {
             .optional()
             .context("Failed to read timeline event by seq")?;
         Ok(event)
+    }
+
+    // ── Merge Sessions ────────────────────────────────────────────────
+
+    /// Insert or update a merge conflict recovery session.
+    pub fn upsert_merge_session(
+        &self,
+        run_id: &str,
+        status: &str,
+        session_json: &str,
+    ) -> Result<()> {
+        self.execute_transaction(|tx| {
+            let now = Utc::now().to_rfc3339();
+            tx.execute(
+                "INSERT INTO merge_sessions (run_id, status, session_json, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?4)
+                 ON CONFLICT(run_id) DO UPDATE SET
+                    status = excluded.status,
+                    session_json = excluded.session_json,
+                    updated_at = excluded.updated_at",
+                rusqlite::params![run_id, status, session_json, now],
+            )
+            .context("Failed to upsert merge session")?;
+            Ok(())
+        })
+    }
+
+    /// Retrieve a merge session by run ID.
+    pub fn get_merge_session(&self, run_id: &str) -> Result<Option<MergeSessionRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT run_id, status, session_json, created_at, updated_at
+                 FROM merge_sessions WHERE run_id = ?1",
+            )
+            .context("Failed to prepare get_merge_session query")?;
+
+        let row = stmt
+            .query_row(rusqlite::params![run_id], |row| {
+                let created_at_str: String = row.get(3)?;
+                let updated_at_str: String = row.get(4)?;
+                Ok(MergeSessionRow {
+                    run_id: row.get(0)?,
+                    status: row.get(1)?,
+                    session_json: row.get(2)?,
+                    created_at: created_at_str
+                        .parse::<DateTime<Utc>>()
+                        .unwrap_or_else(|_| Utc::now()),
+                    updated_at: updated_at_str
+                        .parse::<DateTime<Utc>>()
+                        .unwrap_or_else(|_| Utc::now()),
+                })
+            })
+            .optional()
+            .context("Failed to read merge session")?;
+
+        Ok(row)
+    }
+
+    /// Retrieve the most recently updated conflicted merge session.
+    pub fn get_latest_conflicted_merge_session(&self) -> Result<Option<MergeSessionRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT run_id, status, session_json, created_at, updated_at
+                 FROM merge_sessions
+                 WHERE status = 'conflicted'
+                 ORDER BY updated_at DESC, rowid DESC
+                 LIMIT 1",
+            )
+            .context("Failed to prepare get_latest_conflicted_merge_session query")?;
+
+        let row = stmt
+            .query_row([], |row| {
+                let created_at_str: String = row.get(3)?;
+                let updated_at_str: String = row.get(4)?;
+                Ok(MergeSessionRow {
+                    run_id: row.get(0)?,
+                    status: row.get(1)?,
+                    session_json: row.get(2)?,
+                    created_at: created_at_str
+                        .parse::<DateTime<Utc>>()
+                        .unwrap_or_else(|_| Utc::now()),
+                    updated_at: updated_at_str
+                        .parse::<DateTime<Utc>>()
+                        .unwrap_or_else(|_| Utc::now()),
+                })
+            })
+            .optional()
+            .context("Failed to read latest conflicted merge session")?;
+
+        Ok(row)
+    }
+
+    /// List all active (conflicted) merge sessions ordered by most recent first.
+    pub fn list_active_merge_sessions(&self) -> Result<Vec<MergeSessionRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT run_id, status, session_json, created_at, updated_at
+                 FROM merge_sessions
+                 WHERE status = 'conflicted'
+                 ORDER BY updated_at DESC, rowid DESC",
+            )
+            .context("Failed to prepare list_active_merge_sessions query")?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                let created_at_str: String = row.get(3)?;
+                let updated_at_str: String = row.get(4)?;
+                Ok(MergeSessionRow {
+                    run_id: row.get(0)?,
+                    status: row.get(1)?,
+                    session_json: row.get(2)?,
+                    created_at: created_at_str
+                        .parse::<DateTime<Utc>>()
+                        .unwrap_or_else(|_| Utc::now()),
+                    updated_at: updated_at_str
+                        .parse::<DateTime<Utc>>()
+                        .unwrap_or_else(|_| Utc::now()),
+                })
+            })
+            .context("Failed to query active merge sessions")?
+            .collect::<Result<Vec<_>, _>>()
+            .context("Failed to read active merge sessions")?;
+
+        Ok(rows)
     }
 }
 

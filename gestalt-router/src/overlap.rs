@@ -333,14 +333,6 @@ pub enum ConflictKind {
     AddedByThem,
 }
 
-impl PartialEq for ConflictInfo {
-    fn eq(&self, other: &Self) -> bool {
-        self.agent_id == other.agent_id && self.path == other.path
-    }
-}
-
-impl Eq for ConflictInfo {}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OverlapInfo {
     pub agent_a: String,
@@ -704,6 +696,8 @@ pub fn test_mergeability(
             conflicts.push(ConflictInfo {
                 agent_id: String::new(),
                 path: path.to_string_lossy().into_owned(),
+                kind: Some(crate::run::ConflictKind::MergeConflict),
+                ..Default::default()
             });
         }
 
@@ -713,6 +707,8 @@ pub fn test_mergeability(
                 conflicts.push(ConflictInfo {
                     agent_id: String::new(),
                     path: path.to_string_lossy().into_owned(),
+                    kind: Some(crate::run::ConflictKind::MergeConflict),
+                    ..Default::default()
                 });
             }
         }
@@ -817,6 +813,8 @@ pub fn test_mergeability(
             conflicts.push(ConflictInfo {
                 agent_id: String::new(),
                 path: path.to_string_lossy().into_owned(),
+                kind: Some(crate::run::ConflictKind::MergeConflict),
+                ..Default::default()
             });
         }
 
