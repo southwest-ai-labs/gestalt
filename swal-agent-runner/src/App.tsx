@@ -291,11 +291,11 @@ export default function App() {
                   </p>
                   <div className="pt-4 border-t border-slate-800 grid grid-cols-2 gap-4 text-xs">
                     <div>
-                      <span className="text-slate-500 block">Workspace Branch</span>
+                      <span className="text-slate-400 block">Workspace Branch</span>
                       <span className="text-slate-300 font-mono">main-workspace-v4</span>
                     </div>
                     <div>
-                      <span className="text-slate-500 block">Storage Layer</span>
+                      <span className="text-slate-400 block">Storage Layer</span>
                       <span className="text-slate-300 font-mono">IndexedDB + SQLite WS</span>
                     </div>
                   </div>
@@ -306,7 +306,7 @@ export default function App() {
                   <div className="flex-1 overflow-y-auto space-y-2 text-xs font-mono bg-slate-950 p-3 rounded-lg border border-slate-800">
                     {logs.map((log, i) => (
                       <div key={i} className="text-slate-400 border-l border-cyan-500/30 pl-2">
-                        <span className="text-slate-600 mr-2">[{new Date().toLocaleTimeString()}]</span>
+                        <span className="text-slate-400 mr-2">[{new Date().toLocaleTimeString()}]</span>
                         {log}
                       </div>
                     ))}
@@ -339,7 +339,7 @@ export default function App() {
                       <p className="text-xs text-slate-400 leading-relaxed">{feat.description}</p>
 
                       <div className="space-y-1">
-                        <div className="flex justify-between text-[11px] text-slate-500">
+                        <div className="flex justify-between text-[11px] text-slate-400">
                           <span>Overall Progress</span>
                           <span className="font-mono">{feat.progress_pct}%</span>
                         </div>
@@ -349,7 +349,7 @@ export default function App() {
                       </div>
 
                       <div className="text-[11px] space-y-1">
-                        <div className="text-slate-500 font-medium">Core Steps Check:</div>
+                        <div className="text-slate-400 font-medium">Core Steps Check:</div>
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-slate-400 font-mono">
                           {feat.steps.map((step, idx) => (
                             <div key={idx} className="flex items-center space-x-2">
@@ -440,11 +440,11 @@ export default function App() {
                     <div className="space-y-4 text-xs">
                       <div className="grid grid-cols-2 gap-4">
                         <div className="bg-slate-950 p-3 rounded border border-slate-800">
-                          <span className="text-slate-500 block">Run Identifier</span>
+                          <span className="text-slate-400 block">Run Identifier</span>
                           <span className="text-slate-300 font-mono">{runReport.run_id}</span>
                         </div>
                         <div className="bg-slate-950 p-3 rounded border border-slate-800">
-                          <span className="text-slate-500 block">Status / Duration</span>
+                          <span className="text-slate-400 block">Status / Duration</span>
                           <span className={`font-bold font-mono ${runReport.success ? "text-emerald-400" : "text-amber-400"}`}>
                             {runReport.success ? "SUCCESS" : "CONFLICTS DETECTED"} ({Math.round(runReport.duration_ms)}ms)
                           </span>
@@ -452,7 +452,7 @@ export default function App() {
                       </div>
 
                       <div className="space-y-2">
-                        <span className="text-slate-500 font-bold block">Dispatched Agents Outcomes</span>
+                        <span className="text-slate-400 font-bold block">Dispatched Agents Outcomes</span>
                         {runReport.agents.map((ag) => (
                           <div key={ag.agent_id} className="bg-slate-950 p-3 rounded border border-slate-800">
                             <div className="flex justify-between font-mono font-bold text-slate-300">
@@ -460,7 +460,7 @@ export default function App() {
                               <span className="text-cyan-400">{ag.duration_ms.toFixed(0)}ms</span>
                             </div>
                             <p className="text-slate-400 mt-1 font-mono">{ag.output}</p>
-                            <div className="text-slate-500 text-[10px] mt-1">Changed files: {ag.changed_files.join(", ")}</div>
+                            <div className="text-slate-400 text-[10px] mt-1">Changed files: {ag.changed_files.join(", ")}</div>
                           </div>
                         ))}
                       </div>
@@ -478,7 +478,7 @@ export default function App() {
                       )}
                     </div>
                   ) : (
-                    <div className="text-center py-12 text-slate-500">
+                    <div className="text-center py-12 text-slate-400">
                       <Sliders className="w-12 h-12 mx-auto text-slate-700 mb-3" />
                       <p className="text-sm">No run reports loaded yet. Define a task and spawn an agent run to stream results.</p>
                     </div>
