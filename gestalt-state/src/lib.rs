@@ -17,6 +17,7 @@ pub mod virtual_fs;
 pub use memstate::MemState;
 pub use schema::{AgentRecord, AgentState, FileLock, RunRecord, TimelineEvent};
 pub use shadow_store::{
+    BatchOutboxOutcome, BatchOutboxUpdateOutcome, BatchPageEvent, BatchPageWriteOutcome,
     BatchReceiptEntry, BatchReceiptWriteOutcome, OutboxStats, PruneReport, ShadowAggregate,
     ShadowCursor, ShadowOutboxItem, ShadowReceipt, ShadowSource, ShadowStore, XavierDelivery,
     XavierDeliveryStats, SHADOW_CLAIM_LEASE_SECS, SHADOW_DEFAULT_RETENTION_DAYS,
