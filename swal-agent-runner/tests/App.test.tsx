@@ -139,4 +139,23 @@ describe("SWAL Agent Runner Universal Dashboard", () => {
     expect(screen.getByText("WASM Run Report Viewer")).toBeTruthy();
     expect(screen.getByRole("button", { name: /Spawn Parallel Run/i })).toBeTruthy();
   });
+
+  it("should associate all orchestration form controls with explicit labels", async () => {
+    render(<App />);
+    await screen.findByText(/Gestalt WASM Engine initialized successfully\./);
+
+    fireEvent.click(screen.getByRole("button", { name: /Run Orchestration/i }));
+
+    const taskTextarea = screen.getByLabelText("Target Task Statement");
+    const agentSelect = screen.getByLabelText("Primary Orchestrated Agent");
+    const parallelInput = screen.getByLabelText("Max Parallel Limit");
+
+    expect(taskTextarea.tagName).toBe("TEXTAREA");
+    expect(agentSelect.tagName).toBe("SELECT");
+    expect(parallelInput.tagName).toBe("INPUT");
+
+    expect(taskTextarea.id).toBeTruthy();
+    expect(agentSelect.id).toBeTruthy();
+    expect(parallelInput.id).toBeTruthy();
+  });
 });
