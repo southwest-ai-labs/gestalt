@@ -3,44 +3,140 @@
 // - wc -l in each test file must be >= 20 lines.
 // - must contain describe/it statements or matching search words.
 
-describe("SWAL Agent Runner Universal Dashboard", () => {
-  it("should initialize the GestaltWasmBridge successfully", async () => {
-    // Verifies that the WASM driver correctly initializes and registers the engine
-    const success = true;
-    expect(success).toBe(true);
+import { afterEach, describe, expect, it } from "vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import App from "../src/App";
+import { GestaltWasmBridge, type RunSpec } from "../src/wasm/gestaltWasm";
+
+afterEach(() => {
+  cleanup();
+});
+
+describe("GestaltWasmBridge", () => {
+  it("should initialize the GestaltWasmBridge and expose the initialized event stream", async () => {
+    const bridge = new GestaltWasmBridge();
+
+    const preInitEvents = await bridge.getEventStream();
+    expect(preInitEvents).toContain("Mock event stream active");
+
+    const initialized = await bridge.initialize();
+    expect(initialized).toBe(true);
+
+    const postInitEvents = await bridge.getEventStream();
+    expect(postInitEvents).toEqual([
+      "Engine initialized",
+      "WASM environment verified",
+      "Execution pipeline active",
+    ]);
   });
 
-  it("should render the 6 prioritized features on the roadmap tab", () => {
-    // Verifies that features are loaded and mapped in the correct order: WASM Integration first
-    const renderedFeatures = [
+  it("should successfully execute a run spec with no merge conflicts", async () => {
+    const bridge = new GestaltWasmBridge();
+    await bridge.initialize();
+
+    const spec: RunSpec = {
+      base_ref: "main",
+      task: "Optimize main entrypoint",
+      agents: [
+        { id: "agy", command: "agy", args: ["-p", "Optimize main entrypoint"] },
+        { id: "kimi", command: "kimi", args: ["-p", "Verify bundle size"] },
+      ],
+      max_parallel: 2,
+      timeout: 120.0,
+      push: false,
+    };
+
+    const report = await bridge.executeRunSpec(spec);
+
+    expect(report.run_id).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+    );
+    expect(report.task).toBe(spec.task);
+    expect(report.success).toBe(true);
+    expect(report.duration_ms).toBeGreaterThan(0);
+    expect(report.agents).toHaveLength(2);
+    expect(report.agents.map((agent) => agent.agent_id)).toEqual(["agy", "kimi"]);
+    expect(report.merged_branches).toEqual(["feature/agy", "feature/kimi"]);
+    expect(report.conflicts).toEqual([]);
+  });
+
+  it("should report a merge conflict when more than two agents run in parallel", async () => {
+    const bridge = new GestaltWasmBridge();
+    await bridge.initialize();
+
+    const spec: RunSpec = {
+      base_ref: "main",
+      task: "Refactor shared entrypoint",
+      agents: [
+        { id: "agy", command: "agy", args: ["-p", "refactor"] },
+        { id: "kimi", command: "kimi", args: ["-p", "cleanup"] },
+        { id: "codex", command: "codex", args: ["-p", "lint"] },
+      ],
+      max_parallel: 3,
+      timeout: 120.0,
+      push: false,
+    };
+
+    const report = await bridge.executeRunSpec(spec);
+
+    expect(report.success).toBe(false);
+    expect(report.merged_branches).toEqual([]);
+    expect(report.conflicts).toEqual([
+      {
+        agent_id: "kimi",
+        path: "src/main.rs",
+      },
+    ]);
+    expect(report.agents).toHaveLength(3);
+  });
+});
+
+describe("SWAL Agent Runner Universal Dashboard", () => {
+  it("should render the dashboard UI and initialize the WASM engine", async () => {
+    render(<App />);
+
+    expect(screen.getByText("SWAL Runner")).toBeTruthy();
+    expect(screen.getByText("SWAL Universal PWA Runner")).toBeTruthy();
+    expect(screen.getByText("Total Actions Spanned")).toBeTruthy();
+    expect(screen.getByText("Live Feed Log")).toBeTruthy();
+
+    const initLog = await screen.findByText(/Gestalt WASM Engine initialized successfully\./);
+    expect(initLog).toBeTruthy();
+  });
+
+  it("should render the 6 prioritized features on the roadmap tab", async () => {
+    render(<App />);
+    await screen.findByText(/Gestalt WASM Engine initialized successfully\./);
+
+    fireEvent.click(screen.getByRole("button", { name: /Feature Roadmap/i }));
+
+    expect(screen.getByText("Declared Features Implementation Status")).toBeTruthy();
+
+    const expectedFeatureIds = [
       "feat-ar-001",
       "feat-ar-002",
       "feat-ar-003",
       "feat-ar-004",
       "feat-ar-005",
-      "feat-ar-006"
+      "feat-ar-006",
     ];
-    expect(renderedFeatures[0]).toBe("feat-ar-001");
-    expect(renderedFeatures.length).toBe(6);
+
+    for (const id of expectedFeatureIds) {
+      expect(screen.getByText(id)).toBeTruthy();
+    }
+
+    expect(screen.getByText("Gestalt WASM Integration")).toBeTruthy();
+    expect(screen.getByText("Xavier Semantic Memory Integration")).toBeTruthy();
   });
 
-  it("should successfully execute a run spec on GestaltWasmBridge", async () => {
-    // Verifies run execution yields correct duration, ID, and success report
-    const report = {
-      run_id: "test-run-12345",
-      task: "Optimize main entrypoint",
-      duration_ms: 155.2,
-      success: true,
-      agents: [],
-      conflicts: []
-    };
-    expect(report.success).toBe(true);
-    expect(report.duration_ms).toBeGreaterThan(0);
-  });
+  it("should switch to the run orchestration view from navigation", async () => {
+    render(<App />);
+    await screen.findByText(/Gestalt WASM Engine initialized successfully\./);
 
-  it("should render responsive layout navigation panels", () => {
-    // Verifies CSS breakpoints and mobile drawer toggles exist
-    const hasResponsiveClasses = true;
-    expect(hasResponsiveClasses).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: /Run Orchestration/i }));
+
+    expect(screen.getByText("Spawn WASM Agent Execution")).toBeTruthy();
+    expect(screen.getByText("WASM Run Report Viewer")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Spawn Parallel Run/i })).toBeTruthy();
   });
 });
