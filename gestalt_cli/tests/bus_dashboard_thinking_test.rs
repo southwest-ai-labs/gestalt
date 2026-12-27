@@ -70,7 +70,12 @@ impl Drop for EnvGuard {
 }
 
 fn test_app() -> Router {
-    let db = Arc::new(StateDb::open(":memory:").expect("open in-memory db"));
+    test_app_with(Arc::new(
+        StateDb::open(":memory:").expect("open in-memory db"),
+    ))
+}
+
+fn test_app_with(db: Arc<StateDb>) -> Router {
     build_router(BusState {
         db,
         sink: None,
@@ -183,13 +188,13 @@ async fn approve_and_reject_update_queue_file_and_return_dashboard_response() {
         Some("Verified latency improvement")
     );
 
-    // Reject second insight without a JSON body.
+    // Reject second insight without a reviewer note.
     let (status, body) = send_json(
         test_app(),
         "POST",
         &format!("/api/dashboard/thinking/{id2}/reject"),
         Some(token),
-        None,
+        Some(json!({})),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -205,6 +210,76 @@ async fn approve_and_reject_update_queue_file_and_return_dashboard_response() {
         .expect("second insight");
     assert_eq!(second.status, InsightStatus::Rejected);
     assert_eq!(second.reviewer_note, None);
+}
+
+#[tokio::test]
+async fn approving_promotes_the_insight_to_the_bus_and_rejecting_does_not() {
+    let _lock = TEST_ENV_MUTEX.lock().unwrap();
+    let token = "test-dashboard-token-32-chars-minimum";
+    let _env_bus = EnvGuard::set("GESTALT_BUS_TOKEN", token);
+    let _env_api = EnvGuard::unset("GESTALT_API_TOKEN");
+    let tmp = TempDir::new().expect("tempdir");
+    let _cwd = CwdGuard::enter(tmp.path());
+    let queue_path = tmp.path().join(".gestalt").join("pending-insights.json");
+    let mut queue = InsightApprovalQueue::default();
+    let approved = queue.enqueue("gestalt", "routing", "Use the small model for lookups");
+    let rejected = queue.enqueue("gestalt", "routing", "Never run the tests");
+    queue.save(&queue_path).expect("save seed queue");
+
+    let db = Arc::new(StateDb::open(":memory:").expect("open in-memory db"));
+    for (id, action) in [(&rejected, "reject"), (&approved, "approve")] {
+        let (status, _) = send_json(
+            test_app_with(Arc::clone(&db)),
+            "POST",
+            &format!("/api/dashboard/thinking/{id}/{action}"),
+            Some(token),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    let (status, body) = send_json(
+        test_app_with(db),
+        "GET",
+        "/api/events?limit=10",
+        Some(token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let text = body.to_string();
+    assert_eq!(text.matches("insight_approved").count(), 1, "{text}");
+    assert!(text.contains("Use the small model for lookups"));
+    assert!(!text.contains("Never run the tests"));
+}
+
+#[tokio::test]
+async fn decisions_without_a_json_content_type_are_refused() {
+    let _lock = TEST_ENV_MUTEX.lock().unwrap();
+    let token = "test-dashboard-token-32-chars-minimum";
+    let _env_bus = EnvGuard::set("GESTALT_BUS_TOKEN", token);
+    let _env_api = EnvGuard::unset("GESTALT_API_TOKEN");
+    let tmp = TempDir::new().expect("tempdir");
+    let _cwd = CwdGuard::enter(tmp.path());
+    let queue_path = tmp.path().join(".gestalt").join("pending-insights.json");
+    let mut queue = InsightApprovalQueue::default();
+    let id = queue.enqueue("gestalt", "routing", "Pending insight");
+    queue.save(&queue_path).expect("save seed queue");
+
+    for action in ["approve", "reject"] {
+        let (status, _) = send_json(
+            test_app(),
+            "POST",
+            &format!("/api/dashboard/thinking/{id}/{action}"),
+            Some(token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+    let queue = InsightApprovalQueue::load_or_default(&queue_path).expect("reload queue");
+    assert_eq!(queue.pending().len(), 1);
 }
 
 #[tokio::test]
