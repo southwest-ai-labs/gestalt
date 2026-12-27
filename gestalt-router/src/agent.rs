@@ -643,4 +643,56 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn test_subprocess_runner_forwards_allowlisted_env_and_strips_host_secrets() {
+        #[cfg(unix)]
+        {
+            use std::collections::HashMap;
+
+            let temp_dir = TestTempDir::new();
+            let runner = SubprocessRunner::new(Duration::from_secs(5));
+
+            // Set an unrelated secret in the host environment; SubprocessRunner::run
+            // must strip it via env_clear() while forwarding spec.env entries.
+            let leaked_var = "GESTALT_TEST_UNRELATED_HOST_SECRET";
+            std::env::set_var(leaked_var, "must-not-reach-child");
+
+            let mut env = HashMap::new();
+            env.insert(
+                "ANTHROPIC_API_KEY".to_string(),
+                "sk-ant-forwarded".to_string(),
+            );
+
+            let spec = AgentSpec {
+                id: "env-check-agent".to_string(),
+                command: "sh".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    format!("printf 'KEY=%s|SECRET=%s' \"$ANTHROPIC_API_KEY\" \"${leaked_var}\""),
+                ],
+                allowed_paths: None,
+                env: Some(env),
+                capabilities: Vec::new(),
+            };
+
+            let result = runner
+                .run(&spec, temp_dir.path(), "env check", Duration::from_secs(5))
+                .await
+                .unwrap();
+
+            std::env::remove_var(leaked_var);
+
+            assert_eq!(result.state, AgentState::Success);
+            let output = result.output.unwrap_or_default();
+            assert!(
+                output.contains("KEY=sk-ant-forwarded|SECRET="),
+                "expected forwarded key and empty unrelated secret, got: {output}"
+            );
+            assert!(
+                !output.contains("must-not-reach-child"),
+                "unrelated host secret leaked to child process: {output}"
+            );
+        }
+    }
 }

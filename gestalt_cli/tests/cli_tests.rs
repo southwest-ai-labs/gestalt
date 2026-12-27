@@ -463,3 +463,78 @@ async fn test_sigterm_graceful_shutdown() {
         stderr
     );
 }
+
+#[test]
+fn test_agent_list_reports_builtin_presets_without_leaking_api_keys() {
+    let bin_path = env!("CARGO_BIN_EXE_gestalt_cli");
+    let secret = "sk-ant-do-not-print-this-secret-value";
+
+    let output = Command::new(bin_path)
+        .args(["agent", "list"])
+        .env("ANTHROPIC_API_KEY", secret)
+        .output()
+        .expect("Failed to execute gestalt_cli agent list");
+
+    assert!(
+        output.status.success(),
+        "agent list failed; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for preset in ["claude", "codex", "gemini", "opencode"] {
+        assert!(
+            stdout.contains(preset),
+            "expected preset '{preset}' in agent list output:\n{stdout}"
+        );
+    }
+    assert!(
+        stdout.contains("api key: set (ANTHROPIC_API_KEY)"),
+        "expected ANTHROPIC_API_KEY readiness in output:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains(secret),
+        "secret value leaked into agent list stdout!"
+    );
+
+    let json_output = Command::new(bin_path)
+        .args(["agent", "list", "--json"])
+        .env("ANTHROPIC_API_KEY", secret)
+        .output()
+        .expect("Failed to execute gestalt_cli agent list --json");
+
+    assert!(json_output.status.success());
+    let json_stdout = String::from_utf8_lossy(&json_output.stdout);
+    assert!(
+        !json_stdout.contains(secret),
+        "secret value leaked into agent list --json stdout!"
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_str(&json_stdout).expect("agent list --json must emit valid JSON");
+    assert_eq!(parsed.as_array().map(Vec::len), Some(4));
+}
+
+#[test]
+fn test_run_rejects_unmatched_quote_in_agents_flag() {
+    let bin_path = env!("CARGO_BIN_EXE_gestalt_cli");
+    let output = Command::new(bin_path)
+        .args([
+            "run",
+            "--task",
+            "test task",
+            "--agents",
+            r#"my-agent --prompt "unclosed quote"#,
+        ])
+        .output()
+        .expect("Failed to execute gestalt_cli run");
+
+    assert!(
+        !output.status.success(),
+        "expected non-zero exit for unmatched quote in --agents"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("unclosed quote"),
+        "expected clear unmatched-quote error on stderr, got:\n{stderr}"
+    );
+}

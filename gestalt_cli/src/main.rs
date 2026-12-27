@@ -611,6 +611,12 @@ enum Commands {
 // Commands::AgentExec or AgentAction represents the CLI structure for thin agent orchestration.
 #[derive(Subcommand, Debug, Clone)]
 pub enum AgentAction {
+    /// List built-in coding agent presets with binary and API key readiness checks
+    List {
+        /// Emit preset availability report as pretty-printed JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Execute an external agent with context search and bus event trace
     Exec {
         /// Command to execute
@@ -1588,27 +1594,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let timeout_dur = std::time::Duration::from_secs(timeout);
             let runner = SubprocessRunner::new(timeout_dur);
 
-            // 4. Build AgentSpecs from the CLI agent commands
-            let agent_specs: Vec<AgentSpec> = agents
-                .iter()
-                .enumerate()
-                .map(|(idx, cmd)| {
-                    let parts: Vec<&str> = cmd.split_whitespace().collect();
-                    let command = parts
-                        .first()
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| cmd.clone());
-                    let args: Vec<String> = parts[1..].iter().map(|s| s.to_string()).collect();
-                    AgentSpec {
-                        id: format!("agent-{}", idx),
-                        command,
-                        args,
-                        allowed_paths: None,
-                        env: None,
-                        capabilities: Vec::new(),
-                    }
-                })
-                .collect();
+            // 4. Build AgentSpecs by resolving registry overrides, built-in presets, or shlex commands
+            let registry_path =
+                gestalt_core::application::agent::registry::AgentRegistry::resolve_path(
+                    "agent-registry.toml",
+                );
+            let registry =
+                gestalt_core::application::agent::registry::AgentRegistry::load(&registry_path)
+                    .ok();
+
+            let mut agent_specs: Vec<AgentSpec> = Vec::with_capacity(agents.len());
+            for (idx, cmd) in agents.iter().enumerate() {
+                let resolved =
+                    match gestalt_core::application::agent::presets::resolve_agent_command(
+                        cmd,
+                        &task,
+                        registry.as_ref(),
+                    ) {
+                        Ok(resolved) => resolved,
+                        Err(e) => {
+                            eprintln!("❌ Invalid --agents specification: {}", e);
+                            std::process::exit(1);
+                        },
+                    };
+
+                agent_specs.push(AgentSpec {
+                    id: format!("agent-{}", idx),
+                    command: resolved.command,
+                    args: resolved.args,
+                    allowed_paths: None,
+                    env: resolved.env,
+                    capabilities: resolved.capabilities,
+                });
+            }
 
             // Save agent count before moving into RunSpec
             let agent_count = agent_specs.len();
@@ -2765,6 +2783,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
 
         Commands::Agent { action } => match action {
+            AgentAction::List { json } => {
+                let registry_path =
+                    gestalt_core::application::agent::registry::AgentRegistry::resolve_path(
+                        "agent-registry.toml",
+                    );
+                let registry =
+                    gestalt_core::application::agent::registry::AgentRegistry::load(&registry_path)
+                        .ok();
+                let statuses =
+                    gestalt_core::application::agent::presets::probe_presets(registry.as_ref());
+
+                if json {
+                    match serde_json::to_string_pretty(&statuses) {
+                        Ok(out) => println!("{}", out),
+                        Err(e) => {
+                            eprintln!("❌ Failed to serialize preset availability: {}", e);
+                            std::process::exit(1);
+                        },
+                    }
+                } else {
+                    println!(
+                        "{}",
+                        gestalt_core::application::agent::presets::format_preset_availability(
+                            &statuses
+                        )
+                    );
+                }
+            },
             AgentAction::Exec {
                 agent,
                 task,
