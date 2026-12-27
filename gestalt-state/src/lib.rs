@@ -17,9 +17,10 @@ pub mod virtual_fs;
 pub use memstate::MemState;
 pub use schema::{AgentRecord, AgentState, FileLock, RunRecord, TimelineEvent};
 pub use shadow_store::{
-    OutboxStats, PruneReport, ShadowAggregate, ShadowCursor, ShadowOutboxItem, ShadowReceipt,
-    ShadowSource, ShadowStore, XavierDelivery, XavierDeliveryStats, SHADOW_CLAIM_LEASE_SECS,
-    SHADOW_DEFAULT_RETENTION_DAYS, SHADOW_MAX_PAYLOAD_BYTES,
+    BatchReceiptEntry, BatchReceiptWriteOutcome, OutboxStats, PruneReport, ShadowAggregate,
+    ShadowCursor, ShadowOutboxItem, ShadowReceipt, ShadowSource, ShadowStore, XavierDelivery,
+    XavierDeliveryStats, SHADOW_CLAIM_LEASE_SECS, SHADOW_DEFAULT_RETENTION_DAYS,
+    SHADOW_MAX_PAYLOAD_BYTES,
 };
 #[allow(deprecated)]
 #[deprecated(note = "Use TransactionalStateDb instead")]
