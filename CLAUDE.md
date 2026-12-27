@@ -69,6 +69,9 @@ dashmap, reqwest (rustls), anyhow/thiserror, tracing, mcp-protocol-sdk.
 
 ## CI
 
-`.github/workflows/ci.yml` (per-crate jobs + workspace, doctests, WASM,
-binary, security audit) and `.github/workflows/rust-ci.yml` (fmt, clippy,
-workspace tests, security audit, skill lint) run on push/PR to `main`.
+`.github/workflows/ci.yml` runs path-filtered jobs (`fmt`, `clippy`, workspace
+tests, doc-tests, `gestalt_swarm` tests, WASM, release binary, security audit,
+skill lint, workflow lint) gated by `ci-gate` on PRs and unconditionally on
+push to `main`. `.github/workflows/benchmarks.yml` and
+`.github/workflows/swal-agent-runner-ci.yml` are path-filtered to their
+respective scopes.

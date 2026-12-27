@@ -3,6 +3,9 @@ name: SWAL Agent Runner CI
 on:
   push:
     branches: [ main ]
+    paths:
+      - 'swal-agent-runner/**'
+      - '.github/workflows/swal-agent-runner-ci.yml'
   pull_request:
     branches: [ main ]
 
@@ -16,12 +19,27 @@ permissions:
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
 
     steps:
+      - name: Detect changed paths
+        if: github.event_name == 'pull_request'
+        id: filter
+        uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
+        with:
+          filters: |
+            runner:
+              - 'swal-agent-runner/**'
+              - '.github/workflows/swal-agent-runner-ci.yml'
+
       - name: Checkout Repository
+        if: github.event_name == 'push' || steps.filter.outputs.runner == 'true'
         uses: actions/checkout@v4
 
       - name: Set up Node.js
+        if: github.event_name == 'push' || steps.filter.outputs.runner == 'true'
         uses: actions/setup-node@v7
         with:
           node-version: 22
@@ -29,26 +47,31 @@ jobs:
           cache-dependency-path: swal-agent-runner/package-lock.json
 
       - name: Install Dependencies
+        if: github.event_name == 'push' || steps.filter.outputs.runner == 'true'
         run: |
           cd swal-agent-runner
           npm ci
 
       - name: Security Audit
+        if: github.event_name == 'push' || steps.filter.outputs.runner == 'true'
         run: |
           cd swal-agent-runner
           npm audit --audit-level=high
 
       - name: Run Linter (TypeScript compilation check)
+        if: github.event_name == 'push' || steps.filter.outputs.runner == 'true'
         run: |
           cd swal-agent-runner
           npm run lint
 
       - name: Run Test Suite
+        if: github.event_name == 'push' || steps.filter.outputs.runner == 'true'
         run: |
           cd swal-agent-runner
           npm test
 
       - name: Build Production Bundle
+        if: github.event_name == 'push' || steps.filter.outputs.runner == 'true'
         run: |
           cd swal-agent-runner
           npm run build
