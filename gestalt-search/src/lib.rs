@@ -6,6 +6,7 @@
 use async_trait::async_trait;
 use gestalt_core::ports::outbound::search::{LocalSearchEngine, SearchResult};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tantivy::collector::TopDocs;
 use tantivy::query::QueryParser;
@@ -47,7 +48,8 @@ pub enum TantivySearchError {
 /// The index directory is configurable and persists across restarts.
 pub struct TantivySearchEngine {
     index: Index,
-    writer: Arc<Mutex<IndexWriter>>,
+    writer: Arc<Mutex<Option<IndexWriter>>>,
+    writer_initialized: AtomicBool,
     reader: IndexReader,
     schema: Arc<Schema>,
     /// Field handles for fast access.
@@ -108,12 +110,7 @@ impl TantivySearchEngine {
             .build();
         index.tokenizers().register("default", tokenizer);
 
-        // Create writer with configurable memory (50 MB by default)
-        let writer = index
-            .writer(50_000_000)
-            .map_err(TantivySearchError::Tantivy)?;
-
-        // Create reader with auto-reload
+        // Create reader with auto-reload; defer IndexWriter creation until first write
         let reader = index
             .reader_builder()
             .reload_policy(ReloadPolicy::OnCommitWithDelay)
@@ -121,12 +118,36 @@ impl TantivySearchEngine {
 
         Ok(Self {
             index,
-            writer: Arc::new(Mutex::new(writer)),
+            writer: Arc::new(Mutex::new(None)),
+            writer_initialized: AtomicBool::new(false),
             reader,
             schema: Arc::new(schema),
             fields,
             index_dir_path,
         })
+    }
+
+    /// Returns `true` if the lazy [`IndexWriter`] has been initialized for this engine.
+    pub fn has_writer(&self) -> bool {
+        self.writer_initialized.load(Ordering::Acquire)
+    }
+
+    /// Lazily initialize the [`IndexWriter`] on first write while holding the writer mutex.
+    fn ensure_writer<'a>(
+        &self,
+        guard: &'a mut Option<IndexWriter>,
+    ) -> anyhow::Result<&'a mut IndexWriter> {
+        if guard.is_none() {
+            let writer = self
+                .index
+                .writer(50_000_000)
+                .map_err(TantivySearchError::Tantivy)?;
+            *guard = Some(writer);
+            self.writer_initialized.store(true, Ordering::Release);
+        }
+        Ok(guard
+            .as_mut()
+            .expect("writer must be initialized after ensure_writer"))
     }
 
     /// Rebuild the index from scratch. All existing documents are removed.
@@ -153,7 +174,8 @@ impl LocalSearchEngine for TantivySearchEngine {
         content: &str,
         kind: &str,
     ) -> anyhow::Result<()> {
-        let mut writer = self.writer.lock().await;
+        let mut guard = self.writer.lock().await;
+        let writer = self.ensure_writer(&mut guard)?;
 
         // Add document
         writer.add_document(doc!(
@@ -248,7 +270,8 @@ impl LocalSearchEngine for TantivySearchEngine {
     }
 
     async fn delete_document(&self, doc_id: &str) -> anyhow::Result<()> {
-        let mut writer = self.writer.lock().await;
+        let mut guard = self.writer.lock().await;
+        let writer = self.ensure_writer(&mut guard)?;
 
         // Delete by id field term
         let term = tantivy::Term::from_field_text(self.fields.id, doc_id);
@@ -261,7 +284,8 @@ impl LocalSearchEngine for TantivySearchEngine {
     }
 
     async fn clear(&self) -> anyhow::Result<()> {
-        let mut writer = self.writer.lock().await;
+        let mut guard = self.writer.lock().await;
+        let writer = self.ensure_writer(&mut guard)?;
 
         // Delete all documents by deleting a non-existent term range
         // (Tantivy doesn't have "delete all", so we recreate)
@@ -431,5 +455,41 @@ mod tests {
         let post_delete_search = engine.search("search engines", 10).await.unwrap();
         assert_eq!(post_delete_search.len(), 1);
         assert_eq!(post_delete_search[0].id, "doc_2");
+    }
+
+    #[tokio::test]
+    async fn test_lazy_writer_skips_allocation_on_reads_and_allows_concurrent_readers() {
+        let dir = tempdir().unwrap();
+        let index_path = dir.path().join("lazy_writer");
+
+        let engine1 = TantivySearchEngine::new(&index_path, 1).unwrap();
+        assert!(
+            !engine1.has_writer(),
+            "new() must not eagerly initialize IndexWriter"
+        );
+
+        // Read-only calls should not initialize the writer
+        assert_eq!(engine1.doc_count().await.unwrap(), 0);
+        assert!(engine1.search("anything", 10).await.unwrap().is_empty());
+        assert!(
+            !engine1.has_writer(),
+            "read-only calls must not initialize IndexWriter"
+        );
+
+        // A second engine can open the same directory while reads are active
+        let engine2 = TantivySearchEngine::new(&index_path, 1).unwrap();
+        assert!(!engine2.has_writer());
+        assert_eq!(engine2.doc_count().await.unwrap(), 0);
+
+        // First write on engine1 initializes its writer once and reloads reader
+        engine1
+            .index_document("doc_1", "a.md", "lazy writer verification", "test")
+            .await
+            .unwrap();
+        assert!(engine1.has_writer());
+        assert_eq!(engine1.doc_count().await.unwrap(), 1);
+        let hits = engine1.search("lazy writer", 10).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "doc_1");
     }
 }

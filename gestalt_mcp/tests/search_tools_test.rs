@@ -369,3 +369,419 @@ async fn test_search_code_workspace_confinement_and_extension_validation() {
         );
     }
 }
+
+#[tokio::test]
+async fn test_concurrent_bm25_search_and_search_stats_no_lock_errors_or_writer_alloc() {
+    use gestalt_core::ports::outbound::search::LocalSearchEngine;
+    use gestalt_mcp::tools::SearchEngineRegistry;
+    use gestalt_search::TantivySearchEngine;
+    use std::sync::Arc;
+
+    let _guard = ENV_LOCK.lock().unwrap();
+    let dir = tempdir().expect("failed to create temp dir");
+    let index_dir = dir.path().join("concurrent_index");
+    let _ws_env = EnvRestoreGuard::set("GESTALT_WORKSPACE_ROOT", dir.path().to_str().unwrap());
+
+    // Seed one document on disk and drop the seeding engine so the server starts cold.
+    {
+        let seeder = TantivySearchEngine::new(&index_dir, 1).expect("seed engine should open");
+        seeder
+            .index_document(
+                "seed_1",
+                "src/search.rs",
+                "Tantivy concurrent reader benchmark document",
+                "code",
+            )
+            .await
+            .expect("seed index_document should succeed");
+    }
+
+    let registry = Arc::new(SearchEngineRegistry::default());
+    let server = Arc::new(McpServer::new(
+        "test-concurrent-search".into(),
+        "1.0.0".into(),
+    ));
+    tools::register_standard_tools_with_search_registry(&server, Arc::clone(&registry))
+        .await
+        .expect("standard tools should register");
+
+    let index_path = index_dir.to_string_lossy().to_string();
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for i in 0..20 {
+        let srv = Arc::clone(&server);
+        let path = index_path.clone();
+        join_set.spawn(async move {
+            if i % 2 == 0 {
+                let args = Some(
+                    [
+                        ("index_path".to_string(), json!(path)),
+                        ("query".to_string(), json!("Tantivy concurrent")),
+                        ("limit".to_string(), json!(5)),
+                    ]
+                    .into_iter()
+                    .collect(),
+                );
+                let res = srv
+                    .call_tool("bm25_search", args)
+                    .await
+                    .expect("bm25_search call should not fail");
+                assert!(
+                    !res.is_error.unwrap_or(false),
+                    "bm25_search returned error: {:?}",
+                    res.content
+                );
+                if let ContentBlock::Text { text, .. } = &res.content[0] {
+                    let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
+                    assert_eq!(parsed.as_array().unwrap().len(), 1);
+                } else {
+                    panic!("Expected text block");
+                }
+            } else {
+                let args = Some(
+                    [("index_path".to_string(), json!(path))]
+                        .into_iter()
+                        .collect(),
+                );
+                let res = srv
+                    .call_tool("search_stats", args)
+                    .await
+                    .expect("search_stats call should not fail");
+                assert!(
+                    !res.is_error.unwrap_or(false),
+                    "search_stats returned error: {:?}",
+                    res.content
+                );
+                if let ContentBlock::Text { text, .. } = &res.content[0] {
+                    let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
+                    assert_eq!(
+                        parsed.get("document_count").and_then(|v| v.as_u64()),
+                        Some(1)
+                    );
+                } else {
+                    panic!("Expected text block");
+                }
+            }
+        });
+    }
+
+    while let Some(outcome) = join_set.join_next().await {
+        outcome.expect("concurrent search task panicked");
+    }
+
+    assert_eq!(
+        registry.len(),
+        1,
+        "all concurrent reads should share one cached engine"
+    );
+    let cached = registry
+        .get_cached(&index_dir)
+        .expect("engine should be cached");
+    assert!(
+        !cached.has_writer(),
+        "read-only concurrent bm25_search and search_stats must allocate zero IndexWriters"
+    );
+}
+
+#[tokio::test]
+async fn test_search_engine_lifecycle_reuses_cache_and_allows_second_readonly_engine() {
+    use gestalt_core::ports::outbound::search::LocalSearchEngine;
+    use gestalt_mcp::tools::SearchEngineRegistry;
+    use gestalt_search::TantivySearchEngine;
+    use std::sync::Arc;
+
+    let _guard = ENV_LOCK.lock().unwrap();
+    let dir = tempdir().expect("failed to create temp dir");
+    let index_dir = dir.path().join("lifecycle_index");
+    let _ws_env = EnvRestoreGuard::set("GESTALT_WORKSPACE_ROOT", dir.path().to_str().unwrap());
+
+    let registry = Arc::new(SearchEngineRegistry::default());
+    let server = McpServer::new("test-lifecycle-search".into(), "1.0.0".into());
+    tools::register_standard_tools_with_search_registry(&server, Arc::clone(&registry))
+        .await
+        .expect("standard tools should register");
+
+    let index_path = index_dir.to_string_lossy().to_string();
+    let stats_args = Some(
+        [("index_path".to_string(), json!(index_path))]
+            .into_iter()
+            .collect(),
+    );
+
+    // First read call opens and caches the engine without allocating a writer.
+    let res1 = server
+        .call_tool("search_stats", stats_args.clone())
+        .await
+        .expect("search_stats should succeed");
+    assert!(!res1.is_error.unwrap_or(false));
+    let engine_first = registry
+        .get_cached(&index_dir)
+        .expect("engine should be cached after first call");
+    assert!(!engine_first.has_writer());
+
+    // Subsequent calls (including relative path alias) reuse the exact same Arc.
+    let relative_args = Some(
+        [
+            ("index_path".to_string(), json!("lifecycle_index")),
+            ("query".to_string(), json!("anything")),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let res2 = server
+        .call_tool("bm25_search", relative_args)
+        .await
+        .expect("bm25_search should succeed");
+    assert!(!res2.is_error.unwrap_or(false));
+
+    let engine_second = registry
+        .get_cached(&index_dir)
+        .expect("engine should still be cached");
+    assert!(
+        Arc::ptr_eq(&engine_first, &engine_second),
+        "repeated calls on the same index_path must reuse one cached engine"
+    );
+    assert_eq!(registry.len(), 1);
+
+    // While reads are active on the cached engine, a second read-only engine can open the same directory.
+    let external_readonly =
+        TantivySearchEngine::new(&index_dir, 1).expect("second read-only engine should open");
+    assert!(!external_readonly.has_writer());
+    let (ext_count, cached_res) = tokio::join!(
+        external_readonly.doc_count(),
+        server.call_tool("search_stats", stats_args.clone())
+    );
+    assert_eq!(ext_count.expect("external doc_count should succeed"), 0);
+    assert!(!cached_res
+        .expect("cached search_stats should succeed")
+        .is_error
+        .unwrap_or(false));
+    assert!(!engine_first.has_writer());
+    drop(external_readonly);
+
+    // First write lazily initializes the writer and makes the document immediately visible.
+    let index_args = Some(
+        [
+            ("index_path".to_string(), json!(index_path)),
+            ("doc_id".to_string(), json!("doc_life")),
+            ("doc_path".to_string(), json!("notes.md")),
+            (
+                "content".to_string(),
+                json!("Lifecycle immediate visibility test"),
+            ),
+            ("kind".to_string(), json!("note")),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let idx_res = server
+        .call_tool("search_index", index_args)
+        .await
+        .expect("search_index should succeed");
+    assert!(!idx_res.is_error.unwrap_or(false));
+    assert!(engine_first.has_writer());
+
+    let stats_after = server
+        .call_tool("search_stats", stats_args)
+        .await
+        .expect("search_stats should succeed");
+    if let ContentBlock::Text { text, .. } = &stats_after.content[0] {
+        let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            parsed.get("document_count").and_then(|v| v.as_u64()),
+            Some(1)
+        );
+    } else {
+        panic!("Expected text block");
+    }
+}
+
+#[tokio::test]
+async fn test_benchmark_100_repeated_search_calls_cached_vs_uncached() {
+    use gestalt_core::ports::outbound::search::LocalSearchEngine;
+    use gestalt_search::TantivySearchEngine;
+    use std::time::Instant;
+
+    fn percentile_us(samples: &mut [u128], pct: usize) -> u128 {
+        samples.sort_unstable();
+        let idx = ((samples.len() - 1) * pct) / 100;
+        samples[idx]
+    }
+
+    const ITERATIONS: usize = 100;
+
+    let _guard = ENV_LOCK.lock().unwrap();
+    let dir = tempdir().expect("failed to create temp dir");
+    let _ws_env = EnvRestoreGuard::set("GESTALT_WORKSPACE_ROOT", dir.path().to_str().unwrap());
+
+    let read_index_dir = dir.path().join("bench_reads");
+    let write_uncached_dir = dir.path().join("bench_write_uncached");
+    let write_cached_dir = dir.path().join("bench_write_cached");
+
+    // Seed read index with 10 documents.
+    {
+        let seeder = TantivySearchEngine::new(&read_index_dir, 1).unwrap();
+        for i in 0..10 {
+            seeder
+                .index_document(
+                    &format!("doc_{}", i),
+                    &format!("src/file_{}.rs", i),
+                    &format!("Rust Tantivy BM25 benchmark document number {}", i),
+                    "code",
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    let server = test_server().await;
+    let read_path_str = read_index_dir.to_string_lossy().to_string();
+    let write_cached_path_str = write_cached_dir.to_string_lossy().to_string();
+
+    // --- 1. bm25_search: uncached (per-call reopen) vs cached (MCP registry) ---
+    let mut uncached_search_us = Vec::with_capacity(ITERATIONS);
+    for _ in 0..ITERATIONS {
+        let start = Instant::now();
+        let engine = TantivySearchEngine::new(&read_index_dir, 1).unwrap();
+        let hits = engine.search("Tantivy benchmark", 5).await.unwrap();
+        assert!(!hits.is_empty());
+        uncached_search_us.push(start.elapsed().as_micros());
+    }
+
+    let search_args = Some(
+        [
+            ("index_path".to_string(), json!(read_path_str)),
+            ("query".to_string(), json!("Tantivy benchmark")),
+            ("limit".to_string(), json!(5)),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    // Warm the cache with 1 call before measuring steady-state repeated calls
+    let _ = server
+        .call_tool("bm25_search", search_args.clone())
+        .await
+        .unwrap();
+    let mut cached_search_us = Vec::with_capacity(ITERATIONS);
+    for _ in 0..ITERATIONS {
+        let start = Instant::now();
+        let res = server
+            .call_tool("bm25_search", search_args.clone())
+            .await
+            .unwrap();
+        assert!(!res.is_error.unwrap_or(false));
+        cached_search_us.push(start.elapsed().as_micros());
+    }
+
+    // --- 2. search_stats: uncached (per-call reopen) vs cached (MCP registry) ---
+    let mut uncached_stats_us = Vec::with_capacity(ITERATIONS);
+    for _ in 0..ITERATIONS {
+        let start = Instant::now();
+        let engine = TantivySearchEngine::new(&read_index_dir, 1).unwrap();
+        let count = engine.doc_count().await.unwrap();
+        assert_eq!(count, 10);
+        uncached_stats_us.push(start.elapsed().as_micros());
+    }
+
+    let stats_args = Some(
+        [("index_path".to_string(), json!(read_path_str))]
+            .into_iter()
+            .collect(),
+    );
+    let mut cached_stats_us = Vec::with_capacity(ITERATIONS);
+    for _ in 0..ITERATIONS {
+        let start = Instant::now();
+        let res = server
+            .call_tool("search_stats", stats_args.clone())
+            .await
+            .unwrap();
+        assert!(!res.is_error.unwrap_or(false));
+        cached_stats_us.push(start.elapsed().as_micros());
+    }
+
+    // --- 3. search_index: uncached (per-call reopen + writer alloc) vs cached ---
+    let mut uncached_index_us = Vec::with_capacity(ITERATIONS);
+    for i in 0..ITERATIONS {
+        let start = Instant::now();
+        let engine = TantivySearchEngine::new(&write_uncached_dir, 1).unwrap();
+        engine
+            .index_document(
+                &format!("u_{}", i),
+                "bench.rs",
+                "benchmark uncached write payload",
+                "code",
+            )
+            .await
+            .unwrap();
+        uncached_index_us.push(start.elapsed().as_micros());
+    }
+
+    let mut cached_index_us = Vec::with_capacity(ITERATIONS);
+    for i in 0..ITERATIONS {
+        let args = Some(
+            [
+                ("index_path".to_string(), json!(write_cached_path_str)),
+                ("doc_id".to_string(), json!(format!("c_{}", i))),
+                ("doc_path".to_string(), json!("bench.rs")),
+                (
+                    "content".to_string(),
+                    json!("benchmark cached write payload"),
+                ),
+                ("kind".to_string(), json!("code")),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let start = Instant::now();
+        let res = server.call_tool("search_index", args).await.unwrap();
+        assert!(!res.is_error.unwrap_or(false));
+        cached_index_us.push(start.elapsed().as_micros());
+    }
+
+    let u_search_p50 = percentile_us(&mut uncached_search_us, 50);
+    let u_search_p95 = percentile_us(&mut uncached_search_us, 95);
+    let c_search_p50 = percentile_us(&mut cached_search_us, 50);
+    let c_search_p95 = percentile_us(&mut cached_search_us, 95);
+
+    let u_stats_p50 = percentile_us(&mut uncached_stats_us, 50);
+    let u_stats_p95 = percentile_us(&mut uncached_stats_us, 95);
+    let c_stats_p50 = percentile_us(&mut cached_stats_us, 50);
+    let c_stats_p95 = percentile_us(&mut cached_stats_us, 95);
+
+    let u_index_p50 = percentile_us(&mut uncached_index_us, 50);
+    let u_index_p95 = percentile_us(&mut uncached_index_us, 95);
+    let c_index_p50 = percentile_us(&mut cached_index_us, 50);
+    let c_index_p95 = percentile_us(&mut cached_index_us, 95);
+
+    eprintln!(
+        "Benchmark (100 iterations):\n\
+         - bm25_search:  uncached p50={}us p95={}us | cached p50={}us p95={}us\n\
+         - search_stats: uncached p50={}us p95={}us | cached p50={}us p95={}us\n\
+         - search_index: uncached p50={}us p95={}us | cached p50={}us p95={}us",
+        u_search_p50,
+        u_search_p95,
+        c_search_p50,
+        c_search_p95,
+        u_stats_p50,
+        u_stats_p95,
+        c_stats_p50,
+        c_stats_p95,
+        u_index_p50,
+        u_index_p95,
+        c_index_p50,
+        c_index_p95,
+    );
+
+    assert!(
+        c_search_p50 < u_search_p50,
+        "expected cached bm25_search median ({c_search_p50}us) < uncached ({u_search_p50}us)"
+    );
+    assert!(
+        c_stats_p50 < u_stats_p50,
+        "expected cached search_stats median ({c_stats_p50}us) < uncached ({u_stats_p50}us)"
+    );
+    assert!(
+        c_index_p50 < u_index_p50,
+        "expected cached search_index median ({c_index_p50}us) < uncached ({u_index_p50}us)"
+    );
+}

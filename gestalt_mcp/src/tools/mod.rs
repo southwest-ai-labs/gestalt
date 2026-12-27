@@ -10,9 +10,11 @@ use mcp_protocol_sdk::server::McpServer;
 use mcp_protocol_sdk::McpResult;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod agent_status;
@@ -712,8 +714,256 @@ impl ToolHandler for TaskStatusHandler {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Shared Tantivy search engine registry (bounded LRU cache per canonical path)
+// ---------------------------------------------------------------------------
+
+/// Default maximum number of cached [`gestalt_search::TantivySearchEngine`] instances.
+pub const DEFAULT_MAX_CACHED_SEARCH_ENGINES: usize = 32;
+
+struct CachedSearchEngine {
+    engine: Arc<gestalt_search::TantivySearchEngine>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct SearchEngineRegistryState {
+    entries: HashMap<PathBuf, CachedSearchEngine>,
+    access_counter: u64,
+    opening: HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>,
+}
+
+/// Bounded per-path registry that caches [`gestalt_search::TantivySearchEngine`]
+/// instances by canonical index path and evicts idle LRU entries when full.
+///
+/// The internal registry map lock is never held while opening an index on disk
+/// or while executing search/index operations.
+pub struct SearchEngineRegistry {
+    max_entries: usize,
+    state: Mutex<SearchEngineRegistryState>,
+}
+
+impl Default for SearchEngineRegistry {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_CACHED_SEARCH_ENGINES)
+    }
+}
+
+impl SearchEngineRegistry {
+    /// Create a new registry with a bounded capacity (minimum 1).
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            state: Mutex::new(SearchEngineRegistryState::default()),
+        }
+    }
+
+    /// Return the configured maximum number of cached engines.
+    pub fn capacity(&self) -> usize {
+        self.max_entries
+    }
+
+    /// Return the current number of cached engines.
+    pub fn len(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .len()
+    }
+
+    /// Return `true` if no engines are currently cached.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Return a cached engine for `path` without opening one on disk.
+    pub fn get_cached(&self, path: &Path) -> Option<Arc<gestalt_search::TantivySearchEngine>> {
+        let key = normalize_index_path(path);
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.entries.get(&key).map(|e| Arc::clone(&e.engine))
+    }
+
+    /// Release (evict) the cached engine for `path`, if present.
+    pub fn release(&self, path: &Path) -> bool {
+        let key = normalize_index_path(path);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.entries.remove(&key).is_some()
+    }
+
+    /// Evict all cached engines from the registry.
+    pub fn clear(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.entries.clear();
+    }
+
+    /// Return the cached engine for `path`, or open and cache it on demand.
+    pub async fn get_or_open(
+        &self,
+        path: &Path,
+    ) -> anyhow::Result<Arc<gestalt_search::TantivySearchEngine>> {
+        let key = normalize_index_path(path);
+
+        // Fast path: check cache under brief map lock without doing any I/O.
+        let open_lock = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.entries.contains_key(&key) {
+                state.access_counter += 1;
+                let ts = state.access_counter;
+                if let Some(entry) = state.entries.get_mut(&key) {
+                    entry.last_used = ts;
+                    return Ok(Arc::clone(&entry.engine));
+                }
+            }
+            Arc::clone(
+                state
+                    .opening
+                    .entry(key.clone())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+
+        // Serialize cold opens for the same path without holding the global map lock.
+        let _open_guard = open_lock.lock().await;
+
+        // Re-check cache in case another task opened this path while we waited.
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.entries.contains_key(&key) {
+                state.access_counter += 1;
+                let ts = state.access_counter;
+                if let Some(entry) = state.entries.get_mut(&key) {
+                    entry.last_used = ts;
+                    let engine = Arc::clone(&entry.engine);
+                    cleanup_opening_lock(&mut state, &key, &open_lock);
+                    return Ok(engine);
+                }
+            }
+        }
+
+        // Open on a blocking thread with no registry lock held.
+        let open_path = key.clone();
+        let open_result = tokio::task::spawn_blocking(move || {
+            gestalt_search::TantivySearchEngine::new(open_path, 1)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("Search engine open task failed: {}", e))?;
+
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        cleanup_opening_lock(&mut state, &key, &open_lock);
+
+        let engine = Arc::new(open_result?);
+        if !state.entries.contains_key(&key) && state.entries.len() >= self.max_entries {
+            evict_lru_entry(&mut state);
+        }
+        state.access_counter += 1;
+        let ts = state.access_counter;
+        state.entries.insert(
+            key,
+            CachedSearchEngine {
+                engine: Arc::clone(&engine),
+                last_used: ts,
+            },
+        );
+        Ok(engine)
+    }
+}
+
+fn cleanup_opening_lock(
+    state: &mut SearchEngineRegistryState,
+    key: &Path,
+    open_lock: &Arc<tokio::sync::Mutex<()>>,
+) {
+    let should_remove = state.opening.get(key).is_some_and(|existing| {
+        Arc::ptr_eq(existing, open_lock) && Arc::strong_count(existing) <= 2
+    });
+    if should_remove {
+        state.opening.remove(key);
+    }
+}
+
+fn evict_lru_entry(state: &mut SearchEngineRegistryState) {
+    // Prefer evicting the least-recently-used idle entry (strong_count == 1).
+    let idle_lru = state
+        .entries
+        .iter()
+        .filter(|(_, entry)| Arc::strong_count(&entry.engine) == 1)
+        .min_by_key(|(_, entry)| entry.last_used)
+        .map(|(path, _)| path.clone());
+
+    let victim = idle_lru.or_else(|| {
+        state
+            .entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(path, _)| path.clone())
+    });
+
+    if let Some(path) = victim {
+        state.entries.remove(&path);
+    }
+}
+
+fn normalize_index_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+
+    let normalized = lexically_normalize_path(&absolute);
+    let mut existing = normalized.clone();
+    let mut suffix: Vec<OsString> = Vec::new();
+    while existing.symlink_metadata().is_err() {
+        match existing.file_name() {
+            Some(name) => {
+                suffix.push(name.to_os_string());
+                existing.pop();
+            },
+            None => break,
+        }
+    }
+
+    let mut resolved = std::fs::canonicalize(&existing).unwrap_or(existing);
+    for name in suffix.iter().rev() {
+        resolved.push(name);
+    }
+    lexically_normalize_path(&resolved)
+}
+
+fn lexically_normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {},
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            },
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 /// BM25 Full-Text Search Handler
-pub struct Bm25SearchHandler;
+pub struct Bm25SearchHandler {
+    registry: Arc<SearchEngineRegistry>,
+}
+
+impl Bm25SearchHandler {
+    /// Create a new handler backed by the shared [`SearchEngineRegistry`].
+    pub fn new(registry: Arc<SearchEngineRegistry>) -> Self {
+        Self { registry }
+    }
+}
 
 #[async_trait]
 impl ToolHandler for Bm25SearchHandler {
@@ -744,9 +994,8 @@ impl ToolHandler for Bm25SearchHandler {
         };
 
         use gestalt_core::ports::outbound::search::LocalSearchEngine;
-        use gestalt_search::TantivySearchEngine;
 
-        match TantivySearchEngine::new(resolved_index_path, 1) {
+        match self.registry.get_or_open(&resolved_index_path).await {
             Ok(engine) => match engine.search(query, limit).await {
                 Ok(results) => {
                     let serializable: Vec<serde_json::Value> = results
@@ -773,7 +1022,16 @@ impl ToolHandler for Bm25SearchHandler {
 }
 
 /// Index a document into Tantivy search engine
-pub struct SearchIndexHandler;
+pub struct SearchIndexHandler {
+    registry: Arc<SearchEngineRegistry>,
+}
+
+impl SearchIndexHandler {
+    /// Create a new handler backed by the shared [`SearchEngineRegistry`].
+    pub fn new(registry: Arc<SearchEngineRegistry>) -> Self {
+        Self { registry }
+    }
+}
 
 #[async_trait]
 impl ToolHandler for SearchIndexHandler {
@@ -818,9 +1076,8 @@ impl ToolHandler for SearchIndexHandler {
         };
 
         use gestalt_core::ports::outbound::search::LocalSearchEngine;
-        use gestalt_search::TantivySearchEngine;
 
-        match TantivySearchEngine::new(resolved_index_path, 1) {
+        match self.registry.get_or_open(&resolved_index_path).await {
             Ok(engine) => match engine.index_document(doc_id, doc_path, content, kind).await {
                 Ok(_) => Ok(ok_result(format!(
                     "Document '{}' indexed successfully",
@@ -834,7 +1091,16 @@ impl ToolHandler for SearchIndexHandler {
 }
 
 /// Retrieve search index statistics
-pub struct SearchStatsHandler;
+pub struct SearchStatsHandler {
+    registry: Arc<SearchEngineRegistry>,
+}
+
+impl SearchStatsHandler {
+    /// Create a new handler backed by the shared [`SearchEngineRegistry`].
+    pub fn new(registry: Arc<SearchEngineRegistry>) -> Self {
+        Self { registry }
+    }
+}
 
 #[async_trait]
 impl ToolHandler for SearchStatsHandler {
@@ -854,9 +1120,8 @@ impl ToolHandler for SearchStatsHandler {
         };
 
         use gestalt_core::ports::outbound::search::LocalSearchEngine;
-        use gestalt_search::TantivySearchEngine;
 
-        match TantivySearchEngine::new(resolved_index_path.clone(), 1) {
+        match self.registry.get_or_open(&resolved_index_path).await {
             Ok(engine) => match engine.doc_count().await {
                 Ok(count) => {
                     let stats = serde_json::json!({
@@ -879,6 +1144,15 @@ impl ToolHandler for SearchStatsHandler {
 /// These are the tools from the original gestalt_mcp skeleton: echo, file
 /// operations, git, shell, system info, task management, and code search.
 pub async fn register_standard_tools(server: &McpServer) -> anyhow::Result<()> {
+    register_standard_tools_with_search_registry(server, Arc::new(SearchEngineRegistry::default()))
+        .await
+}
+
+/// Register all standard tools using a caller-provided [`SearchEngineRegistry`].
+pub async fn register_standard_tools_with_search_registry(
+    server: &McpServer,
+    search_registry: Arc<SearchEngineRegistry>,
+) -> anyhow::Result<()> {
     // echo
     server
         .add_tool(
@@ -1125,7 +1399,7 @@ pub async fn register_standard_tools(server: &McpServer) -> anyhow::Result<()> {
                 },
                 "required": ["index_path", "query"]
             }),
-            Bm25SearchHandler,
+            Bm25SearchHandler::new(Arc::clone(&search_registry)),
         )
         .await?;
 
@@ -1145,7 +1419,7 @@ pub async fn register_standard_tools(server: &McpServer) -> anyhow::Result<()> {
                 },
                 "required": ["index_path", "doc_id", "doc_path", "content", "kind"]
             }),
-            SearchIndexHandler,
+            SearchIndexHandler::new(Arc::clone(&search_registry)),
         )
         .await?;
 
@@ -1161,7 +1435,7 @@ pub async fn register_standard_tools(server: &McpServer) -> anyhow::Result<()> {
                 },
                 "required": ["index_path"]
             }),
-            SearchStatsHandler,
+            SearchStatsHandler::new(search_registry),
         )
         .await?;
 
@@ -1274,5 +1548,57 @@ mod tests {
             "Expected RIPGREP_CONFIG_PATH to be explicitly removed, got: {:?}",
             envs
         );
+    }
+
+    #[tokio::test]
+    async fn test_search_engine_registry_normalizes_reuses_and_evicts_idle_lru() {
+        use super::SearchEngineRegistry;
+        use std::sync::Arc;
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let p1 = dir.path().join("idx1");
+        let p1_unnormalized = dir.path().join(".").join("idx1");
+        let p2 = dir.path().join("idx2");
+        let p3 = dir.path().join("idx3");
+
+        let registry = SearchEngineRegistry::new(2);
+        assert_eq!(registry.capacity(), 2);
+        assert!(registry.is_empty());
+
+        let e1 = registry.get_or_open(&p1).await.unwrap();
+        let e1_again = registry.get_or_open(&p1_unnormalized).await.unwrap();
+        assert!(
+            Arc::ptr_eq(&e1, &e1_again),
+            "normalized equivalent paths must reuse the same engine"
+        );
+        assert_eq!(registry.len(), 1);
+        assert!(!e1.has_writer());
+
+        // Keep e1_again alive (in-use) while e2 becomes idle after dropping
+        let e2 = registry.get_or_open(&p2).await.unwrap();
+        assert_eq!(registry.len(), 2);
+        drop(e2);
+
+        // Opening p3 must evict idle p2 rather than in-use p1
+        let _e3 = registry.get_or_open(&p3).await.unwrap();
+        assert_eq!(registry.len(), 2);
+        assert!(
+            registry.get_cached(&p1).is_some(),
+            "in-use p1 should remain cached"
+        );
+        assert!(
+            registry.get_cached(&p2).is_none(),
+            "idle p2 should be evicted when capacity is reached"
+        );
+        assert!(registry.get_cached(&p3).is_some());
+
+        // Explicit release and clear
+        assert!(registry.release(&p1));
+        assert!(!registry.release(&p1));
+        assert_eq!(registry.len(), 1);
+
+        registry.clear();
+        assert!(registry.is_empty());
     }
 }
