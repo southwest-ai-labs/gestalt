@@ -2,6 +2,8 @@
 
 This document provides exact `curl` examples and HTTP payload structures for communicating with the Gestalt Event Bus and Task API endpoints.
 
+> **Workspace Context (`Cargo.toml`):** Version `1.0.0` · MSRV Rust `1.89` (Edition 2021) · CLI binary `gestalt_cli` · 12 active workspace crates (`gestalt_core`, `gestalt_cli`, `gestalt_mcp`, `synapse-agentic`, `gestalt-router`, `gestalt-merge`, `gestalt-state`, `gestalt-ws`, `gestalt-search`, `gestalt-proto`, `gestalt-wasm`, `gestalt_acp`).
+
 ## Base URL
 
 By default, the Gestalt Event Bus and Task API HTTP server binds to `http://127.0.0.1:8081`.
@@ -519,7 +521,7 @@ curl -X GET http://127.0.0.1:8081/api/admin/status \
 {
   "service": "gestalt",
   "status": "healthy",
-  "version": "1.2.0",
+  "version": "1.0.0",
   "memory": {
     "process_rss_bytes": 48234496,
     "active_state_entries": 0
@@ -551,7 +553,7 @@ curl -X GET http://127.0.0.1:8081/api/plugin/manifest \
 ```json
 {
   "name": "gestalt",
-  "version": "1.2.0",
+  "version": "1.0.0",
   "description": "Gestalt integration plugin for Xavier",
   "capabilities": [
     "task_routing",

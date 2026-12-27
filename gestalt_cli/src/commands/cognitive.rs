@@ -1,6 +1,6 @@
 //! F04 Xavier cognitive-loop CLI surfaces (Zero-MCP):
 //! - `gestalt decide` (`FEAT-GT-026`): structured `kind=decision` memory → Event Bus
-//!   (and optionally `xavier remember --kind decision`).
+//!   (and optionally `xavier add --kind decision`).
 //! - `gestalt insights list|approve|reject` (`FEAT-GT-028`): local approval queue
 //!   in `.gestalt/pending-insights.json`; approval promotes the insight to the bus.
 
@@ -81,6 +81,27 @@ fn format_bus_outcome(outcome: &BusPostOutcome, local_suffix: &str) -> String {
     }
 }
 
+fn build_xavier_add_decision_command(xavier_cli: &str, text: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new(xavier_cli.trim());
+    cmd.arg("add").arg("--kind").arg("decision").arg(text);
+    cmd
+}
+
+fn format_xavier_add_result(res: Result<std::process::Output, String>) -> String {
+    match res {
+        Ok(o) if o.status.success() => "xavier add: ok".to_string(),
+        Ok(o) => {
+            let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            if stderr.is_empty() {
+                format!("xavier add: exit {} (fail-open)", o.status)
+            } else {
+                format!("xavier add: exit {} — {} (fail-open)", o.status, stderr)
+            }
+        },
+        Err(e) => format!("xavier add: {e} (fail-open)"),
+    }
+}
+
 pub async fn decide(
     repo_root: &Path,
     title: &str,
@@ -114,16 +135,11 @@ pub async fn decide(
             "{}\nDecision: {}\nRationale: {}",
             mem.title, mem.decision, mem.rationale
         );
-        let mut cmd = std::process::Command::new(cfg.xavier_cli.trim());
-        cmd.arg("remember").arg("--kind").arg("decision").arg(text);
+        let cmd = build_xavier_add_decision_command(&cfg.xavier_cli, &text);
         let res =
             tokio::task::spawn_blocking(move || output_with_timeout(cmd, Duration::from_secs(10)))
                 .await?;
-        match res {
-            Ok(o) if o.status.success() => println!("xavier remember: ok"),
-            Ok(o) => println!("xavier remember: exit {} (fail-open)", o.status),
-            Err(e) => println!("xavier remember: {e} (fail-open)"),
-        }
+        println!("{}", format_xavier_add_result(res));
     }
     Ok(())
 }
@@ -269,5 +285,70 @@ mod tests {
         // Unreachable port -> Unreachable
         let unreachable = post_bus_with_token("http://127.0.0.1:9", &ev, None).await;
         assert_eq!(unreachable, BusPostOutcome::Unreachable);
+    }
+
+    #[test]
+    fn xavier_add_decision_command_uses_add_subcommand() {
+        let cmd = build_xavier_add_decision_command("xavier", "Title\nDecision: D\nRationale: R");
+        assert_eq!(cmd.get_program(), "xavier");
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "add",
+                "--kind",
+                "decision",
+                "Title\nDecision: D\nRationale: R"
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn xavier_add_result_reports_success_and_surfaces_stderr_on_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("gestalt_xavier_add_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ok_script = dir.join("mock-xavier-ok");
+        std::fs::write(
+            &ok_script,
+            "#!/bin/sh\nif [ \"$1\" = \"add\" ] && [ \"$2\" = \"--kind\" ] && [ \"$3\" = \"decision\" ]; then exit 0; else echo 'bad args' >&2; exit 2; fi\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&ok_script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&ok_script, perms).unwrap();
+
+        let cmd = build_xavier_add_decision_command(ok_script.to_str().unwrap(), "Use Event Bus");
+        let out = output_with_timeout(cmd, Duration::from_secs(5));
+        assert_eq!(format_xavier_add_result(out), "xavier add: ok");
+
+        let fail_script = dir.join("mock-xavier-fail");
+        std::fs::write(
+            &fail_script,
+            "#!/bin/sh\necho 'AUTH_FAILED: token rejected' >&2\nexit 1\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fail_script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fail_script, perms).unwrap();
+
+        let cmd = build_xavier_add_decision_command(fail_script.to_str().unwrap(), "Use Event Bus");
+        let out = output_with_timeout(cmd, Duration::from_secs(5));
+        let msg = format_xavier_add_result(out);
+        assert!(msg.contains("xavier add: exit"), "unexpected msg: {msg}");
+        assert!(
+            msg.contains("AUTH_FAILED: token rejected"),
+            "stderr not surfaced: {msg}"
+        );
+        assert!(msg.contains("fail-open"), "unexpected msg: {msg}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

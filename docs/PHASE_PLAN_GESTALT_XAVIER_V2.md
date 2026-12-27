@@ -16,3 +16,9 @@
 | **F04** | `gestalt-F04-xavier-cognitive-loop.zip` | Inyección silenciosa `XAVIER_CONTEXT` / consulta CLI compacta (`--json --compact --fields`), memorias `kind=decision`, cron de `ThinkingLoop` y aprobación de insights |
 | **F05** | `gestalt-F05-bus-auth-multiproject-telemetry.zip` | Auth por token en Bus/WS (`:8081`/`:3001`), scoping multi-proyecto (`app/{appId}/instance/{instanceId}`), `--telemetry-json` (PR `#646`) y hardening de conflictos (`FEAT-GT-008`) |
 | **F06** | `gestalt-F06-dashboards-wasm-release.zip` | Dashboards de Bus/Thinking, `gestalt-wasm` real (sin `MockGestaltEngine`) y release `v1.0.0` |
+
+## Regla de Handoff entre Fases
+Al completar cada fase, el agente local debe generar `docs/handoffs/FXX-HANDOFF.md` con:
+1. `BASE_SHA` anterior y `NEW_SHA` del commit/merge.
+2. Salida resumida de `verify-fXX`.
+3. Lista exacta de archivos modificados y cualquier bloqueador encontrado.

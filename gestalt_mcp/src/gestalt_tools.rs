@@ -160,16 +160,19 @@ pub struct ProjectAnalyzeHandler;
 #[async_trait]
 impl ToolHandler for ProjectAnalyzeHandler {
     async fn call(&self, arguments: HashMap<String, Value>) -> McpResult<ToolResult> {
-        let path = arguments
+        let raw_path = arguments
             .get("path")
             .and_then(|v| v.as_str())
             .unwrap_or(".");
-        let path = std::path::Path::new(path);
+        let path = match crate::tools::workspace::resolve_workspace_path(raw_path) {
+            Ok(p) => p,
+            Err(e) => return Ok(err_result(format!("Error: {}", e))),
+        };
 
         if !path.exists() {
             return Ok(err_result(format!(
                 "Error: path does not exist: {}",
-                path.display()
+                raw_path
             )));
         }
 
@@ -180,8 +183,9 @@ impl ToolHandler for ProjectAnalyzeHandler {
             std::collections::BTreeMap::new();
 
         if path.is_dir() {
-            for entry in ignore::WalkBuilder::new(path)
+            for entry in ignore::WalkBuilder::new(&path)
                 .standard_filters(true)
+                .follow_links(false)
                 .max_depth(Some(10))
                 .build()
             {
@@ -189,6 +193,9 @@ impl ToolHandler for ProjectAnalyzeHandler {
                     Ok(e) => e,
                     Err(_) => continue,
                 };
+                if entry.path_is_symlink() {
+                    continue;
+                }
                 if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                     total_dirs += 1;
                     continue;
@@ -209,10 +216,7 @@ impl ToolHandler for ProjectAnalyzeHandler {
                 }
             }
         } else {
-            return Ok(err_result(format!(
-                "Error: not a directory: {}",
-                path.display()
-            )));
+            return Ok(err_result(format!("Error: not a directory: {}", raw_path)));
         }
 
         let analysis = json!({

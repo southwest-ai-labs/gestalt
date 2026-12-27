@@ -1,7 +1,8 @@
 # Gestalt Architecture
 
-> Last Updated: 2026-07-27
-> Status: v2.1 — Ola 5: gestalt_core domain models, gestalt-ws, transactional state, merge patterns
+> Last Updated: 2026-12-26
+> Version: `1.0.0` | MSRV: Rust `1.89` (Edition 2021) | 12 active workspace crates
+> See also: [`docs/REDESIGN.md`](docs/REDESIGN.md) (archived pre-rewrite design context)
 
 ## Overview
 
@@ -32,17 +33,24 @@ file system isolation, and timeline tracking.
 └─────────────────────────────────────────┘
 ```
 
-## Crate Map
+## Crate Map (12 Active Workspace Crates)
 
-|| Crate | Purpose |
-||-------|---------|
-|| gestalt-state | SQLite StateDB + MemState — transactional with auto-retry, virtual_fs |
-|| gestalt-router | Agent orchestration, worktrees, merge (AtomicCheckpointer, ProcessReaper, SerialMergeQueue, WriteSetValidator) |
-|| gestalt_core | Domain types (CoreError, Role, Message), VFS, XavierClient |
-|| gestalt_cli | CLI entry point |
-|| gestalt-merge | Branch merging, CleanSlateRetry integration |
-|| gestalt-ws | WebSocket server — timeline event broadcast to clients |
-|| synapse-agentic | Agent tool primitives |
+| Crate | Purpose |
+|-------|---------|
+| `gestalt_core` | Domain types (`CoreError`, `Role`, `Message`), VFS, LLM adapters, registry, `XavierClient` |
+| `gestalt_cli` | CLI entry point (`gestalt_cli` binary): REPL, tasks, event-bus/server commands |
+| `gestalt_mcp` | Standalone MCP server (HTTP/SSE + stdio) exposing Gestalt tools |
+| `synapse-agentic` | Primitive agent tools and provider clients |
+| `gestalt-router` | Agent orchestration, worktrees, merge (`AtomicCheckpointer`, `ProcessReaper`, `SerialMergeQueue`, `WriteSetValidator`) |
+| `gestalt-merge` | 3-way branch merging (Phase 2) and `CleanSlateRetry` integration |
+| `gestalt-state` | SQLite `StateDB` + `MemState` — transactional with auto-retry, `virtual_fs` |
+| `gestalt-ws` | WebSocket server — timeline event broadcast to clients |
+| `gestalt-search` | Local Tantivy BM25 full-text search (offline) |
+| `gestalt-proto` | Shared protocol types |
+| `gestalt-wasm` | WebAssembly interface and utilities (`wasm32-unknown-unknown`) |
+| `gestalt_acp` | Agent Client Protocol (ACP) for IDE integration |
+
+> Note: `gestalt_swarm` remains on disk as a legacy standalone crate outside workspace `members`.
 
 ## Key Decisions
 
@@ -107,7 +115,7 @@ The `domain/` module in `gestalt_core` centralises shared domain types used acro
 
 ## Ola 5 Patterns
 
-New concurrency, resilience, and integration patterns introduced in v2.1:
+Concurrency, resilience, and integration patterns introduced in Ola 5:
 
 | Pattern | Crate | Purpose |
 |---------|-------|---------|
@@ -118,7 +126,7 @@ New concurrency, resilience, and integration patterns introduced in v2.1:
 | **WriteSetValidator** | `gestalt-router` (`worktree.rs`) | Write-scope enforcement for agent workspaces: validates every `write_block` against the agent's declared `allowed_paths`, rejecting out-of-scope writes with a structured error before they touch the worktree |
 | **TransactionalStateDb** | `gestalt-state` (`statedb.rs`) | Auto-retry wrapper around SQLite `execute_transaction`: uses `Exclusive` transaction behaviour with exponential backoff (50ms × attempt) on `DatabaseBusy`/`DatabaseLocked`, up to a configurable max retries |
 | **StateDbVfs** | `gestalt-state` (`virtual_fs.rs`) | SQLite-backed versioned virtual file system implementing the `VirtualFS` trait: stores file versions with SHA-256 content hashing, supports `read_file`, `write_block` (find-replace), `list_versions`, `get_diff`, and delegated file locking |
-|| **SwarmHealthMonitor** | `gestalt_swarm` (`health.rs`, legacy-only — crate excluded from workspace) | Heartbeat-based health tracking for swarm agents: per-agent `AgentHealth` (heartbeat, uptime, liveness), `watch`-channel `HealthEvent` broadcast to subscribers, restart decisions (`should_restart`), graceful `shutdown`, and a `RecoveryManager` for automated recovery actions |
+| **SwarmHealthMonitor** | `gestalt_swarm` (`health.rs`, legacy-only — crate excluded from workspace) | Heartbeat-based health tracking for swarm agents: per-agent `AgentHealth` (heartbeat, uptime, liveness), `watch`-channel `HealthEvent` broadcast to subscribers, restart decisions (`should_restart`), graceful `shutdown`, and a `RecoveryManager` for automated recovery actions |
 
 ## Dependencies
 

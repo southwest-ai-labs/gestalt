@@ -20,6 +20,7 @@ pub mod run_stream;
 use crate::tools::run_stream::GestaltRunStreamHandler;
 pub mod bus_query;
 pub mod timeline_tools;
+pub mod workspace;
 use crate::tools::agent_status::GestaltAgentStatusHandler;
 use crate::tools::bus_query::BusQueryHandler;
 use crate::tools::timeline_tools::{GestaltHealthHandler, GestaltTimelineQueryHandler};
@@ -98,12 +99,17 @@ pub struct AnalyzeProjectHandler;
 #[async_trait]
 impl ToolHandler for AnalyzeProjectHandler {
     async fn call(&self, arguments: HashMap<String, Value>) -> McpResult<CallToolResult> {
-        let path = arguments
+        let raw_path = arguments
             .get("path")
             .and_then(|v| v.as_str())
             .unwrap_or(".");
 
-        match analyze_project(path).await {
+        let resolved_path = match workspace::resolve_workspace_path(raw_path) {
+            Ok(p) => p,
+            Err(e) => return Ok(err_result(format!("Error: {}", e))),
+        };
+
+        match analyze_project(&resolved_path).await {
             Ok(analysis) => Ok(ok_result(
                 serde_json::to_string_pretty(&analysis).unwrap_or_default(),
             )),
@@ -112,7 +118,7 @@ impl ToolHandler for AnalyzeProjectHandler {
     }
 }
 
-async fn analyze_project(path: &str) -> anyhow::Result<Value> {
+async fn analyze_project(path: &std::path::Path) -> anyhow::Result<Value> {
     use ignore::WalkBuilder;
     use std::collections::BTreeMap;
 
@@ -124,10 +130,14 @@ async fn analyze_project(path: &str) -> anyhow::Result<Value> {
 
     for entry in WalkBuilder::new(path)
         .standard_filters(true)
+        .follow_links(false)
         .max_depth(Some(10))
         .build()
     {
         let entry = entry?;
+        if entry.path_is_symlink() {
+            continue;
+        }
         if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
             total_dirs += 1;
             continue;
@@ -182,7 +192,7 @@ async fn analyze_project(path: &str) -> anyhow::Result<Value> {
         "total_size_kb": total_size / 1024,
         "languages": languages,
         "main_files": main_files,
-        "path": path
+        "path": path.display().to_string()
     }))
 }
 
@@ -223,7 +233,7 @@ impl ToolHandler for SearchCodeHandler {
 fn build_search_code_command(
     workspace_root: &std::path::Path,
     pattern: &str,
-    target_path: &str,
+    target_path: impl AsRef<std::ffi::OsStr>,
     validated_extensions: &[String],
 ) -> std::process::Command {
     let mut cmd = std::process::Command::new("rg");
@@ -249,11 +259,10 @@ fn build_search_code_command(
 }
 
 async fn search_code(pattern: &str, path: &str, extensions: &str) -> Result<Vec<Value>, String> {
-    let workspace_root = crate::tools::run_stream::resolve_workspace_root()?;
+    let workspace_root = workspace::resolve_workspace_root()?;
     let target_path = if path.trim().is_empty() { "." } else { path };
 
-    gestalt_core::application::agent::tools::validate_argument_path(target_path, &workspace_root)
-        .map_err(|e| format!("Invalid search path '{}': {}", target_path, e))?;
+    let resolved_path = workspace::resolve_path_in_workspace(target_path, &workspace_root)?;
 
     let mut validated_extensions = Vec::new();
     if !extensions.is_empty() {
@@ -276,7 +285,7 @@ async fn search_code(pattern: &str, path: &str, extensions: &str) -> Result<Vec<
     let mut cmd = tokio::process::Command::from(build_search_code_command(
         &workspace_root,
         pattern,
-        target_path,
+        &resolved_path,
         &validated_extensions,
     ));
 
@@ -321,13 +330,20 @@ pub struct GitStatusHandler;
 #[async_trait]
 impl ToolHandler for GitStatusHandler {
     async fn call(&self, arguments: HashMap<String, Value>) -> McpResult<CallToolResult> {
-        let path = arguments
+        let raw_path = arguments
             .get("path")
             .and_then(|v| v.as_str())
             .unwrap_or(".");
 
+        let resolved_path = match workspace::resolve_workspace_path(raw_path) {
+            Ok(p) => p,
+            Err(e) => return Ok(err_result(format!("Error: {}", e))),
+        };
+
         let output = tokio::process::Command::new("git")
-            .args(["-C", path, "status", "--short", "--branch"])
+            .arg("-C")
+            .arg(&resolved_path)
+            .args(["status", "--short", "--branch"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output()
@@ -360,7 +376,7 @@ pub struct GitLogHandler;
 #[async_trait]
 impl ToolHandler for GitLogHandler {
     async fn call(&self, arguments: HashMap<String, Value>) -> McpResult<CallToolResult> {
-        let path = arguments
+        let raw_path = arguments
             .get("path")
             .and_then(|v| v.as_str())
             .unwrap_or(".");
@@ -369,10 +385,15 @@ impl ToolHandler for GitLogHandler {
             .and_then(|v| v.as_u64())
             .unwrap_or(20);
 
+        let resolved_path = match workspace::resolve_workspace_path(raw_path) {
+            Ok(p) => p,
+            Err(e) => return Ok(err_result(format!("Error: {}", e))),
+        };
+
         let output = tokio::process::Command::new("git")
+            .arg("-C")
+            .arg(&resolved_path)
             .args([
-                "-C",
-                path,
                 "log",
                 &format!("--max-count={}", max_count),
                 "--oneline",
@@ -410,25 +431,26 @@ pub struct FileReadHandler;
 #[async_trait]
 impl ToolHandler for FileReadHandler {
     async fn call(&self, arguments: HashMap<String, Value>) -> McpResult<CallToolResult> {
-        let path = arguments.get("path").and_then(|v| v.as_str()).unwrap_or("");
+        let raw_path = arguments.get("path").and_then(|v| v.as_str()).unwrap_or("");
         let max_lines = arguments
             .get("lines")
             .and_then(|v| v.as_u64())
             .unwrap_or(200);
 
-        if path.is_empty() {
+        if raw_path.is_empty() {
             return Ok(err_result("Error: path is required".to_string()));
         }
 
-        let path = std::path::Path::new(path);
-        if !path.exists() {
-            return Ok(err_result(format!(
-                "Error: file not found: {}",
-                path.display()
-            )));
+        let resolved_path = match workspace::resolve_workspace_path(raw_path) {
+            Ok(p) => p,
+            Err(e) => return Ok(err_result(format!("Error: {}", e))),
+        };
+
+        if !resolved_path.exists() {
+            return Ok(err_result(format!("Error: file not found: {}", raw_path)));
         }
 
-        match tokio::fs::read_to_string(path).await {
+        match tokio::fs::read_to_string(&resolved_path).await {
             Ok(content) => {
                 let lines: Vec<&str> = content.lines().collect();
                 let total = lines.len();
@@ -459,14 +481,19 @@ pub struct FileTreeHandler;
 #[async_trait]
 impl ToolHandler for FileTreeHandler {
     async fn call(&self, arguments: HashMap<String, Value>) -> McpResult<CallToolResult> {
-        let path = arguments
+        let raw_path = arguments
             .get("path")
             .and_then(|v| v.as_str())
             .unwrap_or(".");
         let max_depth = arguments.get("depth").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
 
+        let resolved_path = match workspace::resolve_workspace_path(raw_path) {
+            Ok(p) => p,
+            Err(e) => return Ok(err_result(format!("Error: {}", e))),
+        };
+
         let mut tree_entries = Vec::new();
-        build_tree(path, 0, max_depth, &mut tree_entries);
+        build_tree(&resolved_path, 0, max_depth, &mut tree_entries);
 
         let output =
             serde_json::to_string_pretty(&tree_entries).unwrap_or_else(|_| "[]".to_string());
@@ -474,12 +501,16 @@ impl ToolHandler for FileTreeHandler {
     }
 }
 
-fn build_tree(path: &str, current_depth: usize, max_depth: usize, entries: &mut Vec<Value>) {
+fn build_tree(
+    dir: &std::path::Path,
+    current_depth: usize,
+    max_depth: usize,
+    entries: &mut Vec<Value>,
+) {
     if current_depth > max_depth {
         return;
     }
 
-    let dir = std::path::Path::new(path);
     if !dir.is_dir() {
         return;
     }
@@ -492,11 +523,15 @@ fn build_tree(path: &str, current_depth: usize, max_depth: usize, entries: &mut 
                 continue;
             }
 
-            let ftype = if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                "dir"
-            } else {
-                "file"
+            // Do not follow symlinks so directory walks cannot escape workspace_root
+            let Ok(file_type) = entry.file_type() else {
+                continue;
             };
+            if file_type.is_symlink() {
+                continue;
+            }
+
+            let ftype = if file_type.is_dir() { "dir" } else { "file" };
 
             entries.push(serde_json::json!({
                 "name": name,
@@ -506,12 +541,7 @@ fn build_tree(path: &str, current_depth: usize, max_depth: usize, entries: &mut 
             }));
 
             if ftype == "dir" {
-                build_tree(
-                    &entry.path().to_string_lossy(),
-                    current_depth + 1,
-                    max_depth,
-                    entries,
-                );
+                build_tree(&entry.path(), current_depth + 1, max_depth, entries);
             }
         }
     }
@@ -708,10 +738,15 @@ impl ToolHandler for Bm25SearchHandler {
             return Ok(err_result("Error: query is required".to_string()));
         }
 
+        let resolved_index_path = match workspace::resolve_workspace_path(index_path) {
+            Ok(p) => p,
+            Err(e) => return Ok(err_result(format!("Error: {}", e))),
+        };
+
         use gestalt_core::ports::outbound::search::LocalSearchEngine;
         use gestalt_search::TantivySearchEngine;
 
-        match TantivySearchEngine::new(index_path, 1) {
+        match TantivySearchEngine::new(resolved_index_path, 1) {
             Ok(engine) => match engine.search(query, limit).await {
                 Ok(results) => {
                     let serializable: Vec<serde_json::Value> = results
@@ -777,10 +812,15 @@ impl ToolHandler for SearchIndexHandler {
             return Ok(err_result("Error: kind is required".to_string()));
         }
 
+        let resolved_index_path = match workspace::resolve_workspace_path(index_path) {
+            Ok(p) => p,
+            Err(e) => return Ok(err_result(format!("Error: {}", e))),
+        };
+
         use gestalt_core::ports::outbound::search::LocalSearchEngine;
         use gestalt_search::TantivySearchEngine;
 
-        match TantivySearchEngine::new(index_path, 1) {
+        match TantivySearchEngine::new(resolved_index_path, 1) {
             Ok(engine) => match engine.index_document(doc_id, doc_path, content, kind).await {
                 Ok(_) => Ok(ok_result(format!(
                     "Document '{}' indexed successfully",
@@ -808,15 +848,20 @@ impl ToolHandler for SearchStatsHandler {
             return Ok(err_result("Error: index_path is required".to_string()));
         }
 
+        let resolved_index_path = match workspace::resolve_workspace_path(index_path) {
+            Ok(p) => p,
+            Err(e) => return Ok(err_result(format!("Error: {}", e))),
+        };
+
         use gestalt_core::ports::outbound::search::LocalSearchEngine;
         use gestalt_search::TantivySearchEngine;
 
-        match TantivySearchEngine::new(index_path, 1) {
+        match TantivySearchEngine::new(resolved_index_path.clone(), 1) {
             Ok(engine) => match engine.doc_count().await {
                 Ok(count) => {
                     let stats = serde_json::json!({
                         "document_count": count,
-                        "index_path": index_path
+                        "index_path": resolved_index_path.display().to_string()
                     });
                     Ok(ok_result(
                         serde_json::to_string_pretty(&stats).unwrap_or_default(),
