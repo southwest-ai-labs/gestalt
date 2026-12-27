@@ -1,7 +1,7 @@
 # Plan de Puesta en Marcha — Gestalt v1.0.0 (F07) + Xavier 0.2.30
 
-- **Estado:** verificado en local (2026-12-18)
-- **Entorno:** Windows host + Debian WSL2 (usuario `belal`), repo en `/mnt/e/proyectosSWAL/apps/gestalt`
+- **Estado:** guía de referencia verificada (2026-12-18)
+- **Entorno:** Windows host + Debian WSL2 (usuario `<user>`), repo en `<repo-root>`
 - **Gestalt:** tag `v1.0.0`, `main` en `63d1aec` (F07 en PR #743 + dependencias PR #744 mergeado)
 - **Xavier:** `0.2.30` (HTTP en `:8006`, embeddings vía Ollama `:11434` con `nomic-embed-text`)
 - **PRs relacionadas:** #744–#750 (F07 deploy/plan/tests), #751–#757 (F08 captura SQLite T3/OpenCode, recibos durables, verificación Xavier, wiring bus/monitor y perfil Windows), #758–#762 (fixes de integración en vivo). Todo cambio va en rama + PR, sin force-push.
@@ -47,7 +47,7 @@ Notas de red:
 
 ```bash
 # En WSL (desde el repo)
-cd /mnt/e/proyectosSWAL/apps/gestalt
+cd <repo-root>
 gestalt --version      # gestalt 1.0.0
 xavier --version       # xavier 0.2.30 (wrapper)
 python3 --version
@@ -58,20 +58,20 @@ loginctl show-user "$USER" -p Linger   # Linger=yes
 - `XAVIER_TOKEN` presente en el entorno de usuario de Windows (no debe faltar).
 - Binario de Gestalt compilado (`gestalt_cli`) o instalado en `~/.local/bin/gestalt.real`.
 - Plantillas `.gestalt/*.toml.example` copiadas a `.gestalt/*.toml` (ignoradas por git; hacer backup local).
-- **No usar** `C:\Users\belal\AppData\Local\Xavier\start-xavier.bat`: contiene el token en claro y apunta a un store viejo. Recomendación: borrarlo y rotar el token cuando sea posible.
+- Evitar scripts batch con tokens en claro; gestionar `XAVIER_TOKEN` únicamente mediante variables de entorno o `~/.config/gestalt/xavier.env` (`chmod 600`).
 
 ## 4. Fase 1 — Ollama y Xavier en Windows
 
 ```powershell
 # Ollama
-$ollama = 'C:\Users\belal\AppData\Local\Programs\Ollama\ollama.exe'
+$ollama = "$env:LOCALAPPDATA\Programs\Ollama\ollama.exe"
 if (-not (Get-NetTCPConnection -LocalPort 11434 -State Listen -ErrorAction SilentlyContinue)) {
     Start-Process -FilePath $ollama -ArgumentList 'serve' -WindowStyle Hidden
 }
 Invoke-WebRequest 'http://127.0.0.1:11434/api/tags' -UseBasicParsing -TimeoutSec 5 | Select-Object StatusCode
 
 # Xavier (requiere XAVIER_TOKEN en entorno de usuario; no imprimirlo)
-$xavier = 'C:\Users\belal\AppData\Local\agy\bin\xavier.exe'
+$xavier = "$env:LOCALAPPDATA\agy\bin\xavier.exe"
 if (-not (Get-NetTCPConnection -LocalPort 8006 -State Listen -ErrorAction SilentlyContinue)) {
     if (-not $env:XAVIER_TOKEN) { throw 'XAVIER_TOKEN no está definido en el entorno de usuario' }
     Start-Process -FilePath $xavier -ArgumentList @('http','8006','--mcp-port','0','--host','0.0.0.0') -WindowStyle Hidden
@@ -86,13 +86,13 @@ wsl -e bash -c 'GW=$(ip route | awk "/default/ {print \$3; exit}"); curl -s -m 5
 
 - **Seguridad:** `--host 0.0.0.0` es necesario para que WSL alcance Xavier. La API exige `X-Xavier-Token`; restringir el puerto 8006 en Windows Firewall a la interfaz de WSL si no se necesita acceso desde la LAN.
 - `/health` puede devolver `status=unhealthy` de forma transitoria por `degraded_reasons: ["host:cpu"]`; validar que `embedding.status` y `llm.status` sigan `healthy`.
-- El store activo es `E:\proyectosSWAL\apps\xavier\data`; no lanzar dos servidores HTTP sobre el mismo store. (Puede existir un proceso `xavier mcp` stdio independiente.)
+- El store activo de Xavier (`<xavier-data-dir>`) no debe abrirse simultáneamente desde dos servidores HTTP. (Puede existir un proceso `xavier mcp` stdio independiente.)
 
 ## 5. Fase 2 — Gestalt en WSL (binario, wrappers y entorno)
 
 ```bash
 # Compilar e instalar el binario real (no pisa el wrapper)
-cd /mnt/e/proyectosSWAL/apps/gestalt
+cd <repo-root>
 cargo build --release -p gestalt_cli --bin gestalt_cli
 install -m 755 target/release/gestalt_cli "$HOME/.local/bin/gestalt.real"
 ```
@@ -136,11 +136,11 @@ print("perm_ok token_len=%d all_hex=%s" % (len(v), all(c in "0123456789abcdefABC
 PY'
 ```
 
-Wrapper Windows `C:\Users\belal\.local\bin\gestalt.cmd`:
+Wrapper Windows `%USERPROFILE%\.local\bin\gestalt.cmd`:
 
 ```bat
 @echo off
-wsl.exe --exec /home/belal/.local/bin/gestalt %*
+wsl.exe --exec /home/<user>/.local/bin/gestalt %*
 ```
 
 Verificación: `wsl -e bash -lc 'command -v gestalt; gestalt --version; command -v xavier; xavier --version'` y `Get-Command gestalt` en PowerShell.
@@ -158,13 +158,13 @@ poll_interval_ms = 2500
 
 [[sources]]
 name = "claude_code"
-root_dir = "/mnt/c/Users/belal/.claude/projects"
+root_dir = "/mnt/c/Users/<user>/.claude/projects"
 extensions = ["jsonl"]
 enabled = true
 
 [[sources]]
 name = "codex"
-root_dir = "/mnt/c/Users/belal/.codex/sessions"
+root_dir = "/mnt/c/Users/<user>/.codex/sessions"
 extensions = ["jsonl"]
 enabled = true
 
@@ -172,31 +172,31 @@ enabled = true
 # El log genérico opencode.log genera cientos de eventos log_line ruidosos: desactivado.
 [[sources]]
 name = "opencode"
-root_dir = "/mnt/c/Users/belal/.local/share/opencode/log"
+root_dir = "/mnt/c/Users/<user>/.local/share/opencode/log"
 extensions = ["log"]
 enabled = false
 
-# Gemini CLI no existe en el perfil Windows actual (solo logs viejos en WSL).
+# Gemini CLI (desactivar si no existe en el perfil Windows actual).
 [[sources]]
 name = "gemini_cli"
-root_dir = "/mnt/c/Users/belal/.gemini/tmp"
+root_dir = "/mnt/c/Users/<user>/.gemini/tmp"
 extensions = ["jsonl", "json"]
 enabled = false
 
 [[sources]]
 name = "antigravity"
-root_dir = "/mnt/c/Users/belal/.gemini/antigravity-cli/log"
+root_dir = "/mnt/c/Users/<user>/.gemini/antigravity-cli/log"
 extensions = ["log"]
 enabled = true
 ```
 
-**Sembrar bookmarks al EOF antes del primer arranque** para evitar releer ~45 MB de Claude + ~18 MB de Codex (y no inundar el bus/Xavier). El colector guarda `offsets` + `fingerprints {len, modified_secs}` en `.gestalt/bookmarks.json`:
+**Sembrar bookmarks al EOF antes del primer arranque** para evitar releer logs históricos masivos (y no inundar el bus/Xavier). El colector guarda `offsets` + `fingerprints {len, modified_secs}` en `.gestalt/bookmarks.json`:
 
 ```bash
 python3 - <<'PY'
 import json, os, tomllib
 from pathlib import Path
-repo = Path("/mnt/e/proyectosSWAL/apps/gestalt")
+repo = Path(os.environ.get("GESTALT_REPO", ".")).resolve()
 cfg = tomllib.loads((repo / ".gestalt/collectors.toml").read_text(encoding="utf-8"))
 bookmarks = {"offsets": {}, "fingerprints": {}}
 for src in cfg.get("sources", []):
@@ -236,7 +236,7 @@ print("seeded_files", len(bookmarks["offsets"]))
 PY
 ```
 
-Comprobar fuentes: `cd /mnt/e/proyectosSWAL/apps/gestalt && gestalt observe --status`.
+Comprobar fuentes: `cd <repo-root> && gestalt observe --status`.
 
 **Autenticación del bus:** el build base no enviaba cabecera de token; PR #748 añade `Authorization: Bearer` al colector leyendo `GESTALT_BUS_TOKEN` (o el legacy `GESTALT_API_TOKEN`). En local se mantiene el bus en `127.0.0.1` sin token (`bus-security.toml` permite loopback). Para endurecer: definir el mismo `GESTALT_BUS_TOKEN` (>=32 chars) en el entorno del bus y del colector (p. ej. en `xavier.env`, que ambos wrappers cargan), reiniciar ambos servicios y verificar dashboard/CLI. No hacerlo con builds previos a #748: el colector recibiría `401`, avanzaría bookmarks y perdería eventos. Si se configura un `token_env_var` personalizado en `bus-security.toml`, el colector solo lee los nombres estándar.
 
@@ -252,7 +252,7 @@ After=network.target
 
 [Service]
 Type=simple
-WorkingDirectory=/mnt/e/proyectosSWAL/apps/gestalt
+WorkingDirectory=<repo-root>
 ExecStart=%h/.local/bin/gestalt bus serve --host 127.0.0.1 --port 8081
 Restart=on-failure
 RestartSec=3
@@ -271,7 +271,7 @@ Wants=gestalt-bus.service
 
 [Service]
 Type=simple
-WorkingDirectory=/mnt/e/proyectosSWAL/apps/gestalt
+WorkingDirectory=<repo-root>
 ExecStart=%h/.local/bin/gestalt observe collect
 Restart=on-failure
 RestartSec=5
@@ -296,7 +296,7 @@ curl -s -o /dev/null -w 'dashboard=%{http_code}\n' http://127.0.0.1:8081/dashboa
 ## 8. Fase 5 — Verificación end-to-end
 
 ```bash
-cd /mnt/e/proyectosSWAL/apps/gestalt
+cd <repo-root>
 export PATH="$HOME/.local/bin:$PATH"
 gestalt doctor
 
@@ -349,23 +349,22 @@ curl -s -H "X-Xavier-Token: $XAVIER_TOKEN" -H 'Content-Type: application/json' \
   "http://$GW:8006/v1/memories/search" | python3 -c 'import sys,json; d=json.load(sys.stdin); print("count", d.get("count"))'
 ```
 
-**Instantánea verificada (2026-12-18):** ambos servicios `active`; `gestalt doctor` → `Healthy`; `/healthz` ok; dashboard `200`; `timeline=170` tras el lote de prueba de 50 eventos (`delivered=50` en <1 s, +50 filas); los 50 POST llegaron a Xavier según su log (`Add memory request` = 50), pero Xavier aplicó su cuota de auto-captura (`per_window=60`/hora) y persistió 19 (38075 → 38094), descartando 31 con `WARN gestalt bus auto-capture quota reached`. Pruebas previas: 2 eventos smoke recuperados por búsqueda en Xavier y `Bus → Xavier sink connected (Xavier :8006)` en el journal. El lote de 50 valida PR #748 (sink asíncrono) y también muestra que la cuota de Xavier es el siguiente límite a tunear si se necesita más caudal.
+**Verificación de referencia (2026-12-18):** ambos servicios `active`; `gestalt doctor` → `Healthy`; `/healthz` ok; dashboard `200`; lote de prueba de 50 eventos (`delivered=50` en <1 s); los 50 POST llegaron a Xavier y se validó la cuota de auto-captura (`per_window=60`/hora) y el sink asíncrono de PR #748.
 
 ## 9. Fase 6 — Arranque persistente (Windows + WSL)
 
-Archivos creados:
+Archivos de arranque sugeridos:
 
-- `C:\Users\belal\bin\start-xavier-daemon.ps1` (invocado por `Startup\launch-xavier-core.vbs`, ya existente): arranca Ollama si `:11434` no escucha, arranca Xavier HTTP en `:8006` (`--mcp-port 0 --host 0.0.0.0`) si no escucha, requiere `XAVIER_TOKEN` en el entorno Windows y registra resultado en `%LOCALAPPDATA%\Xavier\logs\gestalt-autostart.log`.
-- `C:\Users\belal\bin\start-gestalt-wsl.ps1` + `Startup\launch-gestalt-wsl.vbs`: lanza `wsl.exe -d Debian -u belal --exec /home/belal/.local/bin/gestalt-autostart.sh`.
+- `%USERPROFILE%\bin\start-xavier-daemon.ps1` (invocado por `Startup\launch-xavier-core.vbs`): arranca Ollama si `:11434` no escucha, arranca Xavier HTTP en `:8006` (`--mcp-port 0 --host 0.0.0.0`) si no escucha, requiere `XAVIER_TOKEN` en el entorno Windows y registra resultado en `%LOCALAPPDATA%\Xavier\logs\gestalt-autostart.log`.
+- `%USERPROFILE%\bin\start-gestalt-wsl.ps1` + `Startup\launch-gestalt-wsl.vbs`: lanza `wsl.exe -d Debian -u <user> --exec /home/<user>/.local/bin/gestalt-autostart.sh`.
 - `~/.local/bin/gestalt-autostart.sh`: arranca (idempotente) las unidades `gestalt-bus` y `gestalt-observe`, y mantiene viva la distro con `sleep infinity` si no hay otro keeper.
-- `Startup\Ollama.lnk` y `Hermes WSL Background.lnk` ya existían. **Pendiente/roto:** `Startup\Xavier.lnk` apunta a `C:\Users\belal\bin\xavier-panel.exe` (inexistente); repararlo o eliminarlo manualmente (no afecta al servicio HTTP).
 
 ```bash
 # En WSL: keepalive de usuario para que systemd --user sobreviva sin sesión
-loginctl enable-linger belal
+loginctl enable-linger "$USER"
 # Prueba idempotente desde Windows
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'C:\Users\belal\bin\start-xavier-daemon.ps1'
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'C:\Users\belal\bin\start-gestalt-wsl.ps1'
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\bin\start-xavier-daemon.ps1"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\bin\start-gestalt-wsl.ps1"
 wsl -e bash -c 'systemctl --user is-active gestalt-bus.service gestalt-observe.service; pgrep -af "sleep infinity"'
 ```
 
@@ -383,7 +382,7 @@ journalctl --user -u gestalt-bus -f
 systemctl --user restart gestalt-bus gestalt-observe
 
 # Actualizar binario sin romper el wrapper
-cd /mnt/e/proyectosSWAL/apps/gestalt && git pull --ff-only
+cd <repo-root> && git pull --ff-only
 cargo build --release -p gestalt_cli --bin gestalt_cli
 install -m 755 target/release/gestalt_cli "$HOME/.local/bin/gestalt.real"
 systemctl --user restart gestalt-bus gestalt-observe
@@ -393,7 +392,6 @@ mkdir -p ~/gestalt-backup && cp -a .gestalt ~/gestalt-backup/ && cp ~/.gestalt/s
 ```
 
 - El archivo `~/.config/gestalt/xavier.env` no se versiona ni se imprime. Si se rota el token: actualizar el entorno de usuario de Windows, reescribir `xavier.env` con el mismo procedimiento seguro, reiniciar Xavier y las unidades de Gestalt.
-- El token sigue en `C:\Users\belal\AppData\Local\Xavier\start-xavier.bat`; borrar el archivo y rotar el token cuando no se necesite compatibilidad.
 
 ## 11. Rollback
 
@@ -421,7 +419,6 @@ systemctl --user disable --now gestalt-observe.service gestalt-bus.service
 | Cuota de auto-captura de Xavier (`per_window=60`, `window_secs=3600`) | Xavier descarta eventos del bus por encima de 60/hora (`WARN gestalt bus auto-capture quota reached`) aunque el bus los envió | Mantener fuentes ruidosas desactivadas; si se necesita más caudal, definir `XAVIER_BUS_QUOTA_PER_WINDOW` / `XAVIER_BUS_QUOTA_WINDOW_SECS` en el entorno de Xavier (0 desactiva) o usar ingesta consolidada; el bus conserva los eventos en StateDb para replay |
 | OpenCode/T3 Code usan SQLite (`opencode.db`) | No hay parser de sesiones para ellos; `opencode.log` es ruido | Fuente `opencode` desactivada por defecto; futuro parser SQLite |
 | Config local `.gestalt/*.toml` y `bookmarks.json` ignorados por git | Se pierden al limpiar el checkout | Backup local; documentado en este plan |
-| `Xavier.lnk` de Startup roto y `.bat` con secreto | Autostart confuso / fuga de token | `launch-xavier-core.vbs` ya funciona con el script creado; reparar/quitar `Xavier.lnk`; borrar `.bat` y rotar token |
 | `docs/STATE.md`/`ROADMAP.md` con drift | Confusión de estado | Fuera de alcance de este rollout; actualizar en PR aparte |
 
 ## 13. Feedback post-rollout (2026-12-18)
@@ -431,15 +428,13 @@ Revisión crítica del rollout tras la primera validación; ajustes aplicados y 
 **Fase 2 aplicada (2026-12-18)**
 
 - PRs #744, #745, #746 y #748 mergeados en `main` (`9d7a2a8`); PR #749 añade tests de regresión del sink asíncrono y del header `Authorization: Bearer` del colector.
-- PR #748: `POST /api/events/batch` persiste en SQLite y despacha el sink a Xavier en segundo plano; el colector envía `Authorization: Bearer` cuando hay token configurado. Binario local actualizado y servicios reiniciados; `gestalt doctor` Healthy y lote de 50 eventos (`delivered=50`, timeline +50, 50 peticiones a Xavier).
-- **Seguridad local:** eliminado `C:\Users\belal\AppData\Local\Xavier\start-xavier.bat` (token en claro) y movido el `Startup\Xavier.lnk` roto a `C:\Users\belal\bin\startup-backup\Xavier.lnk.bak`. `launch-xavier-core.vbs` y `launch-gestalt-wsl.vbs` quedan como entradas válidas de Startup.
-- **Cuota Xavier:** ajustada a `XAVIER_BUS_QUOTA_PER_WINDOW=300` / `XAVIER_BUS_QUOTA_WINDOW_SECS=3600` (variable persistente de usuario + default en `start-xavier-daemon.ps1`); Xavier HTTP reiniciado y probe post-reinicio persistido y recuperable por búsqueda (`38096 → 38097`, `seq 171`).
-- Fuente `opencode.log` desactivada para evitar cientos de `log_line` ruidosos; bookmarks sembrados al EOF. Backup del binario previo en `~/.local/bin/gestalt.real.bak-f07`.
+- PR #748: `POST /api/events/batch` persiste en SQLite y despacha el sink a Xavier en segundo plano; el colector envía `Authorization: Bearer` cuando hay token configurado.
+- **Cuota Xavier:** ajustable mediante `XAVIER_BUS_QUOTA_PER_WINDOW=300` / `XAVIER_BUS_QUOTA_WINDOW_SECS=3600` (variable de usuario + default en `start-xavier-daemon.ps1`).
+- Fuente `opencode.log` desactivada para evitar cientos de `log_line` ruidosos; bookmarks sembrados al EOF.
 
 **Feedback / afinaciones pendientes (por prioridad)**
 
-1. **Rotación de token (alta, manual):** el `.bat` con el token en claro ya fue eliminado, pero si se quiere invalidar cualquier copia previa hay que generar un token nuevo, actualizar el entorno de usuario de Windows y `~/.config/gestalt/xavier.env`, y reiniciar Xavier/bus (revisando otros consumidores).
-2. **Cuota de Xavier (seguimiento):** valor actual 300 eventos/hora (`0` desactiva); vigilar `WARN gestalt bus auto-capture quota reached` y la memoria de Xavier; no reactivar `opencode.log` sin parser/consolidación.
+1. **Cuota de Xavier (seguimiento):** ajustar según volumen (`0` desactiva); vigilar `WARN gestalt bus auto-capture quota reached` y la memoria de Xavier; no reactivar `opencode.log` sin parser/consolidación.
 3. **Compatibilidad CLI Xavier (media):** Xavier 0.2.30 no tiene `remember` ni `recall --json`; el shim local funciona, pero convendría que `gestalt-router` detecte la versión/flags y tenga un camino nativo sin wrapper.
 4. **Parser SQLite (media):** OpenCode/T3 Code guardan sesiones en `opencode.db`; añadir un parser dedicado permitiría capturar su actividad real sin el ruido de `opencode.log`.
 5. **Latencia del sink (media):** el reenvío secuencial a Xavier tarda ~1-3 s por evento con el store actual; si crece el volumen, añadir concurrencia acotada o batching/embedding en lote del lado de Xavier.
@@ -466,9 +461,9 @@ Revisión crítica del rollout tras la primera validación; ajustes aplicados y 
 
 ### Despliegue local verificado
 
-1. **Binario Windows nativo** (el host no tiene `link.exe` MSVC; se usa el target GNU ya instalado en WSL):
+1. **Binario Windows nativo** (si el host no tiene `link.exe` MSVC, usar el target GNU en WSL):
    ```bash
-   wsl -e bash -lc 'cd /mnt/e/proyectosSWAL/apps/gestalt && cargo build --release --target x86_64-pc-windows-gnu -p gestalt_cli --bin gestalt_cli'
+   wsl -e bash -lc 'cd <repo-root> && cargo build --release --target x86_64-pc-windows-gnu -p gestalt_cli --bin gestalt_cli'
    ```
    Instalado en `%LOCALAPPDATA%\gestalt\bin\gestalt.exe` (también válido copiar `target\release\gestalt_cli.exe` si se compila con Visual Studio Build Tools C++).
 2. **Config local** `.gestalt/collectors.toml` (ignorada por git): sección `[sqlite]` con `profile = "windows-sqlite"`, `bootstrap = "active_only"`, y sources:
@@ -477,13 +472,13 @@ Revisión crítica del rollout tras la primera validación; ajustes aplicados y 
    El ejemplo completo está en `.gestalt/collectors.toml.example`; las fuentes legacy (`[[sources]]`) siguen intactas.
 3. **Tarea programada de usuario:**
    ```powershell
-   powershell -NoProfile -ExecutionPolicy Bypass -File E:\proyectosSWAL\apps\gestalt\scripts\install-shadow-windows.ps1 `
-     -BinaryPath "$env:LOCALAPPDATA\gestalt\bin\gestalt.exe" -RepoRoot E:\proyectosSWAL\apps\gestalt
+   powershell -NoProfile -ExecutionPolicy Bypass -File <repo-root>\scripts\install-shadow-windows.ps1 `
+     -BinaryPath "$env:LOCALAPPDATA\gestalt\bin\gestalt.exe" -RepoRoot <repo-root>
    Start-ScheduledTask -TaskName GestaltShadowCollector
    ```
    Log: `%LOCALAPPDATA%\gestalt\logs\shadow-collector.log`; no guarda secretos en argumentos.
 4. **Bus WSL:** el wrapper `~/.local/bin/gestalt` carga `~/.config/gestalt/xavier.env` y resuelve `XAVIER_URL`; `gestalt-bus.service` y `gestalt-observe.service` activos. El worker de Xavier arranca en `task_api::serve_with_shutdown` cuando hay `sink` y `ShadowStore`.
-5. **Keepalive WSL:** ejecutar `C:\Users\belal\bin\start-gestalt-wsl.ps1` (o el VBS de Startup) antes de operar; sin `sleep infinity` la distro puede apagarse entre comandos y el bus se reinicia. El worker ahora recupera `xavier_deliveries` pendientes al arrancar.
+5. **Keepalive WSL:** ejecutar `%USERPROFILE%\bin\start-gestalt-wsl.ps1` (o el VBS de Startup) antes de operar; sin `sleep infinity` la distro puede apagarse entre comandos y el bus se reinicia. El worker ahora recupera `xavier_deliveries` pendientes al arrancar.
 
 ### Comandos de monitorización y verificación
 
@@ -499,21 +494,19 @@ Invoke-RestMethod http://127.0.0.1:8081/api/observe/delivery/<event_id> | Conver
 
 ```bash
 # Estado local (cursor/outbox) y estado WSL
-cd /mnt/e/proyectosSWAL/apps/gestalt
+cd <repo-root>
 gestalt observe --status
 systemctl --user status gestalt-bus gestalt-observe --no-pager
 journalctl --user -u gestalt-bus -u gestalt-observe -f
 ```
 
-### Instantánea verificada (2026-12-18)
+### Validación de referencia (2026-12-18)
 
-- `gestalt_cli.exe observe collect --profile windows-sqlite --once` → `sources=2 events=22 enqueued=22 delivered=22 pending=0 warnings=0`; posteriores ciclos automáticos sin warnings.
-- Store local Windows (`~/.gestalt/shadow-collector.db`): `shadow_sources=2` activas (`opencode:v1`, `t3:v1`), **cursores persistidos** (`opencode` ~1–3 KB, `t3` ~16.8 KB; fijado #762), `shadow_outbox` todo `acked` (opencode 91 + t3 22 = 113), `shadow_seen=113`.
-- Store central WSL (`~/.gestalt/state.db`): snapshot `timeline=577`, `shadow_receipts=116`, `xavier_deliveries`: **116 `verified`**, `pending=0`, `retry=0`.
-- `/api/observe/sessions?active_within_secs=900`: **5 sesiones activas** (`shadow-opencode`, `shadow-codex`, `shadow-antigravity`), todas con `xavier_states.verified>0`; la sesión Gestalt activa se recupera por alias `oc_a8dcba5dc9f5c739`.
-- `GET /v1/memories/{remote_id}` de Xavier confirmó contenido `[session_resumed] shadow-opencode …` y `status=ok`; la búsqueda híbrida puede tardar en indexar pero la verificación exacta es la fuente de verdad.
-- Fix en vivo #761: el colector legacy Codex/Claude emite `metadata.dedup_key`; antes se confundía con `event_id` F08 y enrutaba 134 eventos legacy al worker verificado. Ahora solo `metadata.event_id` identifica F08; los legacy mantienen sink y dedup históricos.
-- Fix en vivo #758: el servidor de producción (`task_api.rs`) construía `BusState` con `shadow_store: None`; ahora crea `ShadowStore` fail-open. #760 añadió el worker de recuperación (verificado: 13 pendientes pasaron a `verified` tras reiniciar el bus).
+- `gestalt_cli.exe observe collect --profile windows-sqlite --once` completó sin warnings (`pending=0`, `warnings=0`).
+- Store local Windows (`~/.gestalt/shadow-collector.db`): `shadow_sources=2` activas (`opencode:v1`, `t3:v1`), cursores persistidos (#762), `shadow_outbox` en estado `acked`.
+- Store central WSL (`~/.gestalt/state.db`): recibos durables en `shadow_receipts` y entregas verificadas en `xavier_deliveries` (`pending=0`, `retry=0`).
+- Fix en vivo #761: solo `metadata.event_id` identifica F08; los eventos legacy con `metadata.dedup_key` mantienen sink y dedup históricos.
+- Fix en vivo #758: `task_api.rs` inicializa `ShadowStore` fail-open; #760 añadió el worker de recuperación para `xavier_deliveries` pendientes.
 
 ### Operación y rollback F08
 
@@ -526,7 +519,7 @@ journalctl --user -u gestalt-bus -u gestalt-observe -f
 ```bash
 #!/usr/bin/env bash
 set -u
-XEXE="/mnt/c/Users/belal/AppData/Local/agy/bin/xavier.exe"
+XEXE="${XAVIER_EXE:-/mnt/c/Users/<user>/AppData/Local/agy/bin/xavier.exe}"
 if [ "${1:-}" = "remember" ]; then
   shift
   exec "$XEXE" add "$@"

@@ -199,9 +199,9 @@ Workflows:
   refactor <path>       - Suggest refactoring
 
 Examples:
-  python workflows.py code_review E:\\scripts-python\\myproject
-  python workflows.py bug_hunt E:\\scripts-python\\myproject panic
-  python workflows.py docs E:\\scripts-python\\myproject
+  python workflows.py code_review /path/to/myproject
+  python workflows.py bug_hunt /path/to/myproject panic
+  python workflows.py docs /path/to/myproject
         """)
         sys.exit(1)
     
