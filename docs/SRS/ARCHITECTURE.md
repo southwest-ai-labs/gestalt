@@ -1,8 +1,8 @@
 # gestalt — SRS Architecture map
 
-> **Protocol:** GitCore 3.8.0 · **Version:** 2.0.0 · **Updated:** 2026-07-25
+> **Protocol:** GitCore 3.8.0 · **Version:** `1.0.0` · **MSRV:** Rust `1.89` · **Updated:** 2026-12-26
 
-## System context (v2.0 Router)
+## System context (v1.0.0 Router)
 
 ```
 ┌─────────────────────────────────────────────────────────┐
@@ -33,6 +33,23 @@
 5. GitCore protocol files always present
 6. Git worktree = isolation mechanism
 7. JSONL event log (not SurrealDB)
+
+## Workspace Crates (12 Active)
+
+| Crate | Responsibility |
+|-------|----------------|
+| `gestalt_core` | Core domain, VFS, LLM adapters, auth, registry |
+| `gestalt_cli` | CLI binary (`gestalt_cli`): `run`, `repl`, `bus`, `mcp`, `doctor` |
+| `gestalt_mcp` | Standalone MCP server (HTTP/SSE + stdio) |
+| `synapse-agentic` | Primitive agent tools and provider clients |
+| `gestalt-router` | Orchestration, worktrees, agent lifecycle, telemetry (`REQ-001`) |
+| `gestalt-merge` | 3-way merge engine (`REQ-003`) |
+| `gestalt-state` | SQLite `StateDb` + DashMap `MemState` (`REQ-002`) |
+| `gestalt-ws` | WebSocket timeline event broadcast |
+| `gestalt-search` | Local Tantivy BM25 full-text search (offline) |
+| `gestalt-proto` | Shared protocol types |
+| `gestalt-wasm` | WebAssembly interface/utilities (`wasm32-unknown-unknown`) |
+| `gestalt_acp` | Agent Client Protocol (ACP) for IDE integration |
 
 ## Components
 
