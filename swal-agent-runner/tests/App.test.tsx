@@ -139,4 +139,24 @@ describe("SWAL Agent Runner Universal Dashboard", () => {
     expect(screen.getByText("WASM Run Report Viewer")).toBeTruthy();
     expect(screen.getByRole("button", { name: /Spawn Parallel Run/i })).toBeTruthy();
   });
+
+  it("should expose accessible names, aria-expanded state, and aria-hidden icons on mobile drawer buttons", async () => {
+    render(<App />);
+    await screen.findByText(/Gestalt WASM Engine initialized successfully\./);
+
+    const openBtn = screen.getByRole("button", { name: "Open navigation menu" });
+    const closeBtn = screen.getByRole("button", { name: "Close navigation menu" });
+
+    expect(openBtn.getAttribute("type")).toBe("button");
+    expect(closeBtn.getAttribute("type")).toBe("button");
+    expect(openBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(openBtn.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
+    expect(closeBtn.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
+
+    fireEvent.click(openBtn);
+    expect(openBtn.getAttribute("aria-expanded")).toBe("true");
+
+    fireEvent.click(closeBtn);
+    expect(openBtn.getAttribute("aria-expanded")).toBe("false");
+  });
 });
