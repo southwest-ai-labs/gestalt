@@ -249,7 +249,8 @@ async fn approving_promotes_the_insight_to_the_bus_and_rejecting_does_not() {
     .await;
     assert_eq!(status, StatusCode::OK);
     let text = body.to_string();
-    assert_eq!(text.matches("insight_approved").count(), 1, "{text}");
+    assert_eq!(body["count"], 1, "{text}");
+    assert_eq!(body["events"][0]["event_type"], "insight_approved");
     assert!(text.contains("Use the small model for lookups"));
     assert!(!text.contains("Never run the tests"));
 }
