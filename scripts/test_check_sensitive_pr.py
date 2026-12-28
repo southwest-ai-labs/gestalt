@@ -58,11 +58,7 @@ class TestSensitivePRDetector(unittest.TestCase):
 
     def test_git_rename_detection_catches_renamed_test_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            repo = Path(tmpdir)
-            self._git(repo, "init")
-            self._git(repo, "config", "user.email", "test@example.com")
-            self._git(repo, "config", "user.name", "Test User")
-
+            repo = self._init_repo(tmpdir)
             test_file = repo / "gestalt-search" / "tests" / "query_test.rs"
             test_file.parent.mkdir(parents=True)
             test_file.write_text("#[test]\nfn it_works() { assert_eq!(2 + 2, 4); }\n", encoding="utf-8")
@@ -70,15 +66,13 @@ class TestSensitivePRDetector(unittest.TestCase):
             self._git(repo, "commit", "-m", "initial")
             base_sha = self._git(repo, "rev-parse", "HEAD")
 
-            # Rename the test file to a non-test-looking path to verify git rename detection.
             renamed = repo / "gestalt-search" / "src" / "query_helper.rs"
             renamed.parent.mkdir(parents=True, exist_ok=True)
             self._git(repo, "mv", str(test_file.relative_to(repo)), str(renamed.relative_to(repo)))
             self._git(repo, "commit", "-m", "rename test file")
             head_sha = self._git(repo, "rev-parse", "HEAD")
 
-            entries = detector.get_diff_entries(base_sha, head_sha, repo)
-            matches = detector.detect_sensitive_changes(entries)
+            matches = detector.detect_sensitive_changes(detector.get_diff_entries(base_sha, head_sha, repo))
             self.assertTrue(
                 any("[renamed-test-file]" in m and "query_test.rs -> gestalt-search/src/query_helper.rs" in m for m in matches),
                 f"Expected renamed-test-file match, got: {matches}",
@@ -86,11 +80,7 @@ class TestSensitivePRDetector(unittest.TestCase):
 
     def test_enforce_cli_fails_without_label_and_passes_with_label(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            repo = Path(tmpdir)
-            self._git(repo, "init")
-            self._git(repo, "config", "user.email", "test@example.com")
-            self._git(repo, "config", "user.name", "Test User")
-
+            repo = self._init_repo(tmpdir)
             auth_file = repo / "gestalt-ws" / "src" / "auth.rs"
             auth_file.parent.mkdir(parents=True)
             auth_file.write_text("pub fn check() -> bool { true }\n", encoding="utf-8")
@@ -103,27 +93,12 @@ class TestSensitivePRDetector(unittest.TestCase):
             self._git(repo, "commit", "-m", "edit auth")
             head_sha = self._git(repo, "rev-parse", "HEAD")
 
+            script = str(Path(__file__).resolve().parent / "check_sensitive_pr.py")
             gh_out = repo / "github_output.txt"
-            env = {
-                **os.environ,
-                "BASE_SHA": base_sha,
-                "HEAD_SHA": head_sha,
-                "PR_LABELS_JSON": "[]",
-            }
+            env = {**os.environ, "BASE_SHA": base_sha, "HEAD_SHA": head_sha, "PR_LABELS_JSON": "[]"}
             fail_run = subprocess.run(
-                [
-                    sys.executable,
-                    str(Path(__file__).resolve().parent / "check_sensitive_pr.py"),
-                    "--repo-root",
-                    str(repo),
-                    "--github-output",
-                    str(gh_out),
-                    "--enforce",
-                ],
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
+                [sys.executable, script, "--repo-root", str(repo), "--github-output", str(gh_out), "--enforce"],
+                env=env, capture_output=True, text=True, check=False,
             )
             self.assertEqual(fail_run.returncode, 1)
             self.assertIn("NEEDS-LABEL: full-ci", fail_run.stderr)
@@ -134,30 +109,21 @@ class TestSensitivePRDetector(unittest.TestCase):
 
             env["PR_LABELS_JSON"] = json.dumps([{"name": "full-ci"}])
             pass_run = subprocess.run(
-                [
-                    sys.executable,
-                    str(Path(__file__).resolve().parent / "check_sensitive_pr.py"),
-                    "--repo-root",
-                    str(repo),
-                    "--enforce",
-                ],
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
+                [sys.executable, script, "--repo-root", str(repo), "--enforce"],
+                env=env, capture_output=True, text=True, check=False,
             )
             self.assertEqual(pass_run.returncode, 0)
 
+    def _init_repo(self, tmpdir: str) -> Path:
+        repo = Path(tmpdir)
+        self._git(repo, "init")
+        self._git(repo, "config", "user.email", "test@example.com")
+        self._git(repo, "config", "user.name", "Test User")
+        return repo
+
     @staticmethod
     def _git(repo: Path, *args: str) -> str:
-        res = subprocess.run(
-            ["git", *args],
-            cwd=repo,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        return res.stdout.strip()
+        return subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
 
 
 if __name__ == "__main__":

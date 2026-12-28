@@ -1,20 +1,5 @@
 #!/usr/bin/env python3
-"""Sensitive PR change detector and full-ci label gate helper for gestalt.
-
-Inspects pull request diffs using `git diff --name-status -M -z` (with rename
-detection) to flag modifications to:
-  - authentication & bus security modules
-  - mesh networking & WebSocket/bus transport modules
-  - secrets filtering & public hygiene controls
-  - dependency manifests & cargo audit baselines
-  - consensus & cryptographic modules
-  - CI workflows & workflow security configs
-  - renamed test files (via git rename detection)
-
-Outputs `full_ci`, `sensitive`, and `sensitive_matches_json` for GitHub Actions,
-and optionally enforces the `full-ci` label gate with a `NEEDS-LABEL: full-ci`
-diagnostic.
-"""
+"""Sensitive PR change detector and full-ci label gate helper for gestalt."""
 
 from __future__ import annotations
 
@@ -42,107 +27,66 @@ class DiffEntry:
         return self.status.startswith("R")
 
 
-# Ordered category rules: (category_name, compiled_regex)
-SENSITIVE_PATH_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
-    (
-        "auth",
-        re.compile(
-            r"(?i)"
-            r"(^gestalt-ws/src/auth\.rs$"
-            r"|^gestalt-ws/tests/auth_test\.rs$"
-            r"|^gestalt_core/src/adapters/auth/"
-            r"|^gestalt-router/src/bus_security\.rs$"
-            r"|^\.gestalt/bus-security\.toml"
-            r"|^gestalt_cli/tests/bus_auth_test\.rs$"
-            r"|(^|/)[^/]*(auth|token|security)[^/]*$)"
+SENSITIVE_PATH_RULES: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (name, re.compile(pattern))
+    for name, pattern in (
+        (
+            "auth",
+            r"(?i)(^gestalt-ws/src/auth\.rs$|^gestalt-ws/tests/auth_test\.rs$"
+            r"|^gestalt_core/src/adapters/auth/|^gestalt-router/src/bus_security\.rs$"
+            r"|^\.gestalt/bus-security\.toml|^gestalt_cli/tests/bus_auth_test\.rs$"
+            r"|(^|/)[^/]*(auth|token|security)[^/]*$)",
         ),
-    ),
-    (
-        "mesh",
-        re.compile(
-            r"(?i)"
-            r"(^gestalt-ws/"
-            r"|^gestalt-router/src/(event_bus|ws)\.rs$"
-            r"|^gestalt_core/src/bus/"
-            r"|^gestalt_cli/src/bus\.rs$"
-            r"|^gestalt_cli/src/commands/bus_[^/]+\.rs$"
-            r"|^gestalt_swarm/"
-            r"|^skills/gestalt-agent-mesh/"
-            r"|(^|/)[^/]*mesh[^/]*)"
+        (
+            "mesh",
+            r"(?i)(^gestalt-ws/|^gestalt-router/src/(event_bus|ws)\.rs$"
+            r"|^gestalt_core/src/bus/|^gestalt_cli/src/bus\.rs$"
+            r"|^gestalt_cli/src/commands/bus_[^/]+\.rs$|^gestalt_swarm/"
+            r"|^skills/gestalt-agent-mesh/|(^|/)[^/]*mesh[^/]*)",
         ),
-    ),
-    (
-        "secrets",
-        re.compile(
-            r"(?i)"
-            r"(^gestalt-router/src/shadow/privacy\.rs$"
+        (
+            "secrets",
+            r"(?i)(^gestalt-router/src/shadow/privacy\.rs$"
             r"|^gestalt-router/tests/secret_filter_test\.rs$"
-            r"|^scripts/check-public-hygiene\.py$"
-            r"|(^|/)[^/]*(secret|redact)[^/]*)"
+            r"|^scripts/check-public-hygiene\.py$|(^|/)[^/]*(secret|redact)[^/]*)",
         ),
-    ),
-    (
-        "dependencies",
-        re.compile(
-            r"(?i)"
-            r"((^|/)Cargo\.(toml|lock)$"
-            r"|(^|/)package(-lock)?\.json$"
-            r"|^\.cargo/"
-            r"|^scripts/audit-cargo\.sh$"
-            r"|^shell\.nix$)"
+        (
+            "dependencies",
+            r"(?i)((^|/)Cargo\.(toml|lock)$|(^|/)package(-lock)?\.json$"
+            r"|^\.cargo/|^scripts/audit-cargo\.sh$|^shell\.nix$)",
         ),
-    ),
-    (
-        "consensus-crypto",
-        re.compile(
-            r"(?i)"
-            r"(^gestalt-router/src/consensus/"
-            r"|(^|/)[^/]*(consensus|crypto|signer)[^/]*)"
+        (
+            "consensus-crypto",
+            r"(?i)(^gestalt-router/src/consensus/|(^|/)[^/]*(consensus|crypto|signer)[^/]*)",
         ),
-    ),
-    (
-        "ci-workflows",
-        re.compile(
-            r"(?i)"
-            r"(^\.github/workflows/"
-            r"|^\.github/zizmor\.yml$"
-            r"|^\.github/dependabot\.yml$"
-            r"|^scripts/check_sensitive_pr\.py$)"
+        (
+            "ci-workflows",
+            r"(?i)(^\.github/workflows/|^\.github/zizmor\.yml$"
+            r"|^\.github/dependabot\.yml$|^scripts/check_sensitive_pr\.py$)",
         ),
-    ),
+    )
 )
 
 TEST_FILE_PATTERN = re.compile(
-    r"(?i)"
-    r"((^|/)tests?/"
-    r"|(^|/)[^/]*_test\.[^/]+$"
-    r"|(^|/)[^/]*\.test\.[^/]+$"
-    r"|(^|/)test_[^/]+\.[^/]+$"
-    r"|(^|/)[^/]*_spec\.[^/]+$"
-    r"|(^|/)[^/]*\.spec\.[^/]+$)"
+    r"(?i)((^|/)tests?/|(^|/)[^/]*_test\.[^/]+$|(^|/)[^/]*\.test\.[^/]+$"
+    r"|(^|/)test_[^/]+\.[^/]+$|(^|/)[^/]*_spec\.[^/]+$|(^|/)[^/]*\.spec\.[^/]+$)"
 )
 
 
 def is_test_file(path: str) -> bool:
-    normalized = path.replace("\\", "/")
-    return bool(TEST_FILE_PATTERN.search(normalized))
+    return bool(TEST_FILE_PATTERN.search(path.replace("\\", "/")))
 
 
 def classify_path(path: str) -> list[str]:
     normalized = path.replace("\\", "/")
-    categories: list[str] = []
-    for category, pattern in SENSITIVE_PATH_RULES:
-        if pattern.search(normalized):
-            categories.append(category)
-    return categories
+    return [cat for cat, pattern in SENSITIVE_PATH_RULES if pattern.search(normalized)]
 
 
 def parse_git_diff_z(raw: bytes) -> list[DiffEntry]:
     """Parse `git diff --name-status -M -z` output into DiffEntry objects."""
     tokens = [tok.decode("utf-8", errors="surrogateescape") for tok in raw.split(b"\0")]
     entries: list[DiffEntry] = []
-    idx = 0
-    total = len(tokens)
+    idx, total = 0, len(tokens)
     while idx < total:
         status = tokens[idx]
         if not status:
@@ -151,36 +95,23 @@ def parse_git_diff_z(raw: bytes) -> list[DiffEntry]:
         if status.startswith(("R", "C")):
             if idx + 2 >= total:
                 raise ValueError(f"Malformed git diff -z rename entry at index {idx}: {status!r}")
-            old_path = tokens[idx + 1]
-            new_path = tokens[idx + 2]
-            entries.append(DiffEntry(status=status, path=new_path, old_path=old_path))
+            entries.append(DiffEntry(status=status, path=tokens[idx + 2], old_path=tokens[idx + 1]))
             idx += 3
         else:
             if idx + 1 >= total:
                 raise ValueError(f"Malformed git diff -z entry at index {idx}: {status!r}")
-            path = tokens[idx + 1]
-            entries.append(DiffEntry(status=status, path=path))
+            entries.append(DiffEntry(status=status, path=tokens[idx + 1]))
             idx += 2
     return entries
 
 
 def get_diff_entries(base_sha: str, head_sha: str, repo_root: Path) -> list[DiffEntry]:
     """Run git diff with rename detection between base_sha and head_sha."""
-    three_dot = subprocess.run(
-        ["git", "diff", "--name-status", "-M", "-z", f"{base_sha}...{head_sha}"],
-        cwd=repo_root,
-        capture_output=True,
-        check=False,
-    )
+    cmd = ["git", "diff", "--name-status", "-M", "-z"]
+    three_dot = subprocess.run([*cmd, f"{base_sha}...{head_sha}"], cwd=repo_root, capture_output=True, check=False)
     if three_dot.returncode == 0:
         return parse_git_diff_z(three_dot.stdout)
-
-    two_dot = subprocess.run(
-        ["git", "diff", "--name-status", "-M", "-z", base_sha, head_sha],
-        cwd=repo_root,
-        capture_output=True,
-        check=True,
-    )
+    two_dot = subprocess.run([*cmd, base_sha, head_sha], cwd=repo_root, capture_output=True, check=True)
     return parse_git_diff_z(two_dot.stdout)
 
 
@@ -189,28 +120,22 @@ def detect_sensitive_changes(entries: Iterable[DiffEntry]) -> list[str]:
     matches: list[str] = []
     seen: set[str] = set()
 
+    def record(item: str) -> None:
+        if item not in seen:
+            seen.add(item)
+            matches.append(item)
+
     for entry in entries:
         if entry.is_rename and entry.old_path is not None:
             if is_test_file(entry.old_path) or is_test_file(entry.path):
-                record = f"[renamed-test-file] {entry.old_path} -> {entry.path}"
-                if record not in seen:
-                    seen.add(record)
-                    matches.append(record)
-
+                record(f"[renamed-test-file] {entry.old_path} -> {entry.path}")
             categories = sorted(set(classify_path(entry.old_path) + classify_path(entry.path)))
             if categories:
-                record = f"[{', '.join(categories)}] {entry.old_path} -> {entry.path}"
-                if record not in seen:
-                    seen.add(record)
-                    matches.append(record)
+                record(f"[{', '.join(categories)}] {entry.old_path} -> {entry.path}")
         else:
             categories = classify_path(entry.path)
             if categories:
-                record = f"[{', '.join(categories)}] {entry.path}"
-                if record not in seen:
-                    seen.add(record)
-                    matches.append(record)
-
+                record(f"[{', '.join(categories)}] {entry.path}")
     return matches
 
 
@@ -221,12 +146,11 @@ def has_full_ci_label(labels_json: str) -> bool:
     parsed = json.loads(labels_json)
     if not isinstance(parsed, list):
         return False
-    for item in parsed:
-        if isinstance(item, dict) and str(item.get("name", "")).strip() == FULL_CI_LABEL:
-            return True
-        if isinstance(item, str) and item.strip() == FULL_CI_LABEL:
-            return True
-    return False
+    return any(
+        (isinstance(item, dict) and str(item.get("name", "")).strip() == FULL_CI_LABEL)
+        or (isinstance(item, str) and item.strip() == FULL_CI_LABEL)
+        for item in parsed
+    )
 
 
 def format_gate_failure(matches: Sequence[str]) -> str:
@@ -234,18 +158,13 @@ def format_gate_failure(matches: Sequence[str]) -> str:
         "NEEDS-LABEL: full-ci",
         "",
         "Sensitive changes detected in this pull request require the `full-ci` label before merging:",
+        *(f"  - {item}" for item in matches),
+        "",
+        "How to unblock:",
+        "  1. A maintainer reviews the sensitive changes above.",
+        "  2. Apply the `full-ci` label to this pull request.",
+        "  3. Applying `full-ci` automatically triggers a fresh CI run with full test expansion.",
     ]
-    for item in matches:
-        lines.append(f"  - {item}")
-    lines.extend(
-        [
-            "",
-            "How to unblock:",
-            "  1. A maintainer reviews the sensitive changes above.",
-            "  2. Apply the `full-ci` label to this pull request.",
-            "  3. Applying `full-ci` automatically triggers a fresh CI run with full test expansion.",
-        ]
-    )
     return "\n".join(lines)
 
 
@@ -262,16 +181,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--head-sha", default=os.environ.get("HEAD_SHA", ""))
     parser.add_argument("--repo-root", default=".")
     parser.add_argument("--github-output", default=os.environ.get("GITHUB_OUTPUT", ""))
-    parser.add_argument(
-        "--enforce",
-        action="store_true",
-        help="Exit non-zero with NEEDS-LABEL: full-ci when sensitive changes lack full-ci.",
-    )
+    parser.add_argument("--enforce", action="store_true", help="Exit 1 with NEEDS-LABEL: full-ci if ungated.")
     args = parser.parse_args(argv)
 
-    labels_json = os.environ.get("PR_LABELS_JSON", "[]")
-    full_ci = has_full_ci_label(labels_json)
-
+    full_ci = has_full_ci_label(os.environ.get("PR_LABELS_JSON", "[]"))
     if not args.base_sha or not args.head_sha:
         print("Error: BASE_SHA and HEAD_SHA are required.", file=sys.stderr)
         return 2
@@ -279,7 +192,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     entries = get_diff_entries(args.base_sha, args.head_sha, Path(args.repo_root).resolve())
     matches = detect_sensitive_changes(entries)
     sensitive = bool(matches)
-
     if args.github_output:
         write_github_output(Path(args.github_output), full_ci=full_ci, sensitive=sensitive, matches=matches)
 
@@ -287,11 +199,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"sensitive changes detected: {str(sensitive).lower()} ({len(matches)} match(es))")
     for item in matches:
         print(f"  - {item}")
-
     if args.enforce and sensitive and not full_ci:
         print("\n" + format_gate_failure(matches), file=sys.stderr)
         return 1
-
     return 0
 
 
