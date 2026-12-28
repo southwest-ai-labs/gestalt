@@ -209,7 +209,9 @@ async fn test_xavier_cli_search_add_stats_and_cycle_with_valid_token() {
     let captured_add = state.last_add_body.lock().unwrap().clone().unwrap();
     assert_eq!(captured_add["content"], "remember this");
     assert_eq!(captured_add["path"], "gestalt/test/1");
-    assert_eq!(captured_add["kind"], "decision");
+    assert!(captured_add.get("kind").is_none());
+    assert_eq!(captured_add["metadata"]["kind"], "decision");
+    assert_eq!(captured_add["metadata"]["gestalt_kind"], "decision");
 
     // 3. Stats (must hit GET /v1/stats, not /v1/memories/search)
     let stats_out = run_gestalt_xavier(&url, Some(token), &["xavier", "stats"]).await;
