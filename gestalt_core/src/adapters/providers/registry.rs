@@ -6,8 +6,10 @@
 //! and ranks the result against a list of required
 //! [`Capability`](crate::domain::capabilities::Capability)s.
 
+use crate::binary::{resolve_binary_in_dirs, PlatformMode};
 use crate::domain::capabilities::{Capability, ProviderCapabilities};
 use std::cmp::Ordering;
+use std::ffi::OsStr;
 use std::path::PathBuf;
 
 /// Constructor returning the default [`ProviderCapabilities`] of a provider.
@@ -74,14 +76,15 @@ impl ProviderRegistry {
     /// permission bit is checked (that is the OS's job when the provider is
     /// actually launched).
     ///
-    /// Binary names are probed verbatim (Unix-style, no `.exe` suffix), which
-    /// matches the platforms Gestalt targets.
+    /// On Windows, bare binary names are expanded using `PATHEXT` (defaulting
+    /// to `.COM`, `.EXE`, `.BAT`, and `.CMD`); on Unix, exact names are probed.
     pub fn discover() -> Self {
         let directories: Vec<PathBuf> = match std::env::var_os("PATH") {
             Some(path) => std::env::split_paths(&path).collect(),
             None => Vec::new(),
         };
-        Self::scan(&directories)
+        let pathext = std::env::var_os("PATHEXT");
+        Self::scan_with(&directories, pathext.as_deref(), PlatformMode::current())
     }
 
     /// Builds a registry by scanning exactly the given directories, in order.
@@ -89,8 +92,19 @@ impl ProviderRegistry {
     /// This is the deterministic, `PATH`-independent entry point used by tests
     /// and by callers that manage their own toolchain directories.
     pub fn from_path_list(entries: &[&str]) -> Self {
+        let pathext = std::env::var_os("PATHEXT");
+        Self::from_path_list_with(entries, pathext.as_deref(), PlatformMode::current())
+    }
+
+    /// Builds a registry by scanning `entries` with explicit `PATHEXT` and
+    /// [`PlatformMode`] settings (never reads process environment variables).
+    pub fn from_path_list_with(
+        entries: &[&str],
+        pathext: Option<&OsStr>,
+        platform: PlatformMode,
+    ) -> Self {
         let directories: Vec<PathBuf> = entries.iter().map(PathBuf::from).collect();
-        Self::scan(&directories)
+        Self::scan_with(&directories, pathext, platform)
     }
 
     /// Shared scanning logic for [`ProviderRegistry::discover`] and
@@ -98,15 +112,13 @@ impl ProviderRegistry {
     ///
     /// For each known provider the directories are probed in order and the
     /// first hit wins, so a duplicated `PATH` entry cannot produce duplicates.
-    fn scan(directories: &[PathBuf]) -> Self {
+    fn scan_with(directories: &[PathBuf], pathext: Option<&OsStr>, platform: PlatformMode) -> Self {
         let mut registry = Self::new();
         for (name, constructor) in KNOWN_PROVIDERS {
-            for directory in directories {
-                let candidate = directory.join(name);
-                if candidate.is_file() {
-                    registry.register(RegisteredProvider::new(name, candidate, constructor()));
-                    break;
-                }
+            if let Ok(candidate) =
+                resolve_binary_in_dirs(name, directories, pathext, platform, false)
+            {
+                registry.register(RegisteredProvider::new(name, candidate, constructor()));
             }
         }
         registry
@@ -459,6 +471,28 @@ mod tests {
         assert_eq!(
             registry.select_for(&[]).map(|p| p.name.as_str()),
             Some("free")
+        );
+    }
+
+    #[test]
+    fn from_path_list_with_windows_pathext_discovers_and_deduplicates() {
+        let (d1, p1) = fake_bin_dir(&["claude.cmd", "claude.exe"]);
+        let (d2, p2) = fake_bin_dir(&["claude.bat", "opencode.bat"]);
+        let reg = ProviderRegistry::from_path_list_with(&[&p1, &p2], None, PlatformMode::Windows);
+        assert_eq!(reg.len(), 2);
+        assert_eq!(
+            reg.get("claude").unwrap().binary_path,
+            d1.path().join("claude.exe")
+        );
+        assert_eq!(
+            reg.get("opencode").unwrap().binary_path,
+            d2.path().join("opencode.bat")
+        );
+        let pe = Some(OsStr::new(".CMD;.EXE"));
+        let custom = ProviderRegistry::from_path_list_with(&[&p1], pe, PlatformMode::Windows);
+        assert_eq!(
+            custom.get("claude").unwrap().binary_path,
+            d1.path().join("claude.cmd")
         );
     }
 
