@@ -10,10 +10,23 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 
 use crate::tools::err_result;
 use gestalt_core::application::agent::tools::{
-    validate_argument_path_in_dir, validate_program_args, STRIPPED_ENV_VARS,
+    apply_git_hardening_args, harden_command_env, validate_argument_path_in_dir,
+    validate_program_args,
 };
 
 pub const FORBIDDEN_METACHARS: &[char] = &[';', '|', '&', '$', '(', ')', '`', '>', '<', '\n', '\r'];
+
+fn check_forbidden_metachars(value: &str, label: &str) -> Result<(), String> {
+    for c in value.chars() {
+        if FORBIDDEN_METACHARS.contains(&c) {
+            return Err(format!(
+                "{} contains forbidden shell metacharacter: {:?}",
+                label, c
+            ));
+        }
+    }
+    Ok(())
+}
 pub const MAX_OUTPUT_BYTES: usize = 1024 * 1024; // 1 MiB
 pub const TRUNCATION_WARNING: &str = "\n[WARNING: Output exceeded 1 MiB limit and was truncated]\n";
 pub const DEFAULT_ALLOWED_COMMANDS: &[&str] =
@@ -178,7 +191,15 @@ pub async fn execute_allowlisted_command(
     cwd_arg: Option<&str>,
     timeout_duration: Duration,
 ) -> CallToolResult {
-    // 1. Enforce command allowlist
+    // 1. Enforce metacharacter rejection on binary and every argument, plus command allowlist
+    if let Err(e) = check_forbidden_metachars(binary, "Program") {
+        return err_result(e);
+    }
+    for arg in args {
+        if let Err(e) = check_forbidden_metachars(arg, "Argument") {
+            return err_result(e);
+        }
+    }
     let allowed = get_allowed_commands();
     if !is_command_allowed(binary, &allowed) {
         return err_result(format!(
@@ -213,14 +234,15 @@ pub async fn execute_allowlisted_command(
 
     // 4. Spawn structured process without shell interpolation, stripping helper/override env vars
     let mut cmd = tokio::process::Command::new(binary);
+    if bare_name == "git" {
+        apply_git_hardening_args(&mut cmd, args);
+    }
     cmd.args(args)
         .current_dir(&execution_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    for var in STRIPPED_ENV_VARS {
-        cmd.env_remove(var);
-    }
+    harden_command_env(&mut cmd);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -376,6 +398,11 @@ impl ToolHandler for GestaltRunStreamHandler {
                         .collect::<Vec<String>>()
                 })
                 .unwrap_or_default();
+            for arg in &args_vec {
+                if let Err(e) = check_forbidden_metachars(arg, "Argument") {
+                    return Ok(err_result(e));
+                }
+            }
             (prog_trimmed.to_string(), args_vec)
         } else if let Some(cmd) = arguments.get("command").and_then(|v| v.as_str()) {
             if cmd.trim().is_empty() {
