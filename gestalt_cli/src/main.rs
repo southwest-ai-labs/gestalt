@@ -11,6 +11,7 @@ pub mod api_routes;
 pub mod admin_telemetry;
 mod agent_wrapper;
 mod bus;
+mod bus_auth;
 mod chain;
 pub mod commands;
 mod config;
