@@ -142,12 +142,15 @@ async fn test_agent_exec_trace_lifecycle() {
         !archives.is_empty(),
         "Mock server should receive run archive"
     );
-    let has_run_result = archives
-        .iter()
-        .any(|arch| arch.get("kind").and_then(|k| k.as_str()) == Some("run_result"));
+    let has_run_result = archives.iter().any(|arch| {
+        arch.get("kind").is_none()
+            && arch["metadata"]["kind"] == "event"
+            && arch["metadata"]["evidence_kind"] == "execution_trace"
+            && arch["metadata"]["gestalt_kind"] == "run_result"
+    });
     assert!(
         has_run_result,
-        "Mock server did not receive run_result archive"
+        "Mock server did not receive canonical run_result archive"
     );
 
     // Clean up environment and files

@@ -477,6 +477,17 @@ impl Router {
             .map_err(|e| {
                 RouterError::InvalidSpec(format!("Failed to create run in StateDb: {}", e))
             })?;
+        let repo_root_init =
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let repo_root_str = repo_root_init.to_string_lossy().to_string();
+        let _ = self.state_db.update_run_git_metadata(
+            &run_id_str,
+            Some(&spec.base_ref),
+            spec.integration_branch.as_deref(),
+            None,
+            None,
+            Some(&repo_root_str),
+        );
 
         // Track the active run so a cancellation can finalize it.
         self.is_run_cancelled
@@ -691,6 +702,7 @@ impl Router {
                         changed_files: Vec::new(),
                         run_id: Some(run_id_clone),
                         worktree_path: Some(wt_path.to_string_lossy().to_string()),
+                        log_path: None,
                     });
                 }
                 // Set agent state to Running in MemState
@@ -781,6 +793,7 @@ impl Router {
                         changed_files: Vec::new(),
                         run_id: run_result.run_id,
                         worktree_path: run_result.worktree_path,
+                        log_path: run_result.log_path,
                     });
                 }
 
@@ -924,6 +937,7 @@ impl Router {
         let mut merged_branches = Vec::new();
         let mut review_blocked_branches: Vec<String> = Vec::new();
         let mut conflicts = Vec::new();
+        let mut merged_commit_sha: Option<String> = None;
 
         let branches_to_merge: Vec<(String, String)> = agent_results
             .iter()
@@ -1024,13 +1038,20 @@ impl Router {
                     merged_branches = queue.merged_branches.clone();
                     conflicts = queue.conflicts.clone();
 
-                    if let Err(e) = queue.finish(spec.integration_branch.as_deref()) {
-                        let _ = self.worktrees.cleanup_worktree(&integrate_wt_path).await;
-                        // Cleanup other worktrees
-                        for wt in &created_wts {
-                            let _ = self.worktrees.cleanup_worktree(wt).await;
-                        }
-                        return Err(e);
+                    match queue.finish(spec.integration_branch.as_deref()) {
+                        Ok(final_sha) => {
+                            if !final_sha.trim().is_empty() {
+                                merged_commit_sha = Some(final_sha);
+                            }
+                        },
+                        Err(e) => {
+                            let _ = self.worktrees.cleanup_worktree(&integrate_wt_path).await;
+                            // Cleanup other worktrees
+                            for wt in &created_wts {
+                                let _ = self.worktrees.cleanup_worktree(wt).await;
+                            }
+                            return Err(e);
+                        },
                     }
 
                     let _ = self.worktrees.cleanup_worktree(&integrate_wt_path).await;
@@ -1124,6 +1145,16 @@ impl Router {
             success: true,
             review_blocked_branches: review_blocked_branches.clone(),
         };
+        if let Ok(report_json) = serde_json::to_string(&report) {
+            let _ = self.state_db.update_run_git_metadata(
+                &run_id_str,
+                Some(&spec.base_ref),
+                spec.integration_branch.as_deref(),
+                merged_commit_sha.as_deref(),
+                Some(&report_json),
+                Some(&repo_root_str),
+            );
+        }
         let content =
             serde_json::to_string_pretty(&report.to_json()).unwrap_or_else(|_| "{}".to_string());
 
@@ -1732,6 +1763,7 @@ mod retry_tests {
             duration_ms: 0,
             run_id: None,
             worktree_path: None,
+            log_path: None,
         }
     }
 

@@ -127,6 +127,19 @@ pub fn redact_ws_event(event: WsEvent) -> WsEvent {
             path,
             message: redact(&message),
         },
+        WsEvent::AgentLog {
+            run_id,
+            agent_id,
+            stream,
+            line,
+            timestamp,
+        } => WsEvent::AgentLog {
+            run_id,
+            agent_id,
+            stream,
+            line: redact(&line),
+            timestamp,
+        },
         other => other,
     }
 }
@@ -475,5 +488,38 @@ mod tests {
         assert!(path.starts_with("gestalt/bus/executions/"));
         assert!(path.ends_with("-run-1"));
         assert!(!path.contains(' '));
+    }
+
+    #[test]
+    fn redact_ws_event_redacts_agent_log_secrets() {
+        let ev = WsEvent::AgentLog {
+            run_id: "run-42".into(),
+            agent_id: "agent-0".into(),
+            stream: "stderr".into(),
+            line: "auth failed with api_key=supersecret123 and ghp_abc123XYZ and sk-proj_999"
+                .into(),
+            timestamp: "2026-12-27T00:00:00Z".into(),
+        };
+
+        let redacted = redact_ws_event(ev);
+        match redacted {
+            WsEvent::AgentLog {
+                run_id,
+                agent_id,
+                stream,
+                line,
+                timestamp,
+            } => {
+                assert_eq!(run_id, "run-42");
+                assert_eq!(agent_id, "agent-0");
+                assert_eq!(stream, "stderr");
+                assert_eq!(timestamp, "2026-12-27T00:00:00Z");
+                assert!(!line.contains("supersecret123"));
+                assert!(!line.contains("ghp_abc123XYZ"));
+                assert!(!line.contains("sk-proj_999"));
+                assert!(line.contains("[REDACTED]"));
+            },
+            other => panic!("Expected AgentLog, got {:?}", other),
+        }
     }
 }
