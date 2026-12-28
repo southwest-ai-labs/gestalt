@@ -338,32 +338,7 @@ impl AgentWrapper {
         let elapsed = start.elapsed();
         let duration_ms = elapsed.as_millis() as u64;
 
-        let (status, stdout_str, stderr_str, state_str, exit_code) = match run_res {
-            Ok((exit_status, stdout, stderr)) => {
-                let state = if exit_status.success() {
-                    "Success"
-                } else {
-                    "Crashed"
-                };
-                (exit_status, stdout, stderr, state, exit_status.code())
-            },
-            Err(e) => {
-                // Timeout or error: obtain a non-zero exit status dynamically
-                if e.contains("Timeout") {
-                    let mut dcmd = std::process::Command::new("false");
-                    let dstatus = dcmd
-                        .status()
-                        .unwrap_or_else(|_| std::process::ExitStatus::default());
-                    (dstatus, String::new(), e.clone(), "Timeout", None)
-                } else {
-                    let mut dcmd = std::process::Command::new("false");
-                    let dstatus = dcmd
-                        .status()
-                        .unwrap_or_else(|_| std::process::ExitStatus::default());
-                    (dstatus, String::new(), e.clone(), "Crashed", None)
-                }
-            },
-        };
+        let (status, stdout_str, stderr_str, state_str, exit_code) = classify_trace_result(run_res);
 
         // Emit run_finished BusEvent
         let finish_summary = format!(
@@ -714,6 +689,51 @@ fn parse_hunk_header(header: &str) -> Option<(usize, usize, usize, usize)> {
     let (new_start, new_count) = parse_range(new_part)?;
 
     Some((old_start, old_count, new_start, new_count))
+}
+
+/// Construct an explicit non-zero [`std::process::ExitStatus`] without spawning
+/// external Unix commands or falling back to `ExitStatus::default()` (exit code 0).
+fn failure_exit_status(code: i32) -> std::process::ExitStatus {
+    let non_zero = if (code & 0xff) == 0 { 1 } else { code };
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw((non_zero & 0xff) << 8)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(non_zero as u32)
+    }
+}
+
+fn classify_trace_result(
+    run_res: Result<(std::process::ExitStatus, String, String), String>,
+) -> (
+    std::process::ExitStatus,
+    String,
+    String,
+    &'static str,
+    Option<i32>,
+) {
+    match run_res {
+        Ok((s, out, err)) => (
+            s,
+            out,
+            err,
+            if s.success() { "Success" } else { "Crashed" },
+            s.code(),
+        ),
+        Err(e) => {
+            let (code, state) = if e.contains("Timeout") {
+                (124, "Timeout")
+            } else {
+                (1, "Crashed")
+            };
+            let status = failure_exit_status(code);
+            (status, String::new(), e, state, status.code())
+        },
+    }
 }
 
 /// Split a command string into (program, args) by whitespace.
@@ -1188,5 +1208,26 @@ mod tests {
         let (prog, args) = split_command("agy --file main.rs fix");
         assert_eq!(prog, "agy");
         assert_eq!(args, vec!["--file", "main.rs", "fix"]);
+    }
+
+    #[test]
+    fn test_failure_status_and_trace_classification_never_return_zero() {
+        for input in [0, 1, 124, 256] {
+            let status = failure_exit_status(input);
+            assert!(!status.success() && status.code() != Some(0));
+        }
+        let (ts, _, terr, tstate, tcode) = classify_trace_result(Err("Timeout reached".into()));
+        assert_eq!(
+            (tstate, ts.success(), ts.code(), tcode),
+            ("Timeout", false, Some(124), Some(124))
+        );
+        assert!(terr.contains("Timeout"));
+
+        let (cs, _, cerr, cstate, ccode) = classify_trace_result(Err("stream error".into()));
+        assert_eq!(
+            (cstate, cs.success(), cs.code(), ccode),
+            ("Crashed", false, Some(1), Some(1))
+        );
+        assert!(cerr.contains("stream error"));
     }
 }
