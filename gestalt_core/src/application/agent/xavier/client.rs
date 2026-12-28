@@ -22,6 +22,7 @@ pub struct SearchRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct SearchResponse {
+    #[serde(default)]
     pub count: usize,
     pub results: Vec<MemoryResult>,
 }
@@ -69,6 +70,7 @@ pub struct AddMemoryRequest {
 #[derive(Debug, Deserialize)]
 pub struct AddMemoryResponse {
     pub id: String,
+    #[serde(default)]
     pub status: String,
 }
 
@@ -269,8 +271,10 @@ impl XavierClient {
             .send()
             .await?;
 
-        if !resp.status().is_success() {
-            anyhow::bail!("Xavier search failed: {}", resp.status());
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            anyhow::bail!("{}", classify_http_error("search", status, &body));
         }
 
         Ok(resp.json().await?)
@@ -299,8 +303,10 @@ impl XavierClient {
             .send()
             .await?;
 
-        if !resp.status().is_success() {
-            anyhow::bail!("Xavier add failed: {}", resp.status());
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            anyhow::bail!("{}", classify_http_error("add", status, &body));
         }
 
         Ok(resp.json().await?)
@@ -764,5 +770,69 @@ mod tests {
         assert_eq!(stats.total_pages, 0);
         assert_eq!(stats.version, "0.2.30");
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_search_deserializes_full_mode_without_count() {
+        let body = r#"{"results":[{"id":"mem-1","memory":"first line\nsecond line","metadata":{"kind":"execution"}}]}"#;
+        let (url, handle) = spawn_single_json(200, body.to_string()).await;
+        let client = XavierClient::new(url, "tok".into()).unwrap();
+        let resp = client.search("first", 5, "full").await.unwrap();
+        assert_eq!(resp.count, 0);
+        assert_eq!(resp.results.len(), 1);
+        assert_eq!(resp.results[0].id, "mem-1");
+        assert_eq!(resp.results[0].text(), "first line\nsecond line");
+        assert_eq!(resp.results[0].metadata["kind"].as_str(), Some("execution"));
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_search_and_add_classify_auth_and_server_errors_without_leaking_token() {
+        let secret = "super-secret-token-should-never-leak";
+        for (status, expected_code, expect_auth) in [
+            (401u16, "401", true),
+            (403u16, "403", true),
+            (500u16, "500", false),
+        ] {
+            let body = r#"{"error":"request rejected"}"#;
+            let (url, handle) = spawn_single_json(status, body.to_string()).await;
+            let client = XavierClient::new(url, secret.into()).unwrap();
+            let err = client.search("q", 5, "full").await.unwrap_err().to_string();
+            assert!(err.contains(expected_code), "missing status in: {err}");
+            assert!(!err.contains(secret), "secret token leaked in: {err}");
+            if expect_auth {
+                assert!(err.contains("AUTH_FAILED"), "missing AUTH_FAILED in: {err}");
+            } else {
+                assert!(
+                    err.contains("server error"),
+                    "missing server error in: {err}"
+                );
+            }
+            handle.abort();
+
+            let (url, handle) = spawn_single_json(status, body.to_string()).await;
+            let client = XavierClient::new(url, secret.into()).unwrap();
+            let err = client
+                .add(
+                    "content",
+                    "gestalt/test/1",
+                    "execution",
+                    serde_json::json!({}),
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(expected_code), "missing status in: {err}");
+            assert!(!err.contains(secret), "secret token leaked in: {err}");
+            if expect_auth {
+                assert!(err.contains("AUTH_FAILED"), "missing AUTH_FAILED in: {err}");
+            } else {
+                assert!(
+                    err.contains("server error"),
+                    "missing server error in: {err}"
+                );
+            }
+            handle.abort();
+        }
     }
 }

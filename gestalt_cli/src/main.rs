@@ -877,8 +877,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let url = args.url.unwrap_or_else(|| config.mcp.server_url.clone());
     let default_db = "tasks.json";
 
-    let xavier_url = std::env::var("XAVIER_URL").unwrap_or_else(|_| "http://127.0.0.1:8006".into());
-
     info!("Gestalt CLI starting with URL: {}", url);
 
     // Create blocking HTTP client inside spawn_blocking to avoid nested tokio runtime
@@ -1559,23 +1557,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
 
         Commands::Xavier { action } => {
+            let client = XavierClient::from_env();
             match action {
                 XavierAction::Search { query, limit } => {
-                    let client = reqwest::Client::new();
-                    let resp = client
-                        .post(format!("{}/v1/memories/search", xavier_url))
-                        .json(&serde_json::json!({"query": query, "limit": limit}))
-                        .send()
-                        .await?;
-                    let body: serde_json::Value = resp.json().await?;
-                    let empty_results = vec![];
-                    let results = body["results"].as_array().unwrap_or(&empty_results);
-                    println!("Xavier Search ({} results):", results.len());
-                    for (i, r) in results.iter().enumerate() {
-                        let mem = r["memory"].as_str().unwrap_or("");
-                        let kind = r["metadata"]["kind"].as_str().unwrap_or("?");
+                    let resp = client.search(&query, limit, "full").await?;
+                    println!("Xavier Search ({} results):", resp.results.len());
+                    for (i, r) in resp.results.iter().enumerate() {
+                        let mem = r.text();
+                        let kind = r.metadata["kind"].as_str().unwrap_or("?");
                         let first_line = mem.lines().next().unwrap_or("");
-                        let preview = first_line.get(0..80.min(first_line.len())).unwrap_or("");
+                        let preview: String = first_line.chars().take(80).collect();
                         println!(" {}. [{}] {}", i + 1, kind, preview);
                     }
                 },
@@ -1584,25 +1575,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     path,
                     kind,
                 } => {
-                    let client = reqwest::Client::new();
                     let resp = client
-                        .post(format!("{}/v1/memories", xavier_url))
-                        .json(&serde_json::json!({"content": content, "path": path, "kind": kind}))
-                        .send()
+                        .add(&content, &path, &kind, serde_json::json!({}))
                         .await?;
-                    let body: serde_json::Value = resp.json().await?;
-                    println!("Archived: {}", body["id"].as_str().unwrap_or("ok"));
+                    println!("Archived: {}", resp.id);
                 },
                 XavierAction::Stats => {
-                    let client = reqwest::Client::new();
-                    let resp = client
-                        .post(format!("{}/v1/memories/search", xavier_url))
-                        .json(&serde_json::json!({"query": "", "limit": 0}))
-                        .send()
-                        .await?;
-                    let body: serde_json::Value = resp.json().await?;
-                    let count = body["results"].as_array().map(|a| a.len()).unwrap_or(0);
-                    println!("Xavier: {} memories found", count);
+                    let stats = client.stats().await?;
+                    println!("Xavier: {} memories found", stats.total_memories);
                 },
                 XavierAction::Cycle {
                     task,
@@ -1654,22 +1634,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     state = AgentState::Running;
                     println!("Cycle state: {:?} — PRE phase", state);
 
-                    let client = reqwest::Client::new();
-                    let resp = client
-                        .post(format!("{}/v1/memories/search", xavier_url))
-                        .json(&serde_json::json!({"query": &task, "limit": 3}))
-                        .send()
-                        .await?;
-                    let search_body: serde_json::Value = resp.json().await?;
-                    let empty_vec = vec![];
-                    let search_results = search_body["results"].as_array().unwrap_or(&empty_vec);
-                    let result_count = search_results.len();
+                    let search_resp = client.search(&task, 3, "full").await?;
+                    let result_count = search_resp.results.len();
 
                     // Build readable search context for archive
                     let mut search_context = String::new();
-                    for (i, r) in search_results.iter().enumerate() {
-                        let mem = r["memory"].as_str().unwrap_or("");
-                        let kind = r["metadata"]["kind"].as_str().unwrap_or("?");
+                    for (i, r) in search_resp.results.iter().enumerate() {
+                        let mem = r.text();
+                        let kind = r.metadata["kind"].as_str().unwrap_or("?");
                         let preview = mem.lines().next().unwrap_or("");
                         search_context.push_str(&format!("  {}. [{}] {}\n", i + 1, kind, preview));
                     }
@@ -1858,25 +1830,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         state,
                     );
 
-                    let archive_body = serde_json::json!({
-                        "content": archive_content,
-                        "path": format!("gestalt/cycle/{}", timestamp),
-                        "kind": "execution"
-                    });
-
+                    let archive_path = format!("gestalt/cycle/{}", timestamp);
                     let archive_result = client
-                        .post(format!("{}/v1/memories", xavier_url))
-                        .json(&archive_body)
-                        .send()
+                        .add(
+                            &archive_content,
+                            &archive_path,
+                            "execution",
+                            serde_json::json!({}),
+                        )
                         .await;
 
                     match archive_result {
                         Ok(resp) => {
-                            let body: serde_json::Value = resp.json().await.unwrap_or_default();
-                            println!(
-                                "POST: archived (id={})",
-                                body["id"].as_str().unwrap_or("ok")
-                            );
+                            println!("POST: archived (id={})", resp.id);
                         },
                         Err(e) => {
                             eprintln!("POST archive failed: {}", e);
