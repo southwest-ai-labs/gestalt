@@ -94,6 +94,14 @@ pub enum WsEvent {
         path: String,
         message: String,
     },
+    /// A live log line emitted by a running agent's stdout or stderr.
+    AgentLog {
+        run_id: String,
+        agent_id: String,
+        stream: String,
+        line: String,
+        timestamp: String,
+    },
 }
 
 impl WsEvent {
@@ -274,17 +282,11 @@ impl WsServer {
         (server, rx)
     }
 
-    /// Start the WebSocket server on `addr`.
-    ///
-    /// Spawns a background task that accepts incoming TCP connections
-    /// and upgrades them to WebSocket. Each connected client receives
-    /// all future [`broadcast`](Self::broadcast) events.
-    pub async fn bind(addr: SocketAddr) -> Self {
+    /// Try to start the WebSocket server on `addr`, returning an I/O error if binding fails.
+    pub async fn try_bind(addr: SocketAddr) -> std::io::Result<Self> {
         let (tx, _) = broadcast::channel(1024);
         let (bus_tx, _) = broadcast::channel(1024);
-        let listener = TcpListener::bind(addr).await.unwrap_or_else(|e| {
-            panic!("Failed to bind WsServer to {addr}: {e}");
-        });
+        let listener = TcpListener::bind(addr).await?;
 
         info!("WebSocket server listening on {addr}");
 
@@ -293,11 +295,22 @@ impl WsServer {
             Self::accept_loop(listener, tx_clone).await;
         });
 
-        Self {
+        Ok(Self {
             broadcast_tx: tx,
             broadcast_bus_tx: bus_tx,
             accept_handle: Arc::new(tokio::sync::Mutex::new(Some(handle))),
-        }
+        })
+    }
+
+    /// Start the WebSocket server on `addr`.
+    ///
+    /// Spawns a background task that accepts incoming TCP connections
+    /// and upgrades them to WebSocket. Each connected client receives
+    /// all future [`broadcast`](Self::broadcast) events.
+    pub async fn bind(addr: SocketAddr) -> Self {
+        Self::try_bind(addr).await.unwrap_or_else(|e| {
+            panic!("Failed to bind WsServer to {addr}: {e}");
+        })
     }
 
     /// Broadcast a `WsEvent` to all connected WebSocket clients.
@@ -481,6 +494,13 @@ mod tests {
                 agent_b: "agent-2".into(),
                 path: "src/file.rs".into(),
                 message: "Conflict: agents agent-1 and agent-2 both locked src/file.rs".into(),
+            },
+            WsEvent::AgentLog {
+                run_id: "run-1".into(),
+                agent_id: "agent-1".into(),
+                stream: "stdout".into(),
+                line: "compiling crate gestalt-router".into(),
+                timestamp: "2026-12-27T00:00:00Z".into(),
             },
         ];
 

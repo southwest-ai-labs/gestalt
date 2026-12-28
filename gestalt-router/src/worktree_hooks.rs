@@ -9,6 +9,7 @@
 //! - Strict relative-path, symlink-rejection, and canonical-containment checks prevent path
 //!   traversal or symlink escape outside `repo_root` / `worktree_root`.
 
+use crate::exec_validation::{validate_bare_non_shell_program, ProgramValidationError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -404,7 +405,27 @@ fn validate_allowed_program_args(canonical_prog: &str, args: &[String]) -> Resul
 }
 
 pub fn validate_hook_command(cmd: &HookCommand) -> Result<(), String> {
-    let prog = validate_program_hygiene(cmd)?;
+    let prog = validate_bare_non_shell_program(&cmd.program).map_err(|err| match err {
+        ProgramValidationError::Empty => "Hook command program cannot be empty".to_string(),
+        ProgramValidationError::ContainsPathSeparator => {
+            if cmd.program.contains('\0') || cmd.args.iter().any(|a| a.contains('\0')) {
+                "Hook command cannot contain NUL bytes".to_string()
+            } else {
+                format!(
+                    "Hook program must be a bare executable name: {}",
+                    cmd.program.trim()
+                )
+            }
+        },
+        ProgramValidationError::DisallowedShell => format!(
+            "Program '{}' is not in the worktree hook allowlist ({}); approve exact command in trusted_hooks.json to opt in",
+            cmd.program.trim(),
+            ALLOWED_HOOK_PROGRAMS.join(", ")
+        ),
+    })?;
+    if prog.contains('\0') || cmd.args.iter().any(|a| a.contains('\0')) {
+        return Err("Hook command cannot contain NUL bytes".to_string());
+    }
     let lower = prog.to_ascii_lowercase();
     let canonical_prog = lower.strip_suffix(".exe").unwrap_or(&lower);
     if !ALLOWED_HOOK_PROGRAMS.contains(&canonical_prog) {
