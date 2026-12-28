@@ -295,6 +295,39 @@ jobs:
           PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         run: python3 scripts/check-pr-size.py
 
+  ledger-status-guard:
+    name: Ledger Status Guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    if: github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Guard feature ledger status immutability
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          HEAD_REF: ${{ github.head_ref }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ledger_status_guard.py \
+            --repo-root . \
+            --base "$PR_BASE" \
+            --head HEAD \
+            --ledger .gitcore/features.json \
+            --ledger swal-agent-runner/features.json
+      - name: Run ledger status guard unit tests
+        run: python3 -m unittest scripts/test_ledger_status_guard.py
+
   ci-gate:
     name: CI Gate
     runs-on: ubuntu-latest
@@ -314,11 +347,12 @@ jobs:
       - workflow-lint
       - public-hygiene
       - pr-size-gate
+      - ledger-status-guard
     steps:
       - name: Verify all required CI jobs passed or skipped
         env:
-          NEEDS_JSON: ${{ toJSON(needs) }}
           EVENT_NAME: ${{ github.event_name }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
         run: |
           python3 - <<'PY'
           import json, os, sys
@@ -327,7 +361,7 @@ jobs:
           event_name = os.environ.get("EVENT_NAME", "")
           always_required = {"changes", "public-hygiene"}
           if event_name == "pull_request":
-              always_required.add("pr-size-gate")
+              always_required.update({"pr-size-gate", "ledger-status-guard"})
 
           failed = []
           for job, info in sorted(needs.items()):
