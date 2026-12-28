@@ -151,6 +151,25 @@ describe("SWAL Agent Runner Universal Dashboard", () => {
     expect(screen.getByRole("button", { name: /Spawn Parallel Run/i })).toBeTruthy();
   });
 
+  it("should associate all orchestration form controls with explicit labels", async () => {
+    render(<App />);
+    await screen.findByText(/Gestalt WASM Engine initialized successfully\./);
+
+    fireEvent.click(screen.getByRole("button", { name: /Run Orchestration/i }));
+
+    const taskTextarea = screen.getByLabelText("Target Task Statement");
+    const agentSelect = screen.getByLabelText("Primary Orchestrated Agent");
+    const parallelInput = screen.getByLabelText("Max Parallel Limit");
+
+    expect(taskTextarea.tagName).toBe("TEXTAREA");
+    expect(agentSelect.tagName).toBe("SELECT");
+    expect(parallelInput.tagName).toBe("INPUT");
+
+    expect(taskTextarea.id).toBeTruthy();
+    expect(agentSelect.id).toBeTruthy();
+    expect(parallelInput.id).toBeTruthy();
+  });
+
   it("should dismiss the mobile sidebar overlay on Escape and mark backdrop aria-hidden", async () => {
     const { container } = render(<App />);
     await screen.findByText(/Gestalt WASM Engine initialized successfully\./);
@@ -168,5 +187,25 @@ describe("SWAL Agent Runner Universal Dashboard", () => {
     // Pressing Escape closes the mobile sidebar overlay
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByTestId("mobile-sidebar-backdrop")).toBeNull();
+  });
+
+  it("should expose accessible names, aria-expanded state, and aria-hidden icons on mobile drawer buttons", async () => {
+    render(<App />);
+    await screen.findByText(/Gestalt WASM Engine initialized successfully\./);
+
+    const openBtn = screen.getByRole("button", { name: "Open navigation menu" });
+    const closeBtn = screen.getByRole("button", { name: "Close navigation menu" });
+
+    expect(openBtn.getAttribute("type")).toBe("button");
+    expect(closeBtn.getAttribute("type")).toBe("button");
+    expect(openBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(openBtn.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
+    expect(closeBtn.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
+
+    fireEvent.click(openBtn);
+    expect(openBtn.getAttribute("aria-expanded")).toBe("true");
+
+    fireEvent.click(closeBtn);
+    expect(openBtn.getAttribute("aria-expanded")).toBe("false");
   });
 });

@@ -112,13 +112,7 @@ pub struct RoutingDecision {
 
 impl QuotaConfig {
     pub fn load_from_repo(repo_root: &Path) -> Result<Self, String> {
-        let cfg_path = repo_root.join(".gestalt").join("quota.toml");
-        if !cfg_path.exists() {
-            return Ok(Self::default());
-        }
-        let raw = fs::read_to_string(&cfg_path)
-            .map_err(|e| format!("Failed reading {}: {e}", cfg_path.display()))?;
-        toml::from_str(&raw).map_err(|e| format!("Invalid TOML in {}: {e}", cfg_path.display()))
+        crate::config_loader::load_gestalt_toml_or_default(repo_root, "quota.toml")
     }
 }
 
