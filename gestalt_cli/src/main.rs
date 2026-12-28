@@ -467,22 +467,6 @@ enum Commands {
         #[arg(long, default_value = "main")]
         base_ref: String,
 
-        /// Local integration branch to update with merged agent changes
-        #[arg(long, value_name = "BRANCH")]
-        integration_branch: Option<String>,
-
-        /// Push the integration branch to origin after a conflict-free run
-        #[arg(long)]
-        push: bool,
-
-        /// Push the integration branch and create a GitHub pull request via `gh`
-        #[arg(long)]
-        pr: bool,
-
-        /// Create the GitHub pull request as a draft (implies --pr)
-        #[arg(long)]
-        pr_draft: bool,
-
         /// Maximum number of agents to run in parallel
         #[arg(long, default_value_t = 4)]
         max_parallel: usize,
@@ -502,26 +486,6 @@ enum Commands {
         /// Write the telemetry record to this file instead of stdout
         #[arg(long, value_name = "PATH")]
         telemetry_out: Option<PathBuf>,
-    },
-
-    /// Print the unified git diff for a completed Gestalt run
-    Diff {
-        /// Run ID (full UUID or unique prefix)
-        run_id: String,
-
-        /// Print a diffstat summary instead of the full patch
-        #[arg(long)]
-        stat: bool,
-
-        /// Filter the diff to a specific agent ID
-        #[arg(long, value_name = "ID")]
-        agent: Option<String>,
-    },
-
-    /// Manage GitHub pull requests for Gestalt runs
-    Pr {
-        #[command(subcommand)]
-        action: PrAction,
     },
 
     /// Gestalt ↔ Xavier Cycle: memory search, index, and git-aware context
@@ -665,27 +629,6 @@ pub enum AgentAction {
         /// Execution timeout in seconds
         #[arg(long)]
         timeout: Option<u64>,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-enum PrAction {
-    /// Push a run's integration branch and open a GitHub pull request via `gh`
-    Create {
-        /// Run ID (full UUID or unique prefix)
-        run_id: String,
-
-        /// Pull request title (defaults to the run task)
-        #[arg(long)]
-        title: Option<String>,
-
-        /// Target base branch for the pull request (defaults to the run's base_ref)
-        #[arg(long)]
-        base: Option<String>,
-
-        /// Create the pull request as a draft
-        #[arg(long)]
-        draft: bool,
     },
 }
 
@@ -1620,18 +1563,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             task,
             agents,
             base_ref,
-            integration_branch,
-            push,
-            pr,
-            pr_draft,
             max_parallel,
             timeout,
             json,
             telemetry_json,
             telemetry_out,
         } => {
-            let wants_pr = pr || pr_draft;
-            let wants_push = push || wants_pr;
             info!(
                 "Starting Gestalt Router run: task='{}', agents={}, max_parallel={}, timeout={}s",
                 task,
@@ -1644,9 +1581,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("   Task: {}", task);
             println!("   Agents: {}", agents.len());
             println!("   Base ref: {}", base_ref);
-            if let Some(ref br) = integration_branch {
-                println!("   Integration branch: {}", br);
-            }
             println!("   Max parallel: {}", max_parallel);
             println!("   Timeout: {}s", timeout);
             println!();
@@ -1687,8 +1621,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 agents: agent_specs.clone(),
                 max_parallel,
                 timeout,
-                push: wants_push,
-                integration_branch: integration_branch.clone(),
+                push: false,
+                integration_branch: None,
             };
 
             // 6. Create Router with StateDb, MemState, XavierClient and execute
@@ -1718,16 +1652,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
 
             // Initialize state backends
-            let state_db_path = std::env::var("GESTALT_STATE_DB")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    home::home_dir()
-                        .unwrap_or_else(|| PathBuf::from("."))
-                        .join(".gestalt")
-                        .join("state.db")
-                });
+            let state_db_path = home::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".gestalt")
+                .join("state.db");
             let state_db =
                 Arc::new(StateDb::open(&state_db_path).expect("Failed to open state database"));
             let mem_state = MemState::new();
@@ -1735,7 +1663,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut router = Router::new(
                 None, // VFS mode — Router creates WorktreeManager internally
                 std::sync::Arc::new(runner),
-                Arc::clone(&state_db),
+                state_db,
                 mem_state,
                 None, // EventLog is now integrated via StateDbEventLog
                 None, // WebSocket port — set Some(3001) to enable live events
@@ -1826,101 +1754,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         println!();
                         println!("{}", serde_json::to_string_pretty(&report)?);
                     }
-
-                    if wants_push || wants_pr {
-                        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                        if !report.conflicts.is_empty() {
-                            eprintln!(
-                                "❌ Refusing to push or open a pull request: {} unresolved merge conflict(s).",
-                                report.conflicts.len()
-                            );
-                            for c in &report.conflicts {
-                                eprintln!("   - [{}] {}", c.agent_id, c.path);
-                            }
-                            let preserved: Vec<String> = report
-                                .agents
-                                .iter()
-                                .map(|a| {
-                                    a.branch.clone().unwrap_or_else(|| {
-                                        format!("gestalt/{}/{}", report.run_id, a.agent_id)
-                                    })
-                                })
-                                .collect();
-                            if !preserved.is_empty() {
-                                eprintln!("   Preserved agent branches:");
-                                for br in preserved {
-                                    eprintln!("   - {br}");
-                                }
-                            }
-                            run_guard.finish();
-                            std::process::exit(1);
-                        }
-
-                        if wants_pr {
-                            match state_db.get_run(&report.run_id.to_string()) {
-                                Ok(Some(run_rec)) => {
-                                    let repo_dir = gestalt_router::git_review::effective_repo_dir(
-                                        &run_rec, &cwd,
-                                    );
-                                    match gestalt_router::git_review::push_and_create_pr(
-                                        &state_db,
-                                        &run_rec,
-                                        &repo_dir,
-                                        None,
-                                        Some(&base_ref),
-                                        pr_draft,
-                                    ) {
-                                        Ok(res) => {
-                                            println!();
-                                            println!("🔗 Pull Request: {}", res.pr_url);
-                                        },
-                                        Err(e) => {
-                                            eprintln!("❌ Failed to create pull request: {e}");
-                                            run_guard.finish();
-                                            std::process::exit(1);
-                                        },
-                                    }
-                                },
-                                Ok(None) => {
-                                    eprintln!(
-                                        "❌ Run {} was not found in StateDb after completion",
-                                        report.run_id
-                                    );
-                                    run_guard.finish();
-                                    std::process::exit(1);
-                                },
-                                Err(e) => {
-                                    eprintln!("❌ Failed to load run from StateDb: {e}");
-                                    run_guard.finish();
-                                    std::process::exit(1);
-                                },
-                            }
-                        } else if wants_push {
-                            match integration_branch.as_deref() {
-                                Some(branch) => {
-                                    if let Err(e) =
-                                        gestalt_router::git_review::push_integration_branch(
-                                            &cwd, branch,
-                                        )
-                                    {
-                                        eprintln!("❌ Failed to push integration branch: {e}");
-                                        run_guard.finish();
-                                        std::process::exit(1);
-                                    }
-                                    println!();
-                                    println!("🚀 Pushed integration branch: {branch}");
-                                },
-                                None => {
-                                    eprintln!(
-                                        "❌ Refusing to push without --integration-branch (will not push directly to default branch)."
-                                    );
-                                    run_guard.finish();
-                                    std::process::exit(1);
-                                },
-                            }
-                        }
-                    }
-
                     run_guard.finish();
                 },
                 Some(Err(e)) => {
@@ -1929,120 +1762,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     std::process::exit(1);
                 },
             }
-        },
-
-        Commands::Diff {
-            run_id,
-            stat,
-            agent,
-        } => {
-            let state_db_path = std::env::var("GESTALT_STATE_DB")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    home::home_dir()
-                        .unwrap_or_else(|| PathBuf::from("."))
-                        .join(".gestalt")
-                        .join("state.db")
-                });
-            let state_db = StateDb::open(&state_db_path)?;
-            let run = match state_db.resolve_run(&run_id)? {
-                Some(r) => r,
-                None => {
-                    eprintln!("❌ Run '{run_id}' not found in {}", state_db_path.display());
-                    std::process::exit(1);
-                },
-            };
-            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            let repo_dir = gestalt_router::git_review::effective_repo_dir(&run, &cwd);
-            let (base, target, filters) = match gestalt_router::git_review::resolve_run_diff_refs(
-                &run,
-                agent.as_deref(),
-                &repo_dir,
-            ) {
-                Ok(resolved) => resolved,
-                Err(e) => {
-                    eprintln!("❌ {e}");
-                    std::process::exit(1);
-                },
-            };
-            match gestalt_router::git_review::run_git_diff_raw(
-                &repo_dir, &base, &target, stat, &filters,
-            ) {
-                Ok(diff_text) => {
-                    print!("{diff_text}");
-                },
-                Err(e) => {
-                    eprintln!("❌ {e}");
-                    std::process::exit(1);
-                },
-            }
-        },
-
-        Commands::Pr { action } => match action {
-            PrAction::Create {
-                run_id,
-                title,
-                base,
-                draft,
-            } => {
-                let state_db_path = std::env::var("GESTALT_STATE_DB")
-                    .ok()
-                    .filter(|v| !v.trim().is_empty())
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| {
-                        home::home_dir()
-                            .unwrap_or_else(|| PathBuf::from("."))
-                            .join(".gestalt")
-                            .join("state.db")
-                    });
-                let state_db = StateDb::open(&state_db_path)?;
-                let run = match state_db.resolve_run(&run_id)? {
-                    Some(r) => r,
-                    None => {
-                        eprintln!("❌ Run '{run_id}' not found in {}", state_db_path.display());
-                        std::process::exit(1);
-                    },
-                };
-                let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                let repo_dir = gestalt_router::git_review::effective_repo_dir(&run, &cwd);
-                match gestalt_router::git_review::push_and_create_pr(
-                    &state_db,
-                    &run,
-                    &repo_dir,
-                    title.as_deref(),
-                    base.as_deref(),
-                    draft,
-                ) {
-                    Ok(res) => {
-                        println!("{}", res.pr_url);
-                    },
-                    Err(gestalt_router::git_review::ReviewError::MergeConflicts {
-                        conflicts,
-                        preserved_branches,
-                    }) => {
-                        eprintln!(
-                            "❌ Refusing to push or open a pull request: {} unresolved merge conflict(s).",
-                            conflicts.len()
-                        );
-                        for c in conflicts {
-                            eprintln!("   - [{}] {}", c.agent_id, c.path);
-                        }
-                        if !preserved_branches.is_empty() {
-                            eprintln!("   Preserved agent branches:");
-                            for br in preserved_branches {
-                                eprintln!("   - {br}");
-                            }
-                        }
-                        std::process::exit(1);
-                    },
-                    Err(e) => {
-                        eprintln!("❌ {e}");
-                        std::process::exit(1);
-                    },
-                }
-            },
         },
 
         Commands::Xavier { action } => {
