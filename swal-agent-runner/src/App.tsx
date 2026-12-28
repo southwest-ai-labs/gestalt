@@ -1,4 +1,5 @@
-import React, { useState, useEffect } from "react";
+import React, { useCallback, useState, useEffect } from "react";
+import { useEscapeDismiss } from "./hooks/useEscapeDismiss";
 import {
   GestaltWasmBridge,
   RunSpec,
@@ -13,10 +14,13 @@ import {
   Menu,
   X,
   AlertTriangle,
+  CheckCircle2,
+  MinusCircle,
   Play,
   Layers,
   Wifi,
-  WifiOff
+  WifiOff,
+  XCircle
 } from "lucide-react";
 
 // Inlined features definition for UI representation
@@ -91,6 +95,8 @@ const INITIAL_FEATURES = [
 
 export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const handleCloseSidebar = useCallback(() => setSidebarOpen(false), []);
+  useEscapeDismiss(sidebarOpen, handleCloseSidebar);
   const [activeTab, setActiveTab] = useState("dashboard");
   const [features] = useState(INITIAL_FEATURES);
   const [wasmBridge] = useState(() => new GestaltWasmBridge());
@@ -181,8 +187,10 @@ export default function App() {
       {/* Mobile sidebar overlay */}
       {sidebarOpen && (
         <div
+          aria-hidden="true"
+          data-testid="mobile-sidebar-backdrop"
           className="fixed inset-0 z-40 bg-slate-950/80 backdrop-blur-sm lg:hidden"
-          onClick={() => setSidebarOpen(false)}
+          onClick={handleCloseSidebar}
         />
       )}
 
@@ -227,12 +235,25 @@ export default function App() {
         </nav>
 
         <div className="p-4 border-t border-slate-800 bg-slate-900/30">
-          <div className="flex items-center space-x-3 text-xs">
-            <span className={`w-2.5 h-2.5 rounded-full ${wasminited ? "bg-emerald-500 animate-pulse" : "bg-red-500"}`} />
+          <div className="flex items-center justify-between gap-2 text-xs">
             <span className="text-slate-400">Gestalt WASM Engine</span>
+            <span
+              className={`inline-flex items-center gap-1 font-medium ${wasminited ? "text-emerald-400" : "text-red-400"}`}
+              data-testid="wasm-engine-status"
+            >
+              {wasminited ? (
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              ) : (
+                <XCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              )}
+              <span>{wasminited ? "Ready" : "Error"}</span>
+            </span>
           </div>
           <div className="flex items-center space-x-3 text-xs mt-2">
-            <span className={`w-2.5 h-2.5 rounded-full ${stats.isOnline ? "bg-emerald-500" : "bg-amber-500"}`} />
+            <span
+              aria-hidden="true"
+              className={`w-2.5 h-2.5 rounded-full ${stats.isOnline ? "bg-emerald-500" : "bg-amber-500"}`}
+            />
             <span className="text-slate-400">{stats.isOnline ? "Ecosystem Bus Active" : "Offline Cache Mode"}</span>
           </div>
         </div>
@@ -291,11 +312,11 @@ export default function App() {
                   </p>
                   <div className="pt-4 border-t border-slate-800 grid grid-cols-2 gap-4 text-xs">
                     <div>
-                      <span className="text-slate-500 block">Workspace Branch</span>
+                      <span className="text-slate-400 block">Workspace Branch</span>
                       <span className="text-slate-300 font-mono">main-workspace-v4</span>
                     </div>
                     <div>
-                      <span className="text-slate-500 block">Storage Layer</span>
+                      <span className="text-slate-400 block">Storage Layer</span>
                       <span className="text-slate-300 font-mono">IndexedDB + SQLite WS</span>
                     </div>
                   </div>
@@ -306,7 +327,7 @@ export default function App() {
                   <div className="flex-1 overflow-y-auto space-y-2 text-xs font-mono bg-slate-950 p-3 rounded-lg border border-slate-800">
                     {logs.map((log, i) => (
                       <div key={i} className="text-slate-400 border-l border-cyan-500/30 pl-2">
-                        <span className="text-slate-600 mr-2">[{new Date().toLocaleTimeString()}]</span>
+                        <span className="text-slate-400 mr-2">[{new Date().toLocaleTimeString()}]</span>
                         {log}
                       </div>
                     ))}
@@ -339,7 +360,7 @@ export default function App() {
                       <p className="text-xs text-slate-400 leading-relaxed">{feat.description}</p>
 
                       <div className="space-y-1">
-                        <div className="flex justify-between text-[11px] text-slate-500">
+                        <div className="flex justify-between text-[11px] text-slate-400">
                           <span>Overall Progress</span>
                           <span className="font-mono">{feat.progress_pct}%</span>
                         </div>
@@ -349,14 +370,28 @@ export default function App() {
                       </div>
 
                       <div className="text-[11px] space-y-1">
-                        <div className="text-slate-500 font-medium">Core Steps Check:</div>
+                        <div className="text-slate-400 font-medium">Core Steps Check:</div>
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-slate-400 font-mono">
-                          {feat.steps.map((step, idx) => (
-                            <div key={idx} className="flex items-center space-x-2">
-                              <span className={`w-1.5 h-1.5 rounded-full ${idx < (feat.progress_pct / 25) ? "bg-cyan-400" : "bg-slate-700"}`} />
-                              <span>{step}</span>
-                            </div>
-                          ))}
+                          {feat.steps.map((step, idx) => {
+                            const isComplete = idx < (feat.progress_pct / 25);
+                            return (
+                              <div key={idx} className="flex items-center justify-between gap-2">
+                                <div className="flex items-center space-x-2 min-w-0">
+                                  {isComplete ? (
+                                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-cyan-400" aria-hidden="true" />
+                                  ) : (
+                                    <MinusCircle className="w-3.5 h-3.5 shrink-0 text-slate-500" aria-hidden="true" />
+                                  )}
+                                  <span className="truncate">{step}</span>
+                                </div>
+                                <span
+                                  className={`text-[10px] font-medium shrink-0 ${isComplete ? "text-cyan-400" : "text-slate-500"}`}
+                                >
+                                  {isComplete ? "Complete" : "Pending"}
+                                </span>
+                              </div>
+                            );
+                          })}
                         </div>
                       </div>
                     </div>
@@ -440,11 +475,11 @@ export default function App() {
                     <div className="space-y-4 text-xs">
                       <div className="grid grid-cols-2 gap-4">
                         <div className="bg-slate-950 p-3 rounded border border-slate-800">
-                          <span className="text-slate-500 block">Run Identifier</span>
+                          <span className="text-slate-400 block">Run Identifier</span>
                           <span className="text-slate-300 font-mono">{runReport.run_id}</span>
                         </div>
                         <div className="bg-slate-950 p-3 rounded border border-slate-800">
-                          <span className="text-slate-500 block">Status / Duration</span>
+                          <span className="text-slate-400 block">Status / Duration</span>
                           <span className={`font-bold font-mono ${runReport.success ? "text-emerald-400" : "text-amber-400"}`}>
                             {runReport.success ? "SUCCESS" : "CONFLICTS DETECTED"} ({Math.round(runReport.duration_ms)}ms)
                           </span>
@@ -452,7 +487,7 @@ export default function App() {
                       </div>
 
                       <div className="space-y-2">
-                        <span className="text-slate-500 font-bold block">Dispatched Agents Outcomes</span>
+                        <span className="text-slate-400 font-bold block">Dispatched Agents Outcomes</span>
                         {runReport.agents.map((ag) => (
                           <div key={ag.agent_id} className="bg-slate-950 p-3 rounded border border-slate-800">
                             <div className="flex justify-between font-mono font-bold text-slate-300">
@@ -460,7 +495,7 @@ export default function App() {
                               <span className="text-cyan-400">{ag.duration_ms.toFixed(0)}ms</span>
                             </div>
                             <p className="text-slate-400 mt-1 font-mono">{ag.output}</p>
-                            <div className="text-slate-500 text-[10px] mt-1">Changed files: {ag.changed_files.join(", ")}</div>
+                            <div className="text-slate-400 text-[10px] mt-1">Changed files: {ag.changed_files.join(", ")}</div>
                           </div>
                         ))}
                       </div>
@@ -478,7 +513,7 @@ export default function App() {
                       )}
                     </div>
                   ) : (
-                    <div className="text-center py-12 text-slate-500">
+                    <div className="text-center py-12 text-slate-400">
                       <Sliders className="w-12 h-12 mx-auto text-slate-700 mb-3" />
                       <p className="text-sm">No run reports loaded yet. Define a task and spawn an agent run to stream results.</p>
                     </div>
