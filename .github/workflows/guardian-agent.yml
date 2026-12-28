@@ -45,72 +45,43 @@ jobs:
         env:
           PR: ${{ steps.pr-info.outputs.pr_number }}
         run: |
-          PR_JSON=$(gh pr view "$PR" --json statusCheckRollup,labels,files)
-          PR_JSON="$PR_JSON" python3 - <<'PY' >> "$GITHUB_OUTPUT"
-          import json
-          import os
-          import re
+          # Factors
+          CHECKS_JSON=$(gh pr checks "$PR" --json name,bucket,state 2>/dev/null || true)
+          if [ -n "$CHECKS_JSON" ] && printf '%s\n' "$CHECKS_JSON" | jq -e '
+            type == "array" and
+            ([.[] | select(.name != "Guardian Agent" and .name != "guardian")] as $checks |
+              ($checks | length) > 0 and
+              ($checks | all(.bucket == "pass" or .bucket == "skipping")))
+          ' >/dev/null 2>&1; then
+            CI_PASSED=true
+          else
+            CI_PASSED=false
+          fi
 
-          LOCKFILES = {"Cargo.lock", "package-lock.json", "pnpm-lock.yaml", "yarn.lock"}
-          SELF_CHECKS = {"guardian", "guardian agent"}
-          TEST_DIR_RE = re.compile(r"(^|/)tests/")
-          TEST_FILE_RE = re.compile(r"(_tests?|\.(test|spec))\.")
+          CHANGES_SIZE=$(gh pr view "$PR" --json additions,deletions -q '(.additions // 0) + (.deletions // 0)')
+          HAS_TESTS=$(gh pr view "$PR" --json files -q '[.files[]?.path | select(test("(^|/)tests/") or ((split("/") | last) | test("(_tests?|\\.(test|spec))\\.")))] | length')
 
-          data = json.loads(os.environ["PR_JSON"])
-          rollup = data.get("statusCheckRollup") or []
-          labels = {
-              (lbl.get("name") or "").strip().lower()
-              for lbl in (data.get("labels") or [])
-              if isinstance(lbl, dict)
-          }
-          files = data.get("files") or []
+          # Calculate (simplified)
+          CONFIDENCE=50  # Base
 
-          non_lockfile_lines = 0
-          has_tests = False
-          for f in files:
-              path = (f.get("path") or "").replace("\\", "/")
-              basename = os.path.basename(path)
-              if TEST_DIR_RE.search(path) or TEST_FILE_RE.search(basename):
-                  has_tests = True
-              if basename in LOCKFILES:
-                  continue
-              non_lockfile_lines += int(f.get("additions") or 0) + int(f.get("deletions") or 0)
+          # CI checks +30
+          if [ "$CI_PASSED" = "true" ]; then
+            CONFIDENCE=$((CONFIDENCE + 30))
+          fi
 
-          has_size_exempt = "size-exempt" in labels
-          size_ok = non_lockfile_lines <= 500 or has_size_exempt
+          # Small changes +10
+          if [ "$CHANGES_SIZE" -le 500 ]; then
+            CONFIDENCE=$((CONFIDENCE + 10))
+          fi
 
-          external_checks = []
-          all_checks_passed = True
-          for check in rollup:
-              name = (check.get("name") or check.get("context") or "").strip().lower()
-              if name in SELF_CHECKS:
-                  continue
-              external_checks.append(check)
-              if "status" in check:
-                  status = (check.get("status") or "").upper()
-                  conclusion = (check.get("conclusion") or "").upper()
-                  if status != "COMPLETED" or conclusion not in ("SUCCESS", "NEUTRAL", "SKIPPED"):
-                      all_checks_passed = False
-              else:
-                  state = (check.get("state") or "").upper()
-                  if state != "SUCCESS":
-                      all_checks_passed = False
+          # Has tests +10
+          if [ "$HAS_TESTS" -gt 0 ]; then
+            CONFIDENCE=$((CONFIDENCE + 10))
+          fi
 
-          ci_passed = bool(external_checks) and all_checks_passed
-
-          confidence = 50  # Base
-          if ci_passed:
-              confidence += 30
-          if non_lockfile_lines <= 500:
-              confidence += 10
-          if has_tests:
-              confidence += 10
-
-          print(f"confidence={confidence}")
-          print(f"ci_passed={'true' if ci_passed else 'false'}")
-          print(f"changes_size={non_lockfile_lines}")
-          print(f"size_ok={'true' if size_ok else 'false'}")
-          PY
+          echo "confidence=$CONFIDENCE" >> "$GITHUB_OUTPUT"
+          echo "ci_passed=$CI_PASSED" >> "$GITHUB_OUTPUT"
+          echo "changes_size=$CHANGES_SIZE" >> "$GITHUB_OUTPUT"
 
       - name: Guardian Decision
         id: decision
@@ -119,27 +90,25 @@ jobs:
           CONF: ${{ steps.confidence.outputs.confidence }}
           CI: ${{ steps.confidence.outputs.ci_passed }}
           CHANGES_SIZE: ${{ steps.confidence.outputs.changes_size }}
-          SIZE_OK: ${{ steps.confidence.outputs.size_ok }}
         run: |
           echo "Guardian Analysis for PR #$PR"
           echo "Confidence Score: $CONF%"
           echo "CI Status: $CI"
-          echo "Non-Lockfile Changed Lines: $CHANGES_SIZE"
-          echo "Size Check Passed: $SIZE_OK"
+          echo "Changed Lines: $CHANGES_SIZE"
 
           REASONS=()
           if [ "$CI" != "true" ]; then
             REASONS+=("CI checks have not all passed")
           fi
-          if [ "$SIZE_OK" != "true" ]; then
-            REASONS+=("diff exceeds 500 non-lockfile changed lines ($CHANGES_SIZE lines) without size-exempt label")
+          if [ "$CHANGES_SIZE" -gt 500 ]; then
+            REASONS+=("diff exceeds 500 changed lines ($CHANGES_SIZE lines)")
           fi
           if [ "$CONF" -lt 70 ]; then
             REASONS+=("confidence score is below 70% ($CONF%)")
           fi
 
-          # Auto-merge conditions: CI passed, size gate passed, and >= 70% confidence
-          if [ "$CI" = "true" ] && [ "$SIZE_OK" = "true" ] && [ "$CONF" -ge 70 ]; then
+          # Auto-merge conditions: CI passed, diff <= 500 lines, and >= 70% confidence
+          if [ "$CI" = "true" ] && [ "$CHANGES_SIZE" -le 500 ] && [ "$CONF" -ge 70 ]; then
             echo "decision=auto-merge" >> "$GITHUB_OUTPUT"
             echo "reason=" >> "$GITHUB_OUTPUT"
             echo "🤖 Guardian: CONFIDENCE $CONF% - AUTO-MERGE ENABLED"
