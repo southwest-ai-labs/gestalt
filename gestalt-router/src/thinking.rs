@@ -100,7 +100,7 @@ impl ThinkingLoop {
         let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
         let resp = self
             .xavier
-            .search(&format!("gestalt/thinking/{}", today), 1, "snippet")
+            .search_including_activity(&format!("gestalt/thinking/{}", today), 1, "snippet")
             .await
             .map_err(|e| format!("Xavier search failed: {}", e))?;
 
@@ -112,7 +112,7 @@ impl ThinkingLoop {
     pub async fn last_insight_time(&self) -> Option<chrono::DateTime<chrono::Utc>> {
         let resp = self
             .xavier
-            .search("gestalt/thinking/", 100, "snippet")
+            .search_including_activity("gestalt/thinking/", 100, "snippet")
             .await
             .ok()?;
 
