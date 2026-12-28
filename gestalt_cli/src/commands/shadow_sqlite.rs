@@ -1353,7 +1353,7 @@ enabled = true
         let body = json!({"status": "ok", "receipts": receipts}).to_string();
         let bus_url = spawn_mock_bus("200 OK", body).await;
 
-        let client = bus_client_with_token(None);
+        let client = crate::bus_auth::build_bus_client(BUS_POST_TIMEOUT, None);
         let writes_before = store.db().metrics().write_count.load(Ordering::SeqCst);
         let stats = flush_outbox(&client, &bus_url, &store, 32).await;
         let writes_used = store.db().metrics().write_count.load(Ordering::SeqCst) - writes_before;
@@ -1420,7 +1420,7 @@ enabled = true
         let long_err = format!("upstream\n{}", "x".repeat(300));
         let bus_url = spawn_mock_bus("500 Internal Server Error", long_err).await;
 
-        let client = bus_client_with_token(None);
+        let client = crate::bus_auth::build_bus_client(BUS_POST_TIMEOUT, None);
         let writes_before = store.db().metrics().write_count.load(Ordering::SeqCst);
         let stats = flush_outbox(&client, &bus_url, &store, 32).await;
         let writes_used = store.db().metrics().write_count.load(Ordering::SeqCst) - writes_before;
