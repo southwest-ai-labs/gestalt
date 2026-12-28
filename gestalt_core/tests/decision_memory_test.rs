@@ -10,10 +10,37 @@ fn test_build_decision_payload_success() {
     assert!(result.is_ok());
 
     let payload = result.unwrap();
-    assert_eq!(payload["text"], "Implement durable decision memory");
-    assert_eq!(payload["user_id"], "jules-007");
-    assert_eq!(payload["kind"], "decision");
+    assert_eq!(payload["content"], "Implement durable decision memory");
+    assert!(
+        payload["path"]
+            .as_str()
+            .is_some_and(|p| p.starts_with("gestalt/decision/")),
+        "expected path starting with gestalt/decision/, got {:?}",
+        payload["path"]
+    );
+    assert!(payload.get("text").is_none());
+    assert!(payload.get("user_id").is_none());
+    assert!(payload.get("kind").is_none());
+    assert_eq!(payload["metadata"]["kind"], "decision");
+    assert_eq!(payload["metadata"]["gestalt_kind"], "decision");
+    assert_eq!(payload["metadata"]["user_id"], "jules-007");
     assert_eq!(payload["metadata"]["issue"], "GT-13");
+}
+
+#[test]
+fn test_build_decision_payload_preserves_caller_metadata_keys() {
+    let text = "Keep caller metadata";
+    let metadata = serde_json::json!({
+        "kind": "belief",
+        "gestalt_kind": "adr",
+        "user_id": "caller-override",
+        "issue": "GT-99"
+    });
+    let payload = build_decision_payload(text, metadata, "jules-007").unwrap();
+    assert_eq!(payload["metadata"]["kind"], "belief");
+    assert_eq!(payload["metadata"]["gestalt_kind"], "adr");
+    assert_eq!(payload["metadata"]["user_id"], "caller-override");
+    assert_eq!(payload["metadata"]["issue"], "GT-99");
 }
 
 #[test]
