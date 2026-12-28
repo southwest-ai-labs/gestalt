@@ -7,7 +7,6 @@
 //!   they enter `StateDb` or `XavierEventSink`.
 
 use serde::{Deserialize, Serialize};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -55,13 +54,7 @@ pub enum AuthOutcome {
 
 impl BusSecurityConfig {
     pub fn load_from_repo(repo_root: &Path) -> Result<Self, String> {
-        let path = repo_root.join(".gestalt").join("bus-security.toml");
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-        let raw = fs::read_to_string(&path)
-            .map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
-        toml::from_str(&raw).map_err(|e| format!("Invalid TOML in {}: {e}", path.display()))
+        crate::config_loader::load_gestalt_toml_or_default(repo_root, "bus-security.toml")
     }
 
     pub fn is_loopback_bind(&self) -> bool {

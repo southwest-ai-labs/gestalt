@@ -8,6 +8,7 @@ pub mod acp_tap;
 pub mod agent;
 pub mod bus_security;
 pub mod checkpoint;
+mod config_loader;
 pub mod consensus;
 pub mod cross_model_review;
 pub mod dashboard_api;
