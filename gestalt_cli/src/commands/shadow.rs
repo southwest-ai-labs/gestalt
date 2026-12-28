@@ -18,28 +18,9 @@ use tokio::sync::mpsc;
 
 const BUS_POST_TIMEOUT: Duration = Duration::from_secs(2);
 
-fn bus_auth_token() -> Option<String> {
-    ["GESTALT_BUS_TOKEN", "GESTALT_API_TOKEN"]
-        .iter()
-        .filter_map(|k| std::env::var(k).ok())
-        .map(|t| t.trim().to_string())
-        .find(|t| !t.is_empty())
-}
-
-fn bus_client_with_token(token: Option<&str>) -> reqwest::Client {
-    let mut builder = reqwest::Client::builder().timeout(BUS_POST_TIMEOUT);
-    if let Some(token) = token {
-        if let Ok(value) = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")) {
-            let mut headers = reqwest::header::HeaderMap::new();
-            headers.insert(reqwest::header::AUTHORIZATION, value);
-            builder = builder.default_headers(headers);
-        }
-    }
-    builder.build().unwrap_or_else(|_| reqwest::Client::new())
-}
-
 fn bus_client() -> reqwest::Client {
-    bus_client_with_token(bus_auth_token().as_deref())
+    let token = gestalt_router::bus_security::configured_bus_token();
+    crate::bus_auth::build_bus_client(BUS_POST_TIMEOUT, token.as_deref())
 }
 
 /// `redact_shadow_snippets` from `.gestalt/bus-security.toml` (cwd, cached; default on).
@@ -324,7 +305,8 @@ mod tests {
             let _ = stream.write_all(resp.as_bytes()).await;
             req
         });
-        let client = bus_client_with_token(Some("collector-test-token"));
+        let client =
+            crate::bus_auth::build_bus_client(BUS_POST_TIMEOUT, Some("collector-test-token"));
         let resp = client
             .post(format!("http://{addr}/api/event"))
             .json(&serde_json::json!({"probe": true}))

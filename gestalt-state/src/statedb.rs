@@ -1,4 +1,4 @@
-use crate::schema::{AgentRecord, FileLock, RunRecord, TimelineEvent};
+use crate::schema::{AgentRecord, FileLock, MergeSessionRow, RunRecord, TimelineEvent};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension};
@@ -234,6 +234,17 @@ impl StateDb {
                 value TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS merge_sessions (
+                run_id TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                session_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_merge_sessions_status
+                ON merge_sessions(status, updated_at DESC);
             ",
         )
         .context("Failed to run migrations")?;
@@ -290,6 +301,29 @@ impl StateDb {
         )
         .context("Failed to create idx_timeline_project index")?;
 
+        // Additive migrations on `runs` table for git/PR review metadata.
+        let mut cols = std::collections::HashSet::new();
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(runs)")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                cols.insert(row.get::<_, String>(1)?);
+            }
+        }
+        for col in [
+            "base_ref",
+            "integration_branch",
+            "merged_commit_sha",
+            "pr_url",
+            "report_json",
+            "repo_path",
+        ] {
+            if !cols.contains(col) {
+                conn.execute(&format!("ALTER TABLE runs ADD COLUMN {col} TEXT"), [])
+                    .with_context(|| format!("Failed to add {col} column to runs"))?;
+            }
+        }
+
         Ok(())
     }
 
@@ -340,34 +374,109 @@ impl StateDb {
         })
     }
 
-    /// Retrieve a run by its ID.
-    pub fn get_run(&self, run_id: &str) -> Result<Option<RunRecord>> {
+    const RUN_COLS: &'static str = "run_id, spec_json, status, created_at, completed_at, \
+        base_ref, integration_branch, merged_commit_sha, pr_url, report_json, repo_path";
+
+    fn query_runs(&self, clause: &str, params: impl rusqlite::Params) -> Result<Vec<RunRecord>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn
-            .prepare("SELECT run_id, spec_json, status, created_at, completed_at FROM runs WHERE run_id = ?1")
-            .context("Failed to prepare get_run query")?;
-
-        let mut rows = stmt.query_map(rusqlite::params![run_id], |row| {
-            let created_at_str: String = row.get(3)?;
-            let completed_at_str: Option<String> = row.get(4)?;
-
+        let sql = format!("SELECT {} FROM runs {clause}", Self::RUN_COLS);
+        let mut stmt = conn.prepare(&sql)?;
+        let parse_ts = |s: String| s.parse::<DateTime<Utc>>().unwrap_or_else(|_| Utc::now());
+        let rows = stmt.query_map(params, |row| {
             Ok(RunRecord {
                 run_id: row.get(0)?,
                 spec_json: row.get(1)?,
                 status: row.get(2)?,
-                created_at: created_at_str
-                    .parse::<DateTime<Utc>>()
-                    .unwrap_or_else(|_| Utc::now()),
-                completed_at: completed_at_str
-                    .map(|s| s.parse::<DateTime<Utc>>().unwrap_or_else(|_| Utc::now())),
+                created_at: parse_ts(row.get(3)?),
+                completed_at: row.get::<_, Option<String>>(4)?.map(parse_ts),
+                base_ref: row.get(5)?,
+                integration_branch: row.get(6)?,
+                merged_commit_sha: row.get(7)?,
+                pr_url: row.get(8)?,
+                report_json: row.get(9)?,
+                repo_path: row.get(10)?,
             })
         })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
 
-        match rows.next() {
-            Some(Ok(record)) => Ok(Some(record)),
-            Some(Err(e)) => Err(anyhow::anyhow!("Failed to read run: {e}")),
-            None => Ok(None),
+    /// Retrieve a run by its ID.
+    pub fn get_run(&self, run_id: &str) -> Result<Option<RunRecord>> {
+        Ok(self
+            .query_runs("WHERE run_id = ?1", rusqlite::params![run_id])?
+            .into_iter()
+            .next())
+    }
+
+    /// Resolve a run by exact ID or unique ID prefix.
+    pub fn resolve_run(&self, id_or_prefix: &str) -> Result<Option<RunRecord>> {
+        let t = id_or_prefix.trim();
+        if t.is_empty() {
+            return Ok(None);
         }
+        if let Some(exact) = self.get_run(t)? {
+            return Ok(Some(exact));
+        }
+        let mut recs = self.query_runs(
+            "WHERE run_id LIKE ?1 ORDER BY created_at DESC LIMIT 2",
+            rusqlite::params![format!("{t}%")],
+        )?;
+        match recs.len() {
+            0 => Ok(None),
+            1 => Ok(recs.pop()),
+            _ => anyhow::bail!("Ambiguous run ID prefix '{t}': matches multiple runs"),
+        }
+    }
+
+    /// List recent runs ordered newest-first.
+    pub fn list_runs(&self, limit: usize) -> Result<Vec<RunRecord>> {
+        self.query_runs(
+            "ORDER BY created_at DESC LIMIT ?1",
+            rusqlite::params![limit.clamp(1, 200) as i64],
+        )
+    }
+
+    /// Update git/report metadata fields on an existing run (`None` preserves existing values).
+    pub fn update_run_git_metadata(
+        &self,
+        run_id: &str,
+        base_ref: Option<&str>,
+        integration_branch: Option<&str>,
+        merged_commit_sha: Option<&str>,
+        report_json: Option<&str>,
+        repo_path: Option<&str>,
+    ) -> Result<()> {
+        self.execute_transaction(|tx| {
+            let rows = tx.execute(
+                "UPDATE runs SET base_ref = COALESCE(?1, base_ref), \
+                 integration_branch = COALESCE(?2, integration_branch), \
+                 merged_commit_sha = COALESCE(?3, merged_commit_sha), \
+                 report_json = COALESCE(?4, report_json), \
+                 repo_path = COALESCE(?5, repo_path) WHERE run_id = ?6",
+                rusqlite::params![
+                    base_ref,
+                    integration_branch,
+                    merged_commit_sha,
+                    report_json,
+                    repo_path,
+                    run_id
+                ],
+            )?;
+            anyhow::ensure!(rows > 0, "Run {run_id} not found");
+            Ok(())
+        })
+    }
+
+    /// Record the created pull request URL for a run.
+    pub fn set_run_pr_url(&self, run_id: &str, pr_url: &str) -> Result<()> {
+        self.execute_transaction(|tx| {
+            let rows = tx.execute(
+                "UPDATE runs SET pr_url = ?1 WHERE run_id = ?2",
+                rusqlite::params![pr_url, run_id],
+            )?;
+            anyhow::ensure!(rows > 0, "Run {run_id} not found");
+            Ok(())
+        })
     }
 
     // ── Agents ────────────────────────────────────────────────────────
@@ -967,6 +1076,107 @@ impl StateDb {
             .context("Failed to read timeline event by seq")?;
         Ok(event)
     }
+
+    // ── Merge Sessions ────────────────────────────────────────────────
+
+    /// Insert or update a merge conflict recovery session.
+    pub fn upsert_merge_session(
+        &self,
+        run_id: &str,
+        status: &str,
+        session_json: &str,
+    ) -> Result<()> {
+        self.execute_transaction(|tx| {
+            let now = Utc::now().to_rfc3339();
+            tx.execute(
+                "INSERT INTO merge_sessions (run_id, status, session_json, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?4)
+                 ON CONFLICT(run_id) DO UPDATE SET
+                    status = excluded.status,
+                    session_json = excluded.session_json,
+                    updated_at = excluded.updated_at",
+                rusqlite::params![run_id, status, session_json, now],
+            )
+            .context("Failed to upsert merge session")?;
+            Ok(())
+        })
+    }
+
+    fn row_to_merge_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<MergeSessionRow> {
+        let created_at_str: String = row.get(3)?;
+        let updated_at_str: String = row.get(4)?;
+        Ok(MergeSessionRow {
+            run_id: row.get(0)?,
+            status: row.get(1)?,
+            session_json: row.get(2)?,
+            created_at: created_at_str
+                .parse::<DateTime<Utc>>()
+                .unwrap_or_else(|_| Utc::now()),
+            updated_at: updated_at_str
+                .parse::<DateTime<Utc>>()
+                .unwrap_or_else(|_| Utc::now()),
+        })
+    }
+
+    /// Retrieve a merge session by run ID.
+    pub fn get_merge_session(&self, run_id: &str) -> Result<Option<MergeSessionRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT run_id, status, session_json, created_at, updated_at
+                 FROM merge_sessions WHERE run_id = ?1",
+            )
+            .context("Failed to prepare get_merge_session query")?;
+
+        let row = stmt
+            .query_row(rusqlite::params![run_id], Self::row_to_merge_session)
+            .optional()
+            .context("Failed to read merge session")?;
+
+        Ok(row)
+    }
+
+    /// Retrieve the most recently updated conflicted merge session.
+    pub fn get_latest_conflicted_merge_session(&self) -> Result<Option<MergeSessionRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT run_id, status, session_json, created_at, updated_at
+                 FROM merge_sessions
+                 WHERE status = 'conflicted'
+                 ORDER BY updated_at DESC, rowid DESC
+                 LIMIT 1",
+            )
+            .context("Failed to prepare get_latest_conflicted_merge_session query")?;
+
+        let row = stmt
+            .query_row([], Self::row_to_merge_session)
+            .optional()
+            .context("Failed to read latest conflicted merge session")?;
+
+        Ok(row)
+    }
+
+    /// List all active (conflicted) merge sessions ordered by most recent first.
+    pub fn list_active_merge_sessions(&self) -> Result<Vec<MergeSessionRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT run_id, status, session_json, created_at, updated_at
+                 FROM merge_sessions
+                 WHERE status = 'conflicted'
+                 ORDER BY updated_at DESC, rowid DESC",
+            )
+            .context("Failed to prepare list_active_merge_sessions query")?;
+
+        let rows = stmt
+            .query_map([], Self::row_to_merge_session)
+            .context("Failed to query active merge sessions")?
+            .collect::<Result<Vec<_>, _>>()
+            .context("Failed to read active merge sessions")?;
+
+        Ok(rows)
+    }
 }
 
 /// Standalone helper to fetch timeline events for a run, ordered chronologically (by sequence ASC).
@@ -1015,6 +1225,35 @@ mod tests {
         let run = run.unwrap();
         assert_eq!(run.status, "success");
         assert!(run.completed_at.is_some(), "Run should be completed");
+    }
+
+    #[test]
+    fn test_run_git_metadata_pr_url_and_list_runs() {
+        let db = setup_db();
+        let id = "8f3a1c00-1111-2222-3333-444444444444";
+        db.create_run(id, r#"{"task":"auth"}"#).unwrap();
+        db.update_run_git_metadata(
+            id,
+            Some("main"),
+            Some("feat/auth"),
+            Some("deadbeef"),
+            Some("{}"),
+            Some("/tmp/repo"),
+        )
+        .unwrap();
+        db.set_run_pr_url(id, "https://github.com/org/repo/pull/42")
+            .unwrap();
+
+        let run = db.resolve_run("8f3a1c").unwrap().unwrap();
+        assert_eq!(run.base_ref.as_deref(), Some("main"));
+        assert_eq!(run.integration_branch.as_deref(), Some("feat/auth"));
+        assert_eq!(run.merged_commit_sha.as_deref(), Some("deadbeef"));
+        assert_eq!(
+            run.pr_url.as_deref(),
+            Some("https://github.com/org/repo/pull/42")
+        );
+        assert_eq!(run.repo_path.as_deref(), Some("/tmp/repo"));
+        assert_eq!(db.list_runs(10).unwrap().len(), 1);
     }
 
     #[test]
@@ -1354,5 +1593,54 @@ mod tests {
             retries,
             metrics.write_latency_ms.load(Ordering::SeqCst)
         );
+    }
+
+    #[test]
+    fn test_merge_sessions_upsert_and_queries() {
+        let db = setup_db();
+
+        assert!(db.get_merge_session("run-missing").unwrap().is_none());
+        assert!(db.get_latest_conflicted_merge_session().unwrap().is_none());
+        assert!(db.list_active_merge_sessions().unwrap().is_empty());
+
+        db.upsert_merge_session("run-1", "conflicted", r#"{"step":1}"#)
+            .unwrap();
+        db.upsert_merge_session("run-2", "conflicted", r#"{"step":2}"#)
+            .unwrap();
+        db.upsert_merge_session("run-3", "completed", r#"{"step":3}"#)
+            .unwrap();
+
+        let s1 = db
+            .get_merge_session("run-1")
+            .unwrap()
+            .expect("run-1 should exist");
+        assert_eq!(s1.run_id, "run-1");
+        assert_eq!(s1.status, "conflicted");
+        assert_eq!(s1.session_json, r#"{"step":1}"#);
+
+        // Latest conflicted should ignore completed run-3 and prefer run-2.
+        let latest = db
+            .get_latest_conflicted_merge_session()
+            .unwrap()
+            .expect("latest conflicted should exist");
+        assert_eq!(latest.run_id, "run-2");
+
+        // Active list should only include conflicted sessions, most recent first.
+        let active = db.list_active_merge_sessions().unwrap();
+        let active_ids: Vec<&str> = active.iter().map(|r| r.run_id.as_str()).collect();
+        assert_eq!(active_ids, vec!["run-2", "run-1"]);
+
+        // Updating run-2 to aborted should leave only run-1 active.
+        db.upsert_merge_session("run-2", "aborted", r#"{"step":2,"aborted":true}"#)
+            .unwrap();
+        let updated = db.get_merge_session("run-2").unwrap().unwrap();
+        assert_eq!(updated.status, "aborted");
+        assert_eq!(updated.session_json, r#"{"step":2,"aborted":true}"#);
+
+        let latest_after = db.get_latest_conflicted_merge_session().unwrap().unwrap();
+        assert_eq!(latest_after.run_id, "run-1");
+        let active_after = db.list_active_merge_sessions().unwrap();
+        assert_eq!(active_after.len(), 1);
+        assert_eq!(active_after[0].run_id, "run-1");
     }
 }
