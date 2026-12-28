@@ -1,5 +1,7 @@
 // Integration tests for F08-07: Windows-native SQLite shadow collector profile.
 
+#[path = "../src/bus_auth.rs"]
+mod bus_auth;
 #[path = "../src/commands/shadow_sqlite.rs"]
 pub mod shadow_sqlite;
 

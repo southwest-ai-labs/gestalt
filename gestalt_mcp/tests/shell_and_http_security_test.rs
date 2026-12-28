@@ -186,13 +186,24 @@ async fn shell_execute_rejects_unsafe_arguments_of_allowlisted_programs() {
     let mut accepted = Vec::new();
     for cmd in [
         "git -c user.name=INERT_MARKER config --get user.name",
+        "git config core.fsmonitor 'touch canary_fsmonitor_marker'",
+        "git config -- core.pager 'echo marker'",
+        "git rebase --exec 'touch pwn' HEAD",
+        "git bisect run sh",
+        "git difftool -x evil",
+        "git submodule foreach 'touch pwn'",
         "cat ../outside.txt",
         "cat /etc/hostname",
     ] {
         let args = HashMap::from([("command".to_string(), json!(cmd))]);
-        let text = result_text(&ShellExecuteHandler.call(args).await.unwrap());
+        let res = ShellExecuteHandler.call(args).await.unwrap();
+        let text = result_text(&res);
         // `cat` also fails on a missing file: only a validation message counts.
-        if !text.contains("outside the workspace") && !text.contains("-c") {
+        if !res.is_error.unwrap_or(false)
+            || (!text.contains("outside the workspace")
+                && !text.contains("-c")
+                && !text.contains("not allowed"))
+        {
             accepted.push((cmd, text));
         }
     }
