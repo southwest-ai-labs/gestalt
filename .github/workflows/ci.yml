@@ -29,6 +29,9 @@ jobs:
       swarm: ${{ steps.filter.outputs.swarm }}
       skills: ${{ steps.filter.outputs.skills }}
       workflows: ${{ steps.filter.outputs.workflows }}
+      full_ci: ${{ steps.sensitive.outputs.full_ci }}
+      sensitive: ${{ steps.sensitive.outputs.sensitive }}
+      sensitive_matches_json: ${{ steps.sensitive.outputs.sensitive_matches_json }}
     steps:
       - name: Detect changed paths
         if: github.event_name == 'pull_request'
@@ -72,13 +75,77 @@ jobs:
             workflows:
               - '.github/workflows/**'
               - '.github/zizmor.yml'
+      - name: Checkout repository for sensitive diff inspection
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Detect sensitive changes and full-ci label
+        if: github.event_name == 'pull_request'
+        id: sensitive
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels) }}
+        run: python3 scripts/check_sensitive_pr.py --github-output "$GITHUB_OUTPUT"
+
+  label-gate:
+    name: Full-CI Label Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    needs: [changes]
+    steps:
+      - name: Enforce full-ci label on sensitive pull requests
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          FULL_CI: ${{ needs.changes.outputs.full_ci }}
+          SENSITIVE: ${{ needs.changes.outputs.sensitive }}
+          SENSITIVE_MATCHES_JSON: ${{ needs.changes.outputs.sensitive_matches_json }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+
+          event_name = os.environ.get("EVENT_NAME", "")
+          if event_name != "pull_request":
+              print(f"Event is {event_name!r} (not pull_request) — full-ci label gate not applicable.")
+              sys.exit(0)
+
+          full_ci = os.environ.get("FULL_CI") == "true"
+          sensitive = os.environ.get("SENSITIVE") == "true"
+          matches = json.loads(os.environ.get("SENSITIVE_MATCHES_JSON") or "[]")
+
+          if sensitive and not full_ci:
+              print("NEEDS-LABEL: full-ci", file=sys.stderr)
+              print(
+                  "\nSensitive changes detected in this pull request require the `full-ci` label before merging:",
+                  file=sys.stderr,
+              )
+              for item in matches:
+                  print(f"  - {item}", file=sys.stderr)
+              print(
+                  "\nHow to unblock:\n"
+                  "  1. A maintainer reviews the sensitive changes above.\n"
+                  "  2. Apply the `full-ci` label to this pull request.\n"
+                  "  3. Applying `full-ci` automatically triggers a fresh CI run with full test expansion.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          if full_ci:
+              print("full-ci label is present — full CI test expansion enabled.")
+          else:
+              print("No sensitive changes detected — full-ci label gate passed.")
+          PY
 
   fmt:
     name: Formatting
     runs-on: ubuntu-latest
     timeout-minutes: 10
     needs: [changes]
-    if: github.event_name == 'push' || needs.changes.outputs.rust == 'true'
+    if: github.event_name == 'push' || needs.changes.outputs.full_ci == 'true' || needs.changes.outputs.rust == 'true'
     steps:
       - uses: actions/checkout@v6
       - name: Install Rust Toolchain
@@ -93,7 +160,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     needs: [changes]
-    if: github.event_name == 'push' || needs.changes.outputs.rust == 'true'
+    if: github.event_name == 'push' || needs.changes.outputs.full_ci == 'true' || needs.changes.outputs.rust == 'true'
     steps:
       - uses: actions/checkout@v6
       - name: Install Rust Toolchain
@@ -113,7 +180,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     needs: [changes]
-    if: github.event_name == 'push' || needs.changes.outputs.rust == 'true'
+    if: github.event_name == 'push' || needs.changes.outputs.full_ci == 'true' || needs.changes.outputs.rust == 'true'
     steps:
       - uses: actions/checkout@v6
       - name: Install Rust Toolchain
@@ -131,7 +198,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     needs: [changes]
-    if: github.event_name == 'push' || needs.changes.outputs.rust == 'true'
+    if: github.event_name == 'push' || needs.changes.outputs.full_ci == 'true' || needs.changes.outputs.rust == 'true'
     steps:
       - uses: actions/checkout@v6
       - name: Install Rust Toolchain
@@ -150,7 +217,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     needs: [changes]
-    if: github.event_name == 'push' || needs.changes.outputs.swarm == 'true'
+    if: github.event_name == 'push' || needs.changes.outputs.full_ci == 'true' || needs.changes.outputs.swarm == 'true'
     steps:
       - uses: actions/checkout@v6
       - name: Install Rust Toolchain
@@ -172,7 +239,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     needs: [changes, fmt, clippy, test-workspace, test-doctests]
-    if: github.event_name == 'push' || needs.changes.outputs.rust == 'true'
+    if: github.event_name == 'push' || needs.changes.outputs.full_ci == 'true' || needs.changes.outputs.rust == 'true'
     steps:
       - uses: actions/checkout@v6
       - name: Install Rust Toolchain
@@ -191,7 +258,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     needs: [changes, fmt, clippy, test-workspace, test-doctests]
-    if: github.event_name == 'push' || needs.changes.outputs.rust == 'true'
+    if: github.event_name == 'push' || needs.changes.outputs.full_ci == 'true' || needs.changes.outputs.rust == 'true'
     steps:
       - uses: actions/checkout@v6
       - name: Install Rust Toolchain
@@ -214,7 +281,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     needs: [changes]
-    if: github.event_name == 'push' || needs.changes.outputs.rust == 'true'
+    if: github.event_name == 'push' || needs.changes.outputs.full_ci == 'true' || needs.changes.outputs.rust == 'true'
     steps:
       - uses: actions/checkout@v6
       - name: Install cargo-audit
@@ -227,7 +294,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     needs: [changes]
-    if: github.event_name == 'push' || needs.changes.outputs.skills == 'true'
+    if: github.event_name == 'push' || needs.changes.outputs.full_ci == 'true' || needs.changes.outputs.skills == 'true'
     steps:
       - uses: actions/checkout@v6
       - name: Run Skill Lint Tests
@@ -248,7 +315,7 @@ jobs:
     permissions:
       contents: read
     needs: [changes]
-    if: github.event_name == 'push' || needs.changes.outputs.workflows == 'true'
+    if: github.event_name == 'push' || needs.changes.outputs.full_ci == 'true' || needs.changes.outputs.workflows == 'true'
     steps:
       - uses: actions/checkout@v6
         with:
@@ -335,6 +402,7 @@ jobs:
     if: always()
     needs:
       - changes
+      - label-gate
       - fmt
       - clippy
       - test-workspace
@@ -353,13 +421,15 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           NEEDS_JSON: ${{ toJSON(needs) }}
+          FULL_CI: ${{ needs.changes.outputs.full_ci }}
         run: |
           python3 - <<'PY'
           import json, os, sys
 
           needs = json.loads(os.environ["NEEDS_JSON"])
           event_name = os.environ.get("EVENT_NAME", "")
-          always_required = {"changes", "public-hygiene"}
+          full_ci = os.environ.get("FULL_CI") == "true"
+          always_required = {"changes", "label-gate", "public-hygiene"}
           if event_name == "pull_request":
               always_required.update({"pr-size-gate", "ledger-status-guard"})
 
@@ -367,7 +437,7 @@ jobs:
           for job, info in sorted(needs.items()):
               result = info.get("result", "unknown")
               print(f"{job}: {result}")
-              if job in always_required:
+              if full_ci or job in always_required:
                   if result != "success":
                       failed.append((job, result))
               elif result not in ("success", "skipped"):
