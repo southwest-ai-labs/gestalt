@@ -102,6 +102,15 @@ describe("SWAL Agent Runner Universal Dashboard", () => {
 
     const initLog = await screen.findByText(/Gestalt WASM Engine initialized successfully\./);
     expect(initLog).toBeTruthy();
+
+    const wasmStatus = screen.getByTestId("wasm-engine-status");
+    expect(wasmStatus.textContent).toContain("Ready");
+    const wasmSvg = wasmStatus.querySelector("svg");
+    expect(wasmSvg?.getAttribute("aria-hidden")).toBe("true");
+
+    const busLabel = screen.getByText("Ecosystem Bus Active");
+    const busDot = busLabel.previousElementSibling;
+    expect(busDot?.getAttribute("aria-hidden")).toBe("true");
   });
 
   it("should render the 6 prioritized features on the roadmap tab", async () => {
@@ -111,6 +120,8 @@ describe("SWAL Agent Runner Universal Dashboard", () => {
     fireEvent.click(screen.getByRole("button", { name: /Feature Roadmap/i }));
 
     expect(screen.getByText("Declared Features Implementation Status")).toBeTruthy();
+    expect(screen.getAllByText("Complete").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("Pending").length).toBeGreaterThan(0);
 
     const expectedFeatureIds = [
       "feat-ar-001",
@@ -138,5 +149,63 @@ describe("SWAL Agent Runner Universal Dashboard", () => {
     expect(screen.getByText("Spawn WASM Agent Execution")).toBeTruthy();
     expect(screen.getByText("WASM Run Report Viewer")).toBeTruthy();
     expect(screen.getByRole("button", { name: /Spawn Parallel Run/i })).toBeTruthy();
+  });
+
+  it("should associate all orchestration form controls with explicit labels", async () => {
+    render(<App />);
+    await screen.findByText(/Gestalt WASM Engine initialized successfully\./);
+
+    fireEvent.click(screen.getByRole("button", { name: /Run Orchestration/i }));
+
+    const taskTextarea = screen.getByLabelText("Target Task Statement");
+    const agentSelect = screen.getByLabelText("Primary Orchestrated Agent");
+    const parallelInput = screen.getByLabelText("Max Parallel Limit");
+
+    expect(taskTextarea.tagName).toBe("TEXTAREA");
+    expect(agentSelect.tagName).toBe("SELECT");
+    expect(parallelInput.tagName).toBe("INPUT");
+
+    expect(taskTextarea.id).toBeTruthy();
+    expect(agentSelect.id).toBeTruthy();
+    expect(parallelInput.id).toBeTruthy();
+  });
+
+  it("should dismiss the mobile sidebar overlay on Escape and mark backdrop aria-hidden", async () => {
+    const { container } = render(<App />);
+    await screen.findByText(/Gestalt WASM Engine initialized successfully\./);
+
+    expect(screen.queryByTestId("mobile-sidebar-backdrop")).toBeNull();
+
+    // Open mobile sidebar using the header menu button
+    const headerMenuButton = container.querySelector("header button");
+    expect(headerMenuButton).not.toBeNull();
+    fireEvent.click(headerMenuButton as HTMLButtonElement);
+
+    const backdrop = screen.getByTestId("mobile-sidebar-backdrop");
+    expect(backdrop.getAttribute("aria-hidden")).toBe("true");
+
+    // Pressing Escape closes the mobile sidebar overlay
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByTestId("mobile-sidebar-backdrop")).toBeNull();
+  });
+
+  it("should expose accessible names, aria-expanded state, and aria-hidden icons on mobile drawer buttons", async () => {
+    render(<App />);
+    await screen.findByText(/Gestalt WASM Engine initialized successfully\./);
+
+    const openBtn = screen.getByRole("button", { name: "Open navigation menu" });
+    const closeBtn = screen.getByRole("button", { name: "Close navigation menu" });
+
+    expect(openBtn.getAttribute("type")).toBe("button");
+    expect(closeBtn.getAttribute("type")).toBe("button");
+    expect(openBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(openBtn.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
+    expect(closeBtn.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
+
+    fireEvent.click(openBtn);
+    expect(openBtn.getAttribute("aria-expanded")).toBe("true");
+
+    fireEvent.click(closeBtn);
+    expect(openBtn.getAttribute("aria-expanded")).toBe("false");
   });
 });

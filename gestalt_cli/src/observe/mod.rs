@@ -6,6 +6,8 @@ pub mod injectors;
 pub mod orca_bridge;
 pub mod proc_monitor;
 
+use gestalt_core::binary::{resolve_binary_in_dirs, PlatformMode};
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -16,7 +18,12 @@ pub struct DiscoveryResults {
 }
 
 pub fn discover_agents() -> Result<DiscoveryResults, String> {
-    discover_agents_with(std::env::var_os("PATH"), home::home_dir())
+    discover_agents_with_platform(
+        std::env::var_os("PATH"),
+        std::env::var_os("PATHEXT"),
+        home::home_dir(),
+        PlatformMode::current(),
+    )
 }
 
 /// Testable core of [`discover_agents`]: takes the `PATH` value and home
@@ -29,25 +36,46 @@ pub fn discover_agents() -> Result<DiscoveryResults, String> {
 /// Keeping discovery a pure function of its inputs removes the mutation at
 /// the root, so no cross-module lock or test serialization is needed.
 pub fn discover_agents_with(
-    path_var: Option<std::ffi::OsString>,
+    path_var: Option<OsString>,
     home: Option<PathBuf>,
 ) -> Result<DiscoveryResults, String> {
-    // Walk PATH directories
+    discover_agents_with_platform(
+        path_var,
+        std::env::var_os("PATHEXT"),
+        home,
+        PlatformMode::current(),
+    )
+}
+
+/// Platform-parameterized core of [`discover_agents`] accepting explicit
+/// `PATH`, `PATHEXT`, home directory, and [`PlatformMode`].
+pub fn discover_agents_with_platform(
+    path_var: Option<OsString>,
+    pathext_var: Option<OsString>,
+    home: Option<PathBuf>,
+    platform: PlatformMode,
+) -> Result<DiscoveryResults, String> {
+    // Walk PATH directories via the shared cross-platform binary resolver
     let target_binaries = [
         "agy", "kimi", "opencode", "hermes", "gestalt", "claude", "codex", "orca", "jules", "agent",
     ];
 
+    let directories: Vec<PathBuf> = path_var
+        .as_ref()
+        .map(|raw| std::env::split_paths(raw).collect())
+        .unwrap_or_default();
+
     let mut path_agents = Vec::new();
-    if let Some(path_var) = path_var {
-        for dir in std::env::split_paths(&path_var) {
-            for binary_name in &target_binaries {
-                let binary_path = dir.join(binary_name);
-                if binary_path.is_file() {
-                    // Check if it is already in our list (avoid duplicates from different PATH entries)
-                    if !path_agents.contains(&binary_path) {
-                        path_agents.push(binary_path);
-                    }
-                }
+    for binary_name in target_binaries {
+        if let Ok(binary_path) = resolve_binary_in_dirs(
+            binary_name,
+            &directories,
+            pathext_var.as_deref(),
+            platform,
+            false,
+        ) {
+            if !path_agents.contains(&binary_path) {
+                path_agents.push(binary_path);
             }
         }
     }
@@ -227,6 +255,22 @@ mod tests {
 
         assert_eq!(results.orca_hooks.len(), 1);
         assert!(results.orca_hooks[0].ends_with("hook1"));
+    }
+
+    #[test]
+    fn test_discover_agents_windows_pathext_and_deduplication() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (d1, d2) = (tmp.path().join("b1"), tmp.path().join("b2"));
+        fs::create_dir_all(&d1).unwrap();
+        fs::create_dir_all(&d2).unwrap();
+        let (claude, opencode) = (d1.join("claude.cmd"), d2.join("opencode.exe"));
+        fs::write(&claude, b"").unwrap();
+        fs::write(&opencode, b"").unwrap();
+        fs::write(d2.join("claude.exe"), b"").unwrap();
+        let path = std::env::join_paths([&d1, &d2]).unwrap();
+        let res =
+            discover_agents_with_platform(Some(path), None, None, PlatformMode::Windows).unwrap();
+        assert_eq!(res.path_agents, vec![opencode, claude]);
     }
 
     #[tokio::test]
