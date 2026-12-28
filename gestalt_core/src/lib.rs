@@ -17,6 +17,7 @@
 
 pub mod adapters;
 pub mod application;
+pub mod binary;
 pub mod bus;
 pub mod config;
 pub mod context;

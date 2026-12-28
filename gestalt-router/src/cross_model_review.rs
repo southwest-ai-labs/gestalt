@@ -8,7 +8,6 @@
 use crate::exec_validation::{validate_bare_non_shell_program, ProgramValidationError};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs;
 use std::path::Path;
 use std::process::Command;
 
@@ -151,14 +150,11 @@ impl ReviewDecision {
 
 impl CrossModelReviewConfig {
     pub fn load_from_repo(repo_root: &Path) -> Result<Self, String> {
-        let cfg_path = repo_root.join(".gestalt").join("review.toml");
-        if !cfg_path.exists() {
+        let Some(parsed) =
+            crate::config_loader::load_optional_gestalt_toml::<Self>(repo_root, "review.toml")?
+        else {
             return Ok(Self::default());
-        }
-        let raw = fs::read_to_string(&cfg_path)
-            .map_err(|e| format!("Failed reading {}: {e}", cfg_path.display()))?;
-        let parsed: Self = toml::from_str(&raw)
-            .map_err(|e| format!("Invalid TOML in {}: {e}", cfg_path.display()))?;
+        };
         parsed.validate()?;
         Ok(parsed)
     }
@@ -354,6 +350,7 @@ fn extract_json_object(raw: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn picks_different_model_family_for_review() {

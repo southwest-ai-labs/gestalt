@@ -210,28 +210,6 @@ pub fn retry_backoff_secs(attempts: i64) -> i64 {
     exponential.clamp(MIN_RETRY_BACKOFF_SECS, MAX_RETRY_BACKOFF_SECS)
 }
 
-/// Reads the bus bearer token from `GESTALT_BUS_TOKEN` or `GESTALT_API_TOKEN`.
-pub fn bus_auth_token() -> Option<String> {
-    ["GESTALT_BUS_TOKEN", "GESTALT_API_TOKEN"]
-        .iter()
-        .filter_map(|k| std::env::var(k).ok())
-        .map(|t| t.trim().to_string())
-        .find(|t| !t.is_empty())
-}
-
-/// Builds a reqwest client with the bearer token (when valid) and a fixed timeout.
-pub fn bus_client_with_token(token: Option<&str>) -> reqwest::Client {
-    let mut builder = reqwest::Client::builder().timeout(BUS_POST_TIMEOUT);
-    if let Some(token) = token {
-        if let Ok(value) = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")) {
-            let mut headers = reqwest::header::HeaderMap::new();
-            headers.insert(reqwest::header::AUTHORIZATION, value);
-            builder = builder.default_headers(headers);
-        }
-    }
-    builder.build().unwrap_or_else(|_| reqwest::Client::new())
-}
-
 enum SourceAdapter {
     OpenCode(OpenCodeSource),
     T3(T3Source),
@@ -739,7 +717,8 @@ pub async fn run_sqlite_collect(
         .ensure_schema()
         .context("failed to ensure shadow store schema")?;
 
-    let client = bus_client_with_token(bus_auth_token().as_deref());
+    let token = gestalt_router::bus_security::configured_bus_token();
+    let client = crate::bus_auth::build_bus_client(BUS_POST_TIMEOUT, token.as_deref());
     let mut poller = AdaptivePoller::new(config.poll_interval_ms.max(500), 10_000);
     let enabled_sources = sqlite.sources.iter().filter(|s| s.enabled).count();
     let (mut sources, startup_warnings) = init_sources(&sqlite, &config.project_id, &store);
@@ -1161,7 +1140,8 @@ enabled = true
             let _ = stream.write_all(resp.as_bytes()).await;
             req
         });
-        let client = bus_client_with_token(Some("collector-test-token"));
+        let client =
+            crate::bus_auth::build_bus_client(BUS_POST_TIMEOUT, Some("collector-test-token"));
         let resp = client
             .post(format!("http://{addr}/api/events/batch"))
             .json(&serde_json::json!([]))
@@ -1373,7 +1353,7 @@ enabled = true
         let body = json!({"status": "ok", "receipts": receipts}).to_string();
         let bus_url = spawn_mock_bus("200 OK", body).await;
 
-        let client = bus_client_with_token(None);
+        let client = crate::bus_auth::build_bus_client(BUS_POST_TIMEOUT, None);
         let writes_before = store.db().metrics().write_count.load(Ordering::SeqCst);
         let stats = flush_outbox(&client, &bus_url, &store, 32).await;
         let writes_used = store.db().metrics().write_count.load(Ordering::SeqCst) - writes_before;
@@ -1440,7 +1420,7 @@ enabled = true
         let long_err = format!("upstream\n{}", "x".repeat(300));
         let bus_url = spawn_mock_bus("500 Internal Server Error", long_err).await;
 
-        let client = bus_client_with_token(None);
+        let client = crate::bus_auth::build_bus_client(BUS_POST_TIMEOUT, None);
         let writes_before = store.db().metrics().write_count.load(Ordering::SeqCst);
         let stats = flush_outbox(&client, &bus_url, &store, 32).await;
         let writes_used = store.db().metrics().write_count.load(Ordering::SeqCst) - writes_before;

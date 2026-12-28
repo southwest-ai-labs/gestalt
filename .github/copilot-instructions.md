@@ -34,14 +34,14 @@ When user says "I need X" or "Fix Y":
 
 ## 🔄 The Loop (Workflow)
 
-1. **READ**: `.gitcore/ARCHITECTURE.md` + `gh issue list --assignee @me`
+1. **READ**: `AGENTS.md` + `ARCHITECTURE.md` + `gh issue list --assignee @me`
 2. **ACT**: `git checkout -b feat/issue-N` -> Code -> Test
-3. **UPDATE**: `git commit` -> `gh pr create`
+3. **UPDATE**: `git commit` -> `gh pr create` (using `.github/PULL_REQUEST_TEMPLATE.md` with raw validation output)
 
-## 🏗️ Architecture First
-Before implementing infrastructure:
-1. Read `.gitcore/ARCHITECTURE.md`
-2. If conflict, ARCHITECTURE wins.
+## 🏗️ Source of Truth (Code Beats Stale Docs)
+Before implementing changes:
+1. Read `AGENTS.md` and `ARCHITECTURE.md` for design context.
+2. If documentation conflicts with `main`, **`main` code wins** — verify against actual source code and update stale docs in a scoped follow-up or the same PR when relevant.
 
 ## ⚛️ Atomic Commits
 One logical change per commit.
