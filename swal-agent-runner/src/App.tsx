@@ -1,4 +1,4 @@
-import React, { useCallback, useState, useEffect } from "react";
+import React, { useCallback, useState, useEffect, useId } from "react";
 import { useEscapeDismiss } from "./hooks/useEscapeDismiss";
 import {
   GestaltWasmBridge,
@@ -111,6 +111,9 @@ export default function App() {
   });
 
   // Run orchestration forms
+  const taskStatementId = useId();
+  const primaryAgentId = useId();
+  const maxParallelLimitId = useId();
   const [taskText, setTaskText] = useState("Fix linting bugs in the checkout service");
   const [selectedAgent, setSelectedAgent] = useState("agy");
   const [parallelLimit, setParallelLimit] = useState(2);
@@ -412,8 +415,11 @@ export default function App() {
 
                 <form onSubmit={handleExecuteRun} className="space-y-4 text-xs">
                   <div>
-                    <label className="block text-slate-400 mb-1">Target Task Statement</label>
+                    <label htmlFor={taskStatementId} className="block text-slate-400 mb-1">
+                      Target Task Statement
+                    </label>
                     <textarea
+                      id={taskStatementId}
                       value={taskText}
                       onChange={(e) => setTaskText(e.target.value)}
                       className="w-full bg-slate-950 border border-slate-800 rounded-lg p-2.5 text-slate-200 focus:outline-none focus:border-cyan-500"
@@ -423,8 +429,11 @@ export default function App() {
                   </div>
 
                   <div>
-                    <label className="block text-slate-400 mb-1">Primary Orchestrated Agent</label>
+                    <label htmlFor={primaryAgentId} className="block text-slate-400 mb-1">
+                      Primary Orchestrated Agent
+                    </label>
                     <select
+                      id={primaryAgentId}
                       value={selectedAgent}
                       onChange={(e) => setSelectedAgent(e.target.value)}
                       className="w-full bg-slate-950 border border-slate-800 rounded-lg p-2.5 text-slate-200 focus:outline-none focus:border-cyan-500"
@@ -437,8 +446,11 @@ export default function App() {
                   </div>
 
                   <div>
-                    <label className="block text-slate-400 mb-1">Max Parallel Limit</label>
+                    <label htmlFor={maxParallelLimitId} className="block text-slate-400 mb-1">
+                      Max Parallel Limit
+                    </label>
                     <input
+                      id={maxParallelLimitId}
                       type="number"
                       value={parallelLimit}
                       onChange={(e) => setParallelLimit(parseInt(e.target.value) || 1)}
