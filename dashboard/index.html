@@ -34,6 +34,26 @@
       box-sizing: border-box;
     }
 
+    :focus-visible {
+      outline: 2px solid var(--primary);
+      outline-offset: 2px;
+    }
+
+    @supports not selector(:focus-visible) {
+      :focus {
+        outline: 2px solid var(--primary);
+        outline-offset: 2px;
+      }
+    }
+
+    @media (forced-colors: active) {
+      :focus-visible,
+      .token-box:focus-within {
+        outline: 2px solid Highlight !important;
+        outline-offset: 2px;
+      }
+    }
+
     body {
       margin: 0;
       min-height: 100vh;
@@ -257,11 +277,16 @@
       transition: color 0.15s ease, background 0.15s ease;
     }
 
-    .clear-btn:hover,
+    .clear-btn:hover {
+      color: var(--text);
+      background: var(--surface-high);
+    }
+
     .clear-btn:focus-visible {
       color: var(--text);
       background: var(--surface-high);
-      outline: none;
+      outline: 2px solid var(--primary);
+      outline-offset: 2px;
     }
 
     .auto-refresh-btn {
@@ -924,7 +949,6 @@
           class="auto-refresh-btn tabular-nums"
           type="button"
           aria-pressed="true"
-          aria-label="Toggle 10-second automatic refresh"
         >
           <span class="status-dot" aria-hidden="true"></span>
           <span id="auto-refresh-label">Auto-refresh: 10s</span>
