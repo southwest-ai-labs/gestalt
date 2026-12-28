@@ -5,7 +5,9 @@ name: "Guardian Agent"
 
 on:
   pull_request:
-    types: [opened, synchronize, review_submitted, checks_run]
+    types: [opened, synchronize, reopened, ready_for_review]
+  pull_request_review:
+    types: [submitted]
   workflow_dispatch:
     inputs:
       pr_number:
@@ -34,12 +36,9 @@ jobs:
         run: |
           PR_NUM=${PR_NUM_IN}
           case "$PR_NUM" in ""|*[!0-9]*) echo "Invalid PR number" >&2; exit 1;; esac
-          echo "pr_number=$PR_NUM" >> $GITHUB_OUTPUT
+          echo "pr_number=$PR_NUM" >> "$GITHUB_OUTPUT"
 
-          gh pr view $PR_NUM --json title,state,author,baseRefName,headRefName -q '.'
-
-          # Get check status
-          echo "checks=$(gh pr view $PR_NUM --json statusCheckRollup -q '.statusCheckRollup')" >> $GITHUB_OUTPUT
+          gh pr view "$PR_NUM" --json title,state,author,baseRefName,headRefName -q '.'
 
       - name: Calculate Confidence Score
         id: confidence
@@ -47,9 +46,20 @@ jobs:
           PR: ${{ steps.pr-info.outputs.pr_number }}
         run: |
           # Factors
-          CI_PASSED=true
-          CHANGES_SIZE=$(gh pr view "$PR" --json additions -q '.additions')
-          HAS_TESTS=$(gh pr view "$PR" --json files -q '.files | length')
+          CHECKS_JSON=$(gh pr checks "$PR" --json name,bucket,state 2>/dev/null || true)
+          if [ -n "$CHECKS_JSON" ] && printf '%s\n' "$CHECKS_JSON" | jq -e '
+            type == "array" and
+            ([.[] | select(.name != "Guardian Agent" and .name != "guardian")] as $checks |
+              ($checks | length) > 0 and
+              ($checks | all(.bucket == "pass" or .bucket == "skipping")))
+          ' >/dev/null 2>&1; then
+            CI_PASSED=true
+          else
+            CI_PASSED=false
+          fi
+
+          CHANGES_SIZE=$(gh pr view "$PR" --json additions,deletions -q '(.additions // 0) + (.deletions // 0)')
+          HAS_TESTS=$(gh pr view "$PR" --json files -q '[.files[]?.path | select(test("(^|/)tests/") or ((split("/") | last) | test("(_tests?|\\.(test|spec))\\.")))] | length')
 
           # Calculate (simplified)
           CONFIDENCE=50  # Base
@@ -60,7 +70,7 @@ jobs:
           fi
 
           # Small changes +10
-          if [ "$CHANGES_SIZE" -lt 500 ]; then
+          if [ "$CHANGES_SIZE" -le 500 ]; then
             CONFIDENCE=$((CONFIDENCE + 10))
           fi
 
@@ -71,6 +81,7 @@ jobs:
 
           echo "confidence=$CONFIDENCE" >> "$GITHUB_OUTPUT"
           echo "ci_passed=$CI_PASSED" >> "$GITHUB_OUTPUT"
+          echo "changes_size=$CHANGES_SIZE" >> "$GITHUB_OUTPUT"
 
       - name: Guardian Decision
         id: decision
@@ -78,20 +89,36 @@ jobs:
           PR: ${{ steps.pr-info.outputs.pr_number }}
           CONF: ${{ steps.confidence.outputs.confidence }}
           CI: ${{ steps.confidence.outputs.ci_passed }}
+          CHANGES_SIZE: ${{ steps.confidence.outputs.changes_size }}
         run: |
           echo "Guardian Analysis for PR #$PR"
           echo "Confidence Score: $CONF%"
           echo "CI Status: $CI"
+          echo "Changed Lines: $CHANGES_SIZE"
 
-          # Auto-merge conditions (70% confidence threshold)
-          if [ "$CI" = "true" ] && [ "$CONF" -ge 70 ]; then
+          REASONS=()
+          if [ "$CI" != "true" ]; then
+            REASONS+=("CI checks have not all passed")
+          fi
+          if [ "$CHANGES_SIZE" -gt 500 ]; then
+            REASONS+=("diff exceeds 500 changed lines ($CHANGES_SIZE lines)")
+          fi
+          if [ "$CONF" -lt 70 ]; then
+            REASONS+=("confidence score is below 70% ($CONF%)")
+          fi
+
+          # Auto-merge conditions: CI passed, diff <= 500 lines, and >= 70% confidence
+          if [ "$CI" = "true" ] && [ "$CHANGES_SIZE" -le 500 ] && [ "$CONF" -ge 70 ]; then
             echo "decision=auto-merge" >> "$GITHUB_OUTPUT"
+            echo "reason=" >> "$GITHUB_OUTPUT"
             echo "🤖 Guardian: CONFIDENCE $CONF% - AUTO-MERGE ENABLED"
 
             # In production: gh pr merge "$PR" --auto --delete-branch
           else
+            REASON=$(IFS='; '; echo "${REASONS[*]}")
             echo "decision=review-required" >> "$GITHUB_OUTPUT"
-            echo "🤖 Guardian: CONFIDENCE $CONF% - MANUAL REVIEW REQUIRED"
+            echo "reason=$REASON" >> "$GITHUB_OUTPUT"
+            echo "🤖 Guardian: CONFIDENCE $CONF% - MANUAL REVIEW REQUIRED ($REASON)"
           fi
 
       - name: Post Decision
@@ -99,11 +126,12 @@ jobs:
           PR: ${{ steps.pr-info.outputs.pr_number }}
           DECISION: ${{ steps.decision.outputs.decision }}
           CONF: ${{ steps.confidence.outputs.confidence }}
+          REASON: ${{ steps.decision.outputs.reason }}
         run: |
           if [ "$DECISION" = "auto-merge" ]; then
             BODY="🤖 **Guardian Decision**: AUTO-MERGE (Confidence: $CONF%)"
             gh pr comment "$PR" --body "$BODY"
           else
-            BODY="🤖 **Guardian Decision**: Manual review required. CI must pass and confidence must be ≥70%."
+            BODY="🤖 **Guardian Decision**: Manual review required (Confidence: $CONF%). Reason: $REASON."
             gh pr comment "$PR" --body "$BODY"
           fi
