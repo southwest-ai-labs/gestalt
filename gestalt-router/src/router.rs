@@ -707,6 +707,7 @@ impl Router {
                         changed_files: Vec::new(),
                         run_id: Some(run_id_clone),
                         worktree_path: Some(wt_path.to_string_lossy().to_string()),
+                        log_path: None,
                     });
                 }
                 // Set agent state to Running in MemState
@@ -797,6 +798,7 @@ impl Router {
                         changed_files: Vec::new(),
                         run_id: run_result.run_id,
                         worktree_path: run_result.worktree_path,
+                        log_path: run_result.log_path,
                     });
                 }
 
@@ -1779,6 +1781,7 @@ mod retry_tests {
             duration_ms: 0,
             run_id: None,
             worktree_path: None,
+            log_path: None,
         }
     }
 
