@@ -1,11 +1,30 @@
 $ErrorActionPreference = "Stop"
 Write-Host "=== [Gestalt v1.0+ F07] Despliegue Local (Windows) ==="
 
-cargo build --release -p gestalt_cli --bin gestalt_cli
+cargo build --release -p gestalt_cli -p gestalt_mcp -p gestalt_acp
 $installDir = if ($env:GESTALT_INSTALL_DIR) { $env:GESTALT_INSTALL_DIR } else { Join-Path $env:USERPROFILE ".local\bin" }
 New-Item -ItemType Directory -Force -Path $installDir | Out-Null
-Copy-Item "target\release\gestalt_cli.exe" (Join-Path $installDir "gestalt.exe") -Force
-Write-Host "[OK] Binario instalado en $installDir\gestalt.exe"
+
+function Install-StagedBinary([string]$Source, [string]$Destination) {
+    $old = "$Destination.old"
+    if (Test-Path $old) {
+        try { Remove-Item -Path $old -Force -ErrorAction Stop } catch { Move-Item -Path $old -Destination "$Destination.old.$PID" -Force }
+    }
+    $tmp = "$Destination.tmp.$PID"
+    Copy-Item -Path $Source -Destination $tmp -Force
+    if (Test-Path $Destination) { Move-Item -Path $Destination -Destination $old -Force }
+    Move-Item -Path $tmp -Destination $Destination -Force
+    if (Test-Path $old) { Remove-Item -Path $old -Force -ErrorAction SilentlyContinue }
+    Write-Host "[OK] Binario instalado en $Destination"
+}
+
+Install-StagedBinary -Source "target\release\gestalt_cli.exe" -Destination (Join-Path $installDir "gestalt.exe")
+Install-StagedBinary -Source "target\release\gestalt_mcp.exe" -Destination (Join-Path $installDir "gestalt_mcp.exe")
+if (Test-Path "target\release\gestalt_acp.exe") {
+    Install-StagedBinary -Source "target\release\gestalt_acp.exe" -Destination (Join-Path $installDir "gestalt_acp.exe")
+} else {
+    Write-Host "[SKIP] target\release\gestalt_acp.exe no presente (gestalt_acp sin target binario todavía)"
+}
 
 New-Item -ItemType Directory -Force -Path ".gestalt" | Out-Null
 foreach ($tpl in @("collectors.toml","worktree.toml","review.toml","quota.toml","cognitive.toml","bus-security.toml")) {

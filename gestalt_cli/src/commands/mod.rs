@@ -1,8 +1,10 @@
 pub mod acp_serve;
 pub mod bus_subscribe;
 pub mod cognitive;
+pub mod companion_bin;
 pub mod doctor;
 pub mod doctor_nix;
+pub mod mcp_serve;
 pub mod observe_install;
 pub mod review_quota;
 pub mod shadow;

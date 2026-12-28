@@ -622,6 +622,89 @@ fn test_run_multibyte_utf8_output_does_not_panic() {
 }
 
 #[test]
+fn test_mcp_serve_and_legacy_serve_launch_companion_without_cargo() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let args_file = dir.path().join("mcp_args.txt");
+    #[cfg(unix)]
+    let fake = {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.path().join("fake_mcp.sh");
+        let body = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"",
+            args_file.display()
+        );
+        writeln!(std::fs::File::create(&p).unwrap(), "{body}").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+    #[cfg(windows)]
+    let fake = {
+        let p = dir.path().join("fake_mcp.cmd");
+        writeln!(
+            std::fs::File::create(&p).unwrap(),
+            "@echo off\r\necho %* > \"{}\"",
+            args_file.display()
+        )
+        .unwrap();
+        p
+    };
+
+    let cases: [(&[&str], &str, &str); 2] = [
+        (
+            &["mcp", "serve", "--port", "4123", "--transport", "stdio"],
+            "stdio",
+            "127.0.0.1:4123",
+        ),
+        (&["serve", "--port", "4124"], "http", "127.0.0.1:4124"),
+    ];
+    for (args, tr, bind) in cases {
+        let out = Command::new(env!("CARGO_BIN_EXE_gestalt_cli"))
+            .current_dir(dir.path())
+            .env("PATH", "")
+            .env("GESTALT_MCP_BIN", &fake)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let cap = std::fs::read_to_string(&args_file).unwrap();
+        assert!(
+            cap.contains("--transport")
+                && cap.contains(tr)
+                && cap.contains("--bind")
+                && cap.contains(bind)
+        );
+    }
+
+    let iso = tempfile::tempdir().unwrap();
+    let copy = iso.path().join(if cfg!(windows) {
+        "gestalt.exe"
+    } else {
+        "gestalt"
+    });
+    std::fs::copy(env!("CARGO_BIN_EXE_gestalt_cli"), &copy).unwrap();
+    let out = Command::new(&copy)
+        .current_dir(iso.path())
+        .env("PATH", "")
+        .env_remove("GESTALT_MCP_BIN")
+        .args(["mcp", "serve"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let msg = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(msg.contains("Failed to resolve") && msg.contains("GESTALT_MCP_BIN"));
+    assert!(msg.contains("deploy-local") && !msg.contains("Building gestalt_mcp"));
+}
+
+#[test]
 fn test_run_rejects_unmatched_quote_in_agents_flag() {
     let bin_path = env!("CARGO_BIN_EXE_gestalt_cli");
     let output = Command::new(bin_path)
