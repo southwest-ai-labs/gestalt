@@ -748,9 +748,18 @@ mod tests {
         let sent: serde_json::Value =
             serde_json::from_str(&requests[0].body).expect("add body json");
         assert_eq!(sent["path"], prepared.path);
-        assert_eq!(sent["kind"], "execution");
+        assert!(sent.get("kind").is_none());
         assert_eq!(sent["content"], prepared.content);
-        assert_eq!(sent["metadata"], prepared.metadata);
+        assert_eq!(sent["metadata"]["kind"], "event");
+        assert_eq!(sent["metadata"]["evidence_kind"], "execution_trace");
+        assert_eq!(sent["metadata"]["gestalt_kind"], "execution");
+        for (k, v) in prepared
+            .metadata
+            .as_object()
+            .expect("prepared metadata object")
+        {
+            assert_eq!(&sent["metadata"][k], v, "preserved metadata key {k}");
+        }
 
         let row = store
             .get_xavier_delivery("evt-redact")

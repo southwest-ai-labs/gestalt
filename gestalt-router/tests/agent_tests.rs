@@ -51,6 +51,7 @@ fn test_agent_result_success() {
         duration_ms: 1500,
         run_id: None,
         worktree_path: None,
+        log_path: None,
     };
     assert_eq!(result.state, AgentState::Success);
     assert_eq!(result.changed_files.len(), 1);
@@ -68,6 +69,7 @@ fn test_agent_result_crashed() {
         duration_ms: 500,
         run_id: None,
         worktree_path: None,
+        log_path: None,
     };
     assert_eq!(result.state, AgentState::Crashed);
     assert!(result.error.is_some());
@@ -85,6 +87,7 @@ fn test_agent_result_timeout() {
         duration_ms: 30000,
         run_id: None,
         worktree_path: None,
+        log_path: None,
     };
     assert_eq!(result.state, AgentState::Timeout);
 }
@@ -101,6 +104,7 @@ fn test_agent_result_no_changes() {
         duration_ms: 100,
         run_id: None,
         worktree_path: None,
+        log_path: None,
     };
     assert_eq!(result.state, AgentState::NoChanges);
     assert!(result.changed_files.is_empty());
@@ -118,6 +122,7 @@ fn test_agent_result_serialization() {
         duration_ms: 1000,
         run_id: None,
         worktree_path: None,
+        log_path: None,
     };
     let json = serde_json::to_string(&result).unwrap();
     assert!(json.contains("ser-test"));
