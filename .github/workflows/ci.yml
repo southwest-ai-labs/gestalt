@@ -2,6 +2,7 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   push:
     branches: ["main"]
 
@@ -274,6 +275,26 @@ jobs:
       - name: Run public repository hygiene check
         run: python3 scripts/check-public-hygiene.py
 
+  pr-size-gate:
+    name: PR Size Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check PR diff size (blocking)
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: python3 scripts/check-pr-size.py
+
   ledger-status-guard:
     name: Ledger Status Guard
     runs-on: ubuntu-latest
@@ -325,6 +346,7 @@ jobs:
       - skill-lint
       - workflow-lint
       - public-hygiene
+      - pr-size-gate
       - ledger-status-guard
     steps:
       - name: Verify all required CI jobs passed or skipped
@@ -336,9 +358,10 @@ jobs:
           import json, os, sys
 
           needs = json.loads(os.environ["NEEDS_JSON"])
+          event_name = os.environ.get("EVENT_NAME", "")
           always_required = {"changes", "public-hygiene"}
-          if os.environ.get("EVENT_NAME") == "pull_request":
-              always_required.add("ledger-status-guard")
+          if event_name == "pull_request":
+              always_required.update({"pr-size-gate", "ledger-status-guard"})
 
           failed = []
           for job, info in sorted(needs.items()):
