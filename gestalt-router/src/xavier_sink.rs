@@ -403,6 +403,17 @@ impl XavierEventSink {
                     Some(fetched_status.clone())
                 };
 
+                if fetched.status.eq_ignore_ascii_case("error")
+                    || fetched.status.eq_ignore_ascii_case("blocked")
+                {
+                    return DeliveryOutcome::Unverified {
+                        remote_id: Some(remote_id),
+                        remote_status: fetched_status_opt.or(add_status_opt),
+                        quota_suspected: false,
+                        reason: format!("GET memory returned non-ok status: {}", fetched.status),
+                    };
+                }
+
                 if fetched.content() == Some(memory.content.as_str()) {
                     return DeliveryOutcome::Verified {
                         remote_id,
@@ -488,6 +499,143 @@ mod tests {
         assert!(path.starts_with("gestalt/bus/executions/"));
         assert!(path.ends_with("-run-1"));
         assert!(!path.contains(' '));
+    }
+
+    async fn spawn_two_step_mock(
+        add_status: u16,
+        add_body: String,
+        get_status: u16,
+        get_body: String,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            for (status, body) in [(add_status, add_body), (get_status, get_body)] {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let mut read_total = 0;
+                loop {
+                    match socket.read(&mut buf[read_total..]).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            read_total += n;
+                            if String::from_utf8_lossy(&buf[..read_total]).contains("\r\n\r\n") {
+                                break;
+                            }
+                            if read_total == buf.len() {
+                                break;
+                            }
+                        },
+                    }
+                }
+                let reason = match status {
+                    200 => "OK",
+                    400 => "Bad Request",
+                    403 => "Forbidden",
+                    404 => "Not Found",
+                    500 => "Internal Server Error",
+                    _ => "Unknown",
+                };
+                let wire = format!(
+                    "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    reason,
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(wire.as_bytes()).await;
+                let _ = socket.flush().await;
+            }
+        });
+        (format!("http://{}", addr), handle)
+    }
+
+    fn sample_bus_event() -> BusEvent {
+        BusEvent::new("hermes", "run_finished", "verified memory payload")
+            .with_run_id("run-1")
+            .with_project("xavier")
+            .with_state("Success")
+            .with_metadata(json!({"source": "test"}))
+    }
+
+    #[tokio::test]
+    async fn deliver_verified_does_not_flag_quota_suspected_on_forbidden_or_bad_request() {
+        for (get_status, get_body, expected_token) in [
+            (
+                403u16,
+                r#"{"status":"error","code":"FORBIDDEN","message":"Access denied by classification clearance"}"#,
+                "FORBIDDEN",
+            ),
+            (
+                400u16,
+                r#"{"status":"error","code":"BAD_REQUEST","message":"Invalid memory ID"}"#,
+                "BAD_REQUEST",
+            ),
+            (
+                200u16,
+                r#"{"status":"error","code":"FORBIDDEN","message":"Legacy 200 forbidden"}"#,
+                "FORBIDDEN",
+            ),
+        ] {
+            let add_body = r#"{"status":"ok","id":"mem-123"}"#.to_string();
+            let (url, handle) =
+                spawn_two_step_mock(200, add_body, get_status, get_body.to_string()).await;
+            let client = XavierClient::new(url, "tok".to_string()).unwrap();
+            let sink = XavierEventSink::new(client);
+
+            let outcome = sink.deliver_verified(&sample_bus_event()).await;
+            match outcome {
+                DeliveryOutcome::Unverified {
+                    remote_id,
+                    quota_suspected,
+                    reason,
+                    ..
+                } => {
+                    assert_eq!(remote_id.as_deref(), Some("mem-123"));
+                    assert!(
+                        !quota_suspected,
+                        "expected quota_suspected=false for {get_status} {get_body}, got reason={reason}"
+                    );
+                    assert!(
+                        reason.contains(expected_token),
+                        "expected {expected_token} in reason: {reason}"
+                    );
+                },
+                other => panic!("expected Unverified, got {other:?}"),
+            }
+            handle.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn deliver_verified_flags_quota_suspected_on_not_found() {
+        let add_body = r#"{"status":"ok","id":"mem-404"}"#.to_string();
+        let get_body =
+            r#"{"status":"error","code":"NOT_FOUND","message":"Memory not found"}"#.to_string();
+        let (url, handle) = spawn_two_step_mock(200, add_body, 404, get_body).await;
+        let client = XavierClient::new(url, "tok".to_string()).unwrap();
+        let sink = XavierEventSink::new(client);
+
+        let outcome = sink.deliver_verified(&sample_bus_event()).await;
+        match outcome {
+            DeliveryOutcome::Unverified {
+                remote_id,
+                quota_suspected,
+                reason,
+                ..
+            } => {
+                assert_eq!(remote_id.as_deref(), Some("mem-404"));
+                assert!(quota_suspected, "expected quota_suspected=true on 404");
+                assert!(reason.contains("404"), "expected 404 in reason: {reason}");
+            },
+            other => panic!("expected Unverified, got {other:?}"),
+        }
+        handle.abort();
     }
 
     #[test]
