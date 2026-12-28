@@ -478,9 +478,7 @@ fn test_mcp_serve_and_legacy_serve_launch_companion_without_cargo() {
             args_file.display()
         );
         writeln!(std::fs::File::create(&p).unwrap(), "{body}").unwrap();
-        let mut perms = std::fs::metadata(&p).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&p, perms).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         p
     };
     #[cfg(windows)]
