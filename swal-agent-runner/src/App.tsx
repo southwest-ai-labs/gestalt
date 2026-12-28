@@ -208,8 +208,13 @@ export default function App() {
             <Layers className="w-6 h-6 text-cyan-400" />
             <span className="text-lg font-bold tracking-wider text-slate-50 uppercase">SWAL Runner</span>
           </div>
-          <button className="lg:hidden text-slate-400 hover:text-slate-100" onClick={() => setSidebarOpen(false)}>
-            <X className="w-5 h-5" />
+          <button
+            type="button"
+            aria-label="Close navigation menu"
+            className="lg:hidden text-slate-400 hover:text-slate-100"
+            onClick={() => setSidebarOpen(false)}
+          >
+            <X className="w-5 h-5" aria-hidden="true" />
           </button>
         </div>
 
@@ -265,8 +270,14 @@ export default function App() {
       {/* Main Content Area */}
       <div className="flex-1 flex flex-col overflow-hidden bg-slate-950">
         <header className="flex items-center justify-between h-16 px-6 border-b border-slate-800 bg-slate-900/20">
-          <button className="lg:hidden text-slate-400 hover:text-slate-100" onClick={() => setSidebarOpen(true)}>
-            <Menu className="w-6 h-6" />
+          <button
+            type="button"
+            aria-label="Open navigation menu"
+            aria-expanded={sidebarOpen}
+            className="lg:hidden text-slate-400 hover:text-slate-100"
+            onClick={() => setSidebarOpen(true)}
+          >
+            <Menu className="w-6 h-6" aria-hidden="true" />
           </button>
           <div className="hidden lg:flex items-center space-x-3">
             <span className="text-xs px-2.5 py-1 rounded bg-slate-800 border border-slate-700 text-cyan-400 font-mono">React v19.0.0</span>
