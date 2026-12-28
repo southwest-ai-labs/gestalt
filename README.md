@@ -73,13 +73,7 @@ Verify environment readiness, database paths, and agent connectivity before runn
 
 ### Multi-Agent Orchestration
 
-Discover which built-in coding agent presets (`claude`, `codex`, `gemini`, `opencode`) are installed and have API keys configured on your machine:
-
-```bash
-./target/release/gestalt_cli agent list
-```
-
-Orchestrate one or more coding agents concurrently on a specific engineering task:
+Orchestrate one or more built-in coding agent presets (`claude`, `codex`, `gemini`, `opencode`) concurrently on a specific engineering task:
 
 ```bash
 ./target/release/gestalt_cli run \
@@ -90,7 +84,7 @@ Orchestrate one or more coding agents concurrently on a specific engineering tas
   --timeout 300
 ```
 
-You can also pass multiple presets (`--agents claude --agents codex`), override presets in `agent-registry.toml` via `command`, `args`, and `env_pass`, or pass a shell-quoted custom command (`--agents 'my-agent --prompt "fix auth"'`).
+You can also pass multiple presets (`--agents claude --agents codex`), override presets in `agent-registry.toml` via `command` and `args`, or pass a shell-quoted custom command (`--agents 'my-agent --prompt "fix auth"'`).
 
 ### Event Bus Service
 
@@ -153,13 +147,6 @@ $ gestalt doctor
 ✅ Bus serve reachability: Reachable (port 8081)
 =============================================
 Verdict: Healthy! All environment components are fully operational.
-
-$ gestalt agent list
-Built-in coding agent presets:
-  ✅ claude     binary: found (/usr/local/bin/claude) | api key: set (ANTHROPIC_API_KEY)
-  ⚠️ codex      binary: missing (`codex` not on PATH) | api key: unset (set OPENAI_API_KEY)
-  ⚠️ gemini     binary: missing (`gemini` not on PATH) | api key: unset (set GEMINI_API_KEY or GOOGLE_API_KEY)
-  ⚠️ opencode   binary: missing (`opencode` not on PATH) | api key: unset (set ANTHROPIC_API_KEY or OPENAI_API_KEY or GEMINI_API_KEY or GOOGLE_API_KEY or OPENROUTER_API_KEY)
 
 $ gestalt run --task "Refactor error handling in router" --agents claude --base-ref main --max-parallel 2 --timeout 180
 🚀 Gestalt Router Run

@@ -70,9 +70,6 @@ pub struct AgentEntry {
     /// Optional argument template (supports `{task}`, `{prompt}`, and `{query}` placeholders)
     #[serde(default)]
     pub args: Vec<String>,
-    /// Optional allowlist of host environment variables to forward to the child process
-    #[serde(default)]
-    pub env_pass: Vec<String>,
     /// Cuándo se marcó como ocupado (para timeout automático)
     #[serde(skip)]
     pub ocupado_desde: Option<Instant>,
@@ -730,7 +727,7 @@ rate_limit = { rpm = 60, tpm = 100000 }
     }
 
     #[test]
-    fn test_agent_entry_optional_command_args_and_env_pass() {
+    fn test_agent_entry_optional_command_and_args() {
         let toml = r#"
 [[agents]]
 name = "claude"
@@ -740,7 +737,6 @@ type = "Cli"
 capabilities = ["code", "edit"]
 command = "/usr/local/bin/claude"
 args = ["-p", "{task}"]
-env_pass = ["ANTHROPIC_API_KEY", "GH_TOKEN"]
 
 [[agents]]
 name = "minimal"
@@ -752,11 +748,9 @@ type = "Cli"
         let claude = registry.find_by_name("claude").unwrap();
         assert_eq!(claude.command.as_deref(), Some("/usr/local/bin/claude"));
         assert_eq!(claude.args, vec!["-p", "{task}"]);
-        assert_eq!(claude.env_pass, vec!["ANTHROPIC_API_KEY", "GH_TOKEN"]);
 
         let minimal = registry.find_by_name("minimal").unwrap();
         assert_eq!(minimal.command, None);
         assert!(minimal.args.is_empty());
-        assert!(minimal.env_pass.is_empty());
     }
 }

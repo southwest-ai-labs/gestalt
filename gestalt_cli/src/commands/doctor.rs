@@ -1,7 +1,4 @@
 use crate::commands::doctor_nix::check_nixos_environment;
-use gestalt_core::application::agent::presets::{
-    format_preset_availability, probe_presets, PresetAvailability,
-};
 use gestalt_core::application::agent::registry::AgentRegistry;
 use gestalt_core::application::agent::xavier::XavierClient;
 use gestalt_router::run_state::StateDb;
@@ -103,27 +100,6 @@ pub fn bus_failure_hint(endpoint: &str) -> String {
     format!(
         "   Hint: Start the event bus with `gestalt bus serve` or set GESTALT_BUS_URL to your running bus endpoint (current: {endpoint})."
     )
-}
-
-pub fn format_doctor_preset_lines(statuses: &[PresetAvailability]) -> Vec<String> {
-    let ready_count = statuses.iter().filter(|s| s.is_ready()).count();
-    let header = if ready_count > 0 {
-        format!(
-            "✅ Coding agent presets: {}/{} ready (run `gestalt agent list` for details)",
-            ready_count,
-            statuses.len()
-        )
-    } else {
-        format!(
-            "⚠️ Coding agent presets: 0/{} ready (install a CLI or set its API key; run `gestalt agent list`)",
-            statuses.len()
-        )
-    };
-    let mut lines = vec![header];
-    for line in format_preset_availability(statuses).lines().skip(1) {
-        lines.push(line.to_string());
-    }
-    lines
 }
 
 fn check_bus_tcp(endpoint: &str) -> Result<(), String> {
@@ -244,14 +220,13 @@ pub async fn run_doctor() {
 
     // 3. Agent Registry Check
     let registry_path = AgentRegistry::resolve_path("agent-registry.toml");
-    let loaded_registry = match AgentRegistry::load(&registry_path) {
+    match AgentRegistry::load(&registry_path) {
         Ok(reg) => {
             println!(
                 "✅ Agent registry parse: Success ({} agents loaded from {})",
                 reg.agents.len(),
                 registry_path.display()
             );
-            Some(reg)
         },
         Err(e) => {
             println!(
@@ -261,14 +236,7 @@ pub async fn run_doctor() {
             );
             println!("{}", registry_failure_hint(&registry_path));
             all_healthy = false;
-            None
         },
-    };
-
-    // 3b. Built-in Coding Agent Presets Readiness Check (advisory; never prints secret values)
-    let preset_statuses = probe_presets(loaded_registry.as_ref());
-    for line in format_doctor_preset_lines(&preset_statuses) {
-        println!("{}", line);
     }
 
     // 4. Bus Serve Reachability Check
@@ -496,29 +464,5 @@ mod tests {
             joined.contains("xavier http"),
             "missing recovery hint: {joined}"
         );
-    }
-
-    #[test]
-    fn doctor_formats_preset_availability_without_leaking_secrets() {
-        let statuses = gestalt_core::application::agent::presets::probe_presets_with(
-            None,
-            |bin| {
-                if bin == "claude" {
-                    Some(std::path::PathBuf::from("/usr/local/bin/claude"))
-                } else {
-                    None
-                }
-            },
-            |var| var == "ANTHROPIC_API_KEY",
-        );
-
-        let lines = format_doctor_preset_lines(&statuses);
-        let joined = lines.join("\n");
-        assert!(joined.contains("1/4 ready"), "unexpected header: {joined}");
-        assert!(joined.contains("claude"));
-        assert!(joined.contains("codex"));
-        assert!(joined.contains("gemini"));
-        assert!(joined.contains("opencode"));
-        assert!(joined.contains("ANTHROPIC_API_KEY"));
     }
 }

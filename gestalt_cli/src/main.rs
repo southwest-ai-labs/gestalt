@@ -612,12 +612,6 @@ enum Commands {
 // Commands::AgentExec or AgentAction represents the CLI structure for thin agent orchestration.
 #[derive(Subcommand, Debug, Clone)]
 pub enum AgentAction {
-    /// List built-in coding agent presets with binary and API key readiness checks
-    List {
-        /// Emit preset availability report as pretty-printed JSON
-        #[arg(long)]
-        json: bool,
-    },
     /// Execute an external agent with context search and bus event trace
     Exec {
         /// Command to execute
@@ -1624,7 +1618,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     command: resolved.command,
                     args: resolved.args,
                     allowed_paths: None,
-                    env: resolved.env,
+                    env: None,
                     capabilities: resolved.capabilities,
                 });
             }
@@ -2784,34 +2778,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
 
         Commands::Agent { action } => match action {
-            AgentAction::List { json } => {
-                let registry_path =
-                    gestalt_core::application::agent::registry::AgentRegistry::resolve_path(
-                        "agent-registry.toml",
-                    );
-                let registry =
-                    gestalt_core::application::agent::registry::AgentRegistry::load(&registry_path)
-                        .ok();
-                let statuses =
-                    gestalt_core::application::agent::presets::probe_presets(registry.as_ref());
-
-                if json {
-                    match serde_json::to_string_pretty(&statuses) {
-                        Ok(out) => println!("{}", out),
-                        Err(e) => {
-                            eprintln!("❌ Failed to serialize preset availability: {}", e);
-                            std::process::exit(1);
-                        },
-                    }
-                } else {
-                    println!(
-                        "{}",
-                        gestalt_core::application::agent::presets::format_preset_availability(
-                            &statuses
-                        )
-                    );
-                }
-            },
             AgentAction::Exec {
                 agent,
                 task,
