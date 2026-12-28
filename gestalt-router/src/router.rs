@@ -20,7 +20,7 @@ use crate::run::{
     AgentResult, AgentSpec, ConflictInfo, RouterError, RouterErrorKind, RunReport, RunSpec,
 };
 use crate::timeline::{Event, EventLog};
-use crate::worktree::WorktreeManager;
+use crate::worktree::{default_worktree_base_dir, WorktreeManager};
 use gestalt_core::ports::outbound::vfs::VirtualFS;
 
 pub struct Router {
@@ -84,9 +84,7 @@ impl Router {
             xavier: std::sync::Mutex::new(None),
             search_engine: None,
             ws_server,
-            worktrees: Arc::new(WorktreeManager::new(std::path::PathBuf::from(
-                "/tmp/gestalt",
-            ))),
+            worktrees: Arc::new(WorktreeManager::new(default_worktree_base_dir())),
             dry_run: false,
             timeout_secs: 300,
             max_retries: 3,
@@ -1994,6 +1992,15 @@ mod retry_tests {
             annotate_retry_count(None, 2),
             "transient failure after 2 retry attempt(s)"
         );
+    }
+
+    #[test]
+    fn router_new_uses_default_worktree_base_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Arc::new(StateDb::open(tmp.path().join("state.db")).unwrap());
+        let runner = Arc::new(MockRunner::with_outcomes(vec![]));
+        let router = Router::new(None, runner, db, MemState::new(), None, None);
+        assert_eq!(router.worktrees.base_dir, default_worktree_base_dir());
     }
 
     #[test]
