@@ -27,7 +27,7 @@
 //!     "token".into(),
 //! ).await?;
 //!
-//! let results = agent.search("query", 10, "hybrid").await?;
+//! let results = agent.search("query", 10, "snippet").await?;
 //! ```
 
 mod agent;
@@ -35,5 +35,5 @@ mod client;
 mod decision;
 
 pub use agent::XavierAgent;
-pub use client::{build_decision_payload, XavierClient};
+pub use client::{build_decision_payload, SearchFilters, XavierClient};
 pub use decision::{DecisionPromoter, DecisionRecord, DecisionStatus};

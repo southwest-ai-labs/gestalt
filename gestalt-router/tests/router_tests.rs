@@ -210,6 +210,7 @@ fn test_agent_result_construction_and_serialization() {
         duration_ms: 1234,
         run_id: Some(Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap()),
         worktree_path: Some("/tmp/worktrees/wt-1".into()),
+        log_path: None,
     };
 
     let json = serde_json::to_string(&result).unwrap();
@@ -238,6 +239,7 @@ fn test_agent_result_failure_case() {
         duration_ms: 500,
         run_id: None,
         worktree_path: None,
+        log_path: None,
     };
 
     assert_eq!(result.state, AgentState::Crashed);
@@ -349,6 +351,7 @@ fn test_run_report_serialization() {
         duration_ms: 100,
         run_id: None,
         worktree_path: None,
+        log_path: None,
     };
 
     let conflict = ConflictInfo {
