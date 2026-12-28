@@ -488,253 +488,137 @@ fn init_temp_git_repo() -> tempfile::TempDir {
     dir
 }
 
-#[test]
-fn test_run_requires_agents_before_side_effects() {
-    let bin_path = env!("CARGO_BIN_EXE_gestalt_cli");
-    let tmp_home = tempfile::tempdir().unwrap();
-    let output = Command::new(bin_path)
-        .env("HOME", tmp_home.path())
-        .args(["run", "--task", "demo"])
-        .output()
-        .expect("execute gestalt run without --agents");
-
-    assert!(!output.status.success());
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stdout.is_empty(),
-        "expected no startup banner on stdout when --agents is missing; stdout:\n{stdout}"
-    );
-    assert!(
-        stderr.contains("--agents"),
-        "expected clap error mentioning --agents; stderr:\n{stderr}"
-    );
-    assert!(
-        !tmp_home.path().join(".gestalt").join("state.db").exists(),
-        "state.db must not be opened before --agents validation"
-    );
+fn run_gestalt(
+    cwd: Option<&std::path::Path>,
+    home: &std::path::Path,
+    args: &[&str],
+) -> (bool, String, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_gestalt_cli"));
+    cmd.env("HOME", home)
+        .env("XAVIER_URL", "http://127.0.0.1:19877")
+        .args(args);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let out = cmd.output().expect("execute gestalt_cli");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
 }
 
 #[test]
-fn test_run_rejects_json_and_telemetry_json_without_telemetry_out() {
-    let bin_path = env!("CARGO_BIN_EXE_gestalt_cli");
-    let tmp_home = tempfile::tempdir().unwrap();
-    let output = Command::new(bin_path)
-        .env("HOME", tmp_home.path())
-        .args([
-            "run",
-            "--task",
-            "demo",
-            "--agents",
-            "true",
-            "--json",
-            "--telemetry-json",
-        ])
-        .output()
-        .expect("execute gestalt run with conflicting JSON flags");
-
-    assert!(!output.status.success());
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stdout.is_empty(),
-        "expected empty stdout on conflicting flags; stdout:\n{stdout}"
-    );
-    assert!(
-        stderr.contains("--telemetry-out"),
-        "expected validation message guiding users to --telemetry-out; stderr:\n{stderr}"
-    );
-}
-
-#[test]
-fn test_run_unwritable_state_db_exits_cleanly() {
-    let bin_path = env!("CARGO_BIN_EXE_gestalt_cli");
+fn test_run_cli_validation_and_unwritable_state_db() {
     let tmp = tempfile::tempdir().unwrap();
-    // Point HOME to a regular file so `<HOME>/.gestalt/state.db` cannot be created.
+    let home = tmp.path();
+
+    // Missing --agents fails in clap before banner or state.db creation.
+    let (ok, stdout, stderr) = run_gestalt(None, home, &["run", "--task", "demo"]);
+    assert!(!ok && stdout.is_empty() && stderr.contains("--agents"));
+    assert!(!home.join(".gestalt").join("state.db").exists());
+
+    // Conflicting --json and stdout --telemetry-json fails cleanly.
+    let args = [
+        "run",
+        "--task",
+        "demo",
+        "--agents",
+        "true",
+        "--json",
+        "--telemetry-json",
+    ];
+    let (ok, stdout, stderr) = run_gestalt(None, home, &args);
+    assert!(!ok && stdout.is_empty() && stderr.contains("--telemetry-out"));
+
+    // Unwritable state.db exits cleanly with path on stderr and no panic.
     let home_file = tmp.path().join("not_a_dir");
     std::fs::write(&home_file, "blocker").unwrap();
-
-    let output = Command::new(bin_path)
-        .env("HOME", &home_file)
-        .env("XAVIER_URL", "http://127.0.0.1:19877")
-        .args(["run", "--task", "demo", "--agents", "true", "--json"])
-        .output()
-        .expect("execute gestalt run with unwritable state.db");
-
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("state.db"),
-        "expected stderr to include state.db path; stderr:\n{stderr}"
-    );
-    assert!(
-        !stderr.contains("panicked at"),
-        "must not panic on StateDb::open error; stderr:\n{stderr}"
-    );
+    let args = ["run", "--task", "demo", "--agents", "true", "--json"];
+    let (ok, _, stderr) = run_gestalt(None, &home_file, &args);
+    assert!(!ok && stderr.contains("state.db") && !stderr.contains("panicked at"));
 }
 
 #[test]
-fn test_run_json_stdout_clean_on_success_and_failure() {
-    let bin_path = env!("CARGO_BIN_EXE_gestalt_cli");
+fn test_run_json_and_telemetry_stdout_and_exit_codes() {
+    use gestalt_router::{run::RunReport, telemetry_contract::TelemetryRunRecord};
     let repo = init_temp_git_repo();
-    let tmp_home = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let cwd = Some(repo.path());
 
-    // 1. Successful agent -> exit 0, clean JSON RunReport with success=true
-    let ok_out = Command::new(bin_path)
-        .current_dir(repo.path())
-        .env("HOME", tmp_home.path())
-        .env("XAVIER_URL", "http://127.0.0.1:19877")
-        .args(["run", "--task", "ok-task", "--agents", "true", "--json"])
-        .output()
-        .expect("execute gestalt run --json (success)");
+    // 1. --json success -> exit 0, clean RunReport JSON with success=true.
+    let args = ["run", "--task", "ok", "--agents", "true", "--json"];
+    let (ok, stdout, stderr) = run_gestalt(cwd, home.path(), &args);
+    assert!(ok, "stderr: {stderr}");
+    let rep: RunReport = serde_json::from_str(&stdout).expect("valid RunReport JSON");
+    assert!(rep.success && rep.agents.len() == 1);
 
-    let ok_stdout = String::from_utf8_lossy(&ok_out.stdout);
-    let ok_stderr = String::from_utf8_lossy(&ok_out.stderr);
-    assert!(
-        ok_out.status.success(),
-        "expected exit 0 on successful run; stdout:\n{ok_stdout}\nstderr:\n{ok_stderr}"
-    );
-    let ok_report: gestalt_router::run::RunReport = serde_json::from_str(&ok_stdout)
-        .unwrap_or_else(|e| {
-            panic!("stdout was not valid RunReport JSON: {e}\nstdout:\n{ok_stdout}")
-        });
-    assert!(ok_report.success);
-    assert_eq!(ok_report.agents.len(), 1);
+    // 2. --json failure -> non-zero exit, clean RunReport JSON with success=false.
+    let args = ["run", "--task", "fail", "--agents", "false", "--json"];
+    let (ok, stdout, _) = run_gestalt(cwd, home.path(), &args);
+    assert!(!ok);
+    let rep: RunReport = serde_json::from_str(&stdout).expect("valid failure RunReport JSON");
+    assert!(!rep.success && rep.agents.len() == 1);
 
-    // 2. Failing agent -> non-zero exit, clean JSON RunReport with success=false
-    let fail_out = Command::new(bin_path)
-        .current_dir(repo.path())
-        .env("HOME", tmp_home.path())
-        .env("XAVIER_URL", "http://127.0.0.1:19877")
-        .args(["run", "--task", "fail-task", "--agents", "false", "--json"])
-        .output()
-        .expect("execute gestalt run --json (failure)");
+    // 3. --telemetry-json without --telemetry-out -> single compact JSON line on stdout.
+    let args = [
+        "run",
+        "--task",
+        "tel",
+        "--agents",
+        "true",
+        "--telemetry-json",
+    ];
+    let (ok, stdout, stderr) = run_gestalt(cwd, home.path(), &args);
+    assert!(ok, "stderr: {stderr}");
+    assert_eq!(stdout.trim().lines().count(), 1);
+    let rec: TelemetryRunRecord = serde_json::from_str(stdout.trim()).expect("valid telemetry");
+    assert_eq!((rec.agents_total, rec.agents_succeeded), (1, 1));
 
-    let fail_stdout = String::from_utf8_lossy(&fail_out.stdout);
-    assert!(
-        !fail_out.status.success(),
-        "expected non-zero exit on failed run; stdout:\n{fail_stdout}"
-    );
-    let fail_report: gestalt_router::run::RunReport = serde_json::from_str(&fail_stdout)
-        .unwrap_or_else(|e| {
-            panic!("stdout was not valid RunReport JSON on failure: {e}\nstdout:\n{fail_stdout}")
-        });
-    assert!(!fail_report.success);
-    assert_eq!(fail_report.agents.len(), 1);
-}
-
-#[test]
-fn test_run_telemetry_json_stdout_and_file_modes() {
-    let bin_path = env!("CARGO_BIN_EXE_gestalt_cli");
-    let repo = init_temp_git_repo();
-    let tmp_home = tempfile::tempdir().unwrap();
-
-    // 1. --telemetry-json without --telemetry-out emits only a single compact TelemetryRunRecord on stdout
-    let tel_out = Command::new(bin_path)
-        .current_dir(repo.path())
-        .env("HOME", tmp_home.path())
-        .env("XAVIER_URL", "http://127.0.0.1:19877")
-        .args([
-            "run",
-            "--task",
-            "tel-stdout",
-            "--agents",
-            "true",
-            "--telemetry-json",
-        ])
-        .output()
-        .expect("execute gestalt run --telemetry-json");
-
-    let tel_stdout = String::from_utf8_lossy(&tel_out.stdout);
-    assert!(
-        tel_out.status.success(),
-        "expected exit 0; stderr: {}",
-        String::from_utf8_lossy(&tel_out.stderr)
-    );
-    assert_eq!(
-        tel_stdout.trim().lines().count(),
-        1,
-        "expected single compact JSON line on stdout; got:\n{tel_stdout}"
-    );
-    let rec: gestalt_router::telemetry_contract::TelemetryRunRecord =
-        serde_json::from_str(tel_stdout.trim()).unwrap_or_else(|e| {
-            panic!("stdout was not valid TelemetryRunRecord JSON: {e}\nstdout:\n{tel_stdout}")
-        });
-    assert_eq!(rec.agents_total, 1);
-    assert_eq!(rec.agents_succeeded, 1);
-
-    // 2. --json --telemetry-json --telemetry-out <PATH> writes telemetry to file and RunReport to stdout
-    let tel_file = tmp_home.path().join("telemetry.json");
-    let both_out = Command::new(bin_path)
-        .current_dir(repo.path())
-        .env("HOME", tmp_home.path())
-        .env("XAVIER_URL", "http://127.0.0.1:19877")
-        .args([
-            "run",
-            "--task",
-            "tel-file",
-            "--agents",
-            "true",
-            "--json",
-            "--telemetry-json",
-            "--telemetry-out",
-            tel_file.to_str().unwrap(),
-        ])
-        .output()
-        .expect("execute gestalt run --json --telemetry-json --telemetry-out");
-
-    assert!(both_out.status.success());
-    let both_stdout = String::from_utf8_lossy(&both_out.stdout);
-    let report: gestalt_router::run::RunReport = serde_json::from_str(&both_stdout)
-        .unwrap_or_else(|e| panic!("stdout was not valid RunReport JSON: {e}\n{both_stdout}"));
-    assert!(report.success);
-    let file_contents = std::fs::read_to_string(&tel_file).expect("telemetry file should exist");
-    let file_rec: gestalt_router::telemetry_contract::TelemetryRunRecord =
-        serde_json::from_str(file_contents.trim()).expect("valid TelemetryRunRecord in file");
-    assert_eq!(file_rec.run_id, report.run_id.to_string());
+    // 4. --json + --telemetry-json + --telemetry-out -> RunReport on stdout, telemetry in file.
+    let tel_file = home.path().join("telemetry.json");
+    let tel_path = tel_file.to_str().unwrap();
+    let args = [
+        "run",
+        "--task",
+        "both",
+        "--agents",
+        "true",
+        "--json",
+        "--telemetry-json",
+        "--telemetry-out",
+        tel_path,
+    ];
+    let (ok, stdout, _) = run_gestalt(cwd, home.path(), &args);
+    assert!(ok);
+    let rep: RunReport = serde_json::from_str(&stdout).expect("valid RunReport JSON");
+    let file_rec: TelemetryRunRecord =
+        serde_json::from_str(std::fs::read_to_string(&tel_file).unwrap().trim()).unwrap();
+    assert!(rep.success && file_rec.run_id == rep.run_id.to_string());
 }
 
 #[cfg(unix)]
 #[test]
 fn test_run_multibyte_utf8_output_does_not_panic() {
     use std::os::unix::fs::PermissionsExt;
-
-    let bin_path = env!("CARGO_BIN_EXE_gestalt_cli");
     let repo = init_temp_git_repo();
-    let tmp_home = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let script = home.path().join("emit_utf8.sh");
+    let payload = "🚀".repeat(80);
+    std::fs::write(&script, format!("#!/bin/sh\nprintf 'x{payload}\\n'\n")).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    // Script that emits >200 bytes of 4-byte UTF-8 emoji characters so byte 200 falls mid-codepoint.
-    let script_path = tmp_home.path().join("emit_utf8.sh");
-    let payload = "🚀".repeat(80); // 320 bytes, 80 chars, plus prefix crosses byte 200 mid-char
-    std::fs::write(&script_path, format!("#!/bin/sh\nprintf 'x{payload}\\n'\n")).unwrap();
-    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-    let output = Command::new(bin_path)
-        .current_dir(repo.path())
-        .env("HOME", tmp_home.path())
-        .env("XAVIER_URL", "http://127.0.0.1:19877")
-        .args([
-            "run",
-            "--task",
-            "utf8-output",
-            "--agents",
-            script_path.to_str().unwrap(),
-        ])
-        .output()
-        .expect("execute gestalt run with multi-byte UTF-8 agent output");
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "expected exit 0 on UTF-8 output; stdout:\n{stdout}\nstderr:\n{stderr}"
-    );
-    assert!(
-        !stderr.contains("panicked at"),
-        "must not panic on multi-byte UTF-8 slicing; stderr:\n{stderr}"
-    );
-    assert!(stdout.contains("Run Report:"));
-    assert!(stdout.contains("Output:"));
+    let args = [
+        "run",
+        "--task",
+        "utf8",
+        "--agents",
+        script.to_str().unwrap(),
+    ];
+    let (ok, stdout, stderr) = run_gestalt(Some(repo.path()), home.path(), &args);
+    assert!(ok, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(!stderr.contains("panicked at"), "stderr:\n{stderr}");
+    assert!(stdout.contains("Run Report:") && stdout.contains("Output:"));
 }
 
 #[test]

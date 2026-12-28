@@ -1579,57 +1579,63 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             commands::telemetry::record_from_report(&report, telemetry_started);
                         commands::telemetry::emit(&rec, telemetry_out.as_deref())?;
                     }
-                    if json {
-                        println!("{}", serde_json::to_string_pretty(&report)?);
-                    } else if !telemetry_to_stdout {
-                        println!();
-                        println!("📊 Run Report:");
-                        println!("   Run ID: {}", report.run_id);
-                        println!("   Success: {}", report.success);
-                        println!("   Agents: {}", report.agents.len());
-                        println!("   Merged branches: {}", report.merged_branches.len());
-                        println!("   Conflicts: {}", report.conflicts.len());
-                        println!("   Events log: {}", report.events_path);
-                        println!();
-
-                        // Print individual agent results
-                        for agent in &report.agents {
-                            let icon = match agent.state {
-                                AgentState::Success => "✅",
-                                AgentState::NoChanges => "⏭️",
-                                AgentState::Timeout => "⏰",
-                                AgentState::Crashed => "💥",
-                                AgentState::Quarantined => "⚠️",
-                                AgentState::Pending => "⏳",
-                                AgentState::Running => "🔄",
-                            };
-                            println!("   {} [{}] {:?}", icon, agent.agent_id, agent.state);
-                            if let Some(ref err) = agent.error {
-                                println!("      Error: {}", err);
-                            }
-                            if let Some(ref log_path) = agent.log_path {
-                                println!("      Log file: {}", log_path);
-                            }
-                            if let Some(ref out) = agent.output {
-                                if !out.is_empty() {
-                                    let preview =
-                                        gestalt_router::perf_tuning::compact_cli_output(out, 200);
-                                    println!("      Output: {}", preview);
-                                }
-                            }
-                            if !agent.changed_files.is_empty() {
-                                println!("      Changed files: {}", agent.changed_files.len());
-                            }
-                            println!("      Duration: {}ms", agent.duration_ms);
+                    if machine_stdout {
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&report)?);
                         }
+                        run_guard.finish();
+                        if !report.success {
+                            std::process::exit(1);
+                        }
+                        return finalize_shutdown(shutdown).await;
+                    }
+                    println!();
+                    println!("📊 Run Report:");
+                    println!("   Run ID: {}", report.run_id);
+                    println!("   Success: {}", report.success);
+                    println!("   Agents: {}", report.agents.len());
+                    println!("   Merged branches: {}", report.merged_branches.len());
+                    println!("   Conflicts: {}", report.conflicts.len());
+                    println!("   Events log: {}", report.events_path);
+                    println!();
 
-                        // Print conflicts if any
-                        if !report.conflicts.is_empty() {
-                            println!();
-                            println!("   ⚠️  Conflicts:");
-                            for conflict in &report.conflicts {
-                                println!("      - {}: {}", conflict.agent_id, conflict.path);
+                    // Print individual agent results
+                    for agent in &report.agents {
+                        let icon = match agent.state {
+                            AgentState::Success => "✅",
+                            AgentState::NoChanges => "⏭️",
+                            AgentState::Timeout => "⏰",
+                            AgentState::Crashed => "💥",
+                            AgentState::Quarantined => "⚠️",
+                            AgentState::Pending => "⏳",
+                            AgentState::Running => "🔄",
+                        };
+                        println!("   {} [{}] {:?}", icon, agent.agent_id, agent.state);
+                        if let Some(ref err) = agent.error {
+                            println!("      Error: {}", err);
+                        }
+                        if let Some(ref log_path) = agent.log_path {
+                            println!("      Log file: {}", log_path);
+                        }
+                        if let Some(ref out) = agent.output {
+                            if !out.is_empty() {
+                                let preview =
+                                    gestalt_router::perf_tuning::compact_cli_output(out, 200);
+                                println!("      Output: {}", preview);
                             }
+                        }
+                        if !agent.changed_files.is_empty() {
+                            println!("      Changed files: {}", agent.changed_files.len());
+                        }
+                        println!("      Duration: {}ms", agent.duration_ms);
+                    }
+
+                    // Print conflicts if any
+                    if !report.conflicts.is_empty() {
+                        println!();
+                        println!("   ⚠️  Conflicts:");
+                        for conflict in &report.conflicts {
+                            println!("      - {}: {}", conflict.agent_id, conflict.path);
                         }
                     }
 
