@@ -164,17 +164,29 @@ impl HybridSearchEngine {
     async fn search_remote(&self, query: &str, limit: usize) -> Vec<SearchResult> {
         match &self.remote {
             Some(client) => {
-                // Xavier returns mode="hybrid" results by default
-                match client.search(query, limit, "hybrid").await {
+                // Request `snippet` mode explicitly: hybrid ranking needs `path`,
+                // `snippet`, and non-zero `score`. Xavier's `full` mode (and
+                // unknown modes such as `hybrid`) omits `score`, while `snippet`
+                // mode omits `memory` and `metadata`, so we populate `content`
+                // via `r.text()`.
+                match client.search(query, limit, "snippet").await {
                     Ok(resp) => resp
                         .results
                         .into_iter()
-                        .map(|r| SearchResult {
-                            id: r.id,
-                            path: r.path,
-                            content: r.content,
-                            snippet: r.snippet,
-                            score: r.score,
+                        .map(|r| {
+                            let content = r.text();
+                            let snippet = if r.snippet.is_empty() {
+                                content.clone()
+                            } else {
+                                r.snippet
+                            };
+                            SearchResult {
+                                id: r.id,
+                                path: r.path,
+                                content,
+                                snippet,
+                                score: r.score,
+                            }
                         })
                         .collect(),
                     Err(e) => {
@@ -607,5 +619,132 @@ mod tests {
         // The lowest score is last, it should have score 0.0 (0.0 * local_weight).
         assert_eq!(results[1].id, "1");
         assert!((results[1].score - 0.0).abs() < 0.001);
+    }
+
+    async fn spawn_mock_xavier_snippet_server(
+        body: &'static str,
+    ) -> (
+        String,
+        tokio::sync::oneshot::Receiver<String>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let (mut req, mut tmp, mut need) = (Vec::new(), [0u8; 1024], None);
+                while let Ok(n) = sock.read(&mut tmp).await {
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&tmp[..n]);
+                    if need.is_none() {
+                        if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let len = String::from_utf8_lossy(&req[..pos])
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())?
+                                })
+                                .unwrap_or(0);
+                            need = Some(pos + 4 + len);
+                        }
+                    }
+                    if need.is_some_and(|t| req.len() >= t) {
+                        break;
+                    }
+                }
+                let _ = tx.send(String::from_utf8_lossy(&req).into_owned());
+                let wire = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(wire.as_bytes()).await;
+            }
+        });
+        (format!("http://{}", addr), rx, handle)
+    }
+
+    const XAVIER_SNIPPET_FIXTURE: &str = r#"{"count":2,"workspace_id":"default","mode":"snippet","degraded":false,"results":[
+        {"id":"remote-1","snippet":"Remote decision about Tantivy scoring","score":0.92,"path":"gestalt/decision/dec-10","kind":"decision"},
+        {"id":"remote-2","snippet":"Remote execution log for search benchmark","score":0.42,"path":"gestalt/run/run-55","kind":"run_result"}
+    ]}"#;
+
+    #[tokio::test]
+    async fn test_search_remote_and_hybrid_use_snippet_mode_with_scores_and_kind_filter() {
+        let empty_local = Arc::new(MockLocalSearchEngine { results: vec![] });
+
+        // 1. Remote mode: sends mode="snippet", preserves scores/paths, populates content via text().
+        let (url, rx, handle) = spawn_mock_xavier_snippet_server(XAVIER_SNIPPET_FIXTURE).await;
+        let xavier = XavierClient::new(url, "tok".into()).unwrap();
+        let engine = HybridSearchEngine::new(
+            empty_local.clone(),
+            Some(xavier),
+            SearchMode::Remote,
+            0.5,
+            0.5,
+        );
+        let results = engine.search("Tantivy", 10).await.unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(
+            (results[0].id.as_str(), results[0].path.as_str()),
+            ("remote-1", "gestalt/decision/dec-10")
+        );
+        assert_eq!(results[0].content, "Remote decision about Tantivy scoring");
+        assert!((results[0].score - 0.92).abs() < 1e-6 && (results[1].score - 0.42).abs() < 1e-6);
+        assert!(rx.await.unwrap().contains(r#""mode":"snippet""#));
+        handle.abort();
+
+        // 2. Kind-filtered remote search filters by path prefix cleanly.
+        let (url, _rx, handle) = spawn_mock_xavier_snippet_server(XAVIER_SNIPPET_FIXTURE).await;
+        let xavier = XavierClient::new(url, "tok".into()).unwrap();
+        let engine =
+            HybridSearchEngine::new(empty_local, Some(xavier), SearchMode::Remote, 0.5, 0.5);
+        let filtered = engine
+            .search_filtered("Tantivy", Some("decision"), 10)
+            .await
+            .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, "remote-1");
+        assert!(filtered[0].score > 0.0);
+        handle.abort();
+
+        // 3. Hybrid mode: normalizes & merges local (weight 0.4) + remote snippet (weight 0.8) scores.
+        let mock_local = Arc::new(MockLocalSearchEngine {
+            results: vec![
+                SearchResult {
+                    id: "local-1".into(),
+                    path: "gestalt/decision/local-1".into(),
+                    content: "Local high".into(),
+                    snippet: "Local high".into(),
+                    score: 10.0,
+                },
+                SearchResult {
+                    id: "remote-2".into(),
+                    path: "gestalt/run/run-55".into(),
+                    content: "Local low".into(),
+                    snippet: "Local low".into(),
+                    score: 2.0,
+                },
+            ],
+        });
+        let (url, rx, handle) = spawn_mock_xavier_snippet_server(XAVIER_SNIPPET_FIXTURE).await;
+        let xavier = XavierClient::new(url, "tok".into()).unwrap();
+        let engine =
+            HybridSearchEngine::new(mock_local, Some(xavier), SearchMode::Hybrid, 0.4, 0.8);
+        let merged = engine.search_hybrid("Tantivy", None, 10).await.unwrap();
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].id, "remote-1");
+        assert!((merged[0].score - 0.8).abs() < 1e-6);
+        assert_eq!(merged[1].id, "local-1");
+        assert!((merged[1].score - 0.4).abs() < 1e-6);
+        assert_eq!(merged[2].id, "remote-2");
+        assert!((merged[2].score - 0.0).abs() < 1e-6);
+        assert!(rx.await.unwrap().contains(r#""mode":"snippet""#));
+        handle.abort();
     }
 }

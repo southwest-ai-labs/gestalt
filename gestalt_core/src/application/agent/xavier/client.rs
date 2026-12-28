@@ -28,29 +28,80 @@ pub struct SearchRequest {
     pub filters: Option<SearchFilters>,
 }
 
+fn deserialize_null_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Deserialize)]
 pub struct SearchResponse {
+    /// Total result count reported by Xavier.
+    ///
+    /// Xavier includes `count` in `snippet` mode (`V1MemorySearchSnippetResponse`),
+    /// but omits it in `full` (`V1MemorySearchResponse`) and `ids`
+    /// (`V1MemorySearchIdsResponse`) modes. Use [`SearchResponse::effective_count`]
+    /// to get the count even when the wire payload omitted `count`.
     #[serde(default)]
     pub count: usize,
     pub results: Vec<MemoryResult>,
 }
 
+impl SearchResponse {
+    /// Returns the result count, falling back to `self.results.len()` when
+    /// `count` is zero (e.g. omitted by Xavier in `full` or `ids` mode) and
+    /// `results` is non-empty.
+    pub fn effective_count(&self) -> usize {
+        if self.count == 0 && !self.results.is_empty() {
+            self.results.len()
+        } else {
+            self.count
+        }
+    }
+}
+
+/// A single search hit returned by Xavier `POST /v1/memories/search`.
+///
+/// # Xavier search mode contract
+///
+/// Xavier's `/v1/memories/search` endpoint returns different fields depending on
+/// the requested `mode`:
+///
+/// - **`"full"`** (also Xavier's fallback for unknown modes such as `"hybrid"`):
+///   populates `id`, `content` (wire key `memory`), `path` (wire key `user_id`),
+///   and `metadata`, but omits `score` (defaults to `0.0`), `snippet`, and
+///   response-level `count`.
+/// - **`"snippet"`**: populates `id`, `path`, `snippet`, `score`, and
+///   response-level `count`, but omits `content`/`memory` and `metadata`.
+/// - **`"ids"`**: populates `id`, `path`, and `score`, omitting `content`,
+///   `snippet`, `metadata`, and response-level `count`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryResult {
     pub id: String,
-    /// Path in Xavier (may be absent in some response shapes).
-    #[serde(default)]
+    /// Document path in Xavier.
+    ///
+    /// Populated from `path` in `snippet` and `ids` modes, and from `user_id`
+    /// in `full` mode (may be absent or `null` in some response shapes).
+    #[serde(
+        default,
+        alias = "user_id",
+        deserialize_with = "deserialize_null_string"
+    )]
     pub path: String,
-    /// Full memory content — Xavier v1 API calls it `memory`.
+    /// Full memory content — Xavier v1 `full` mode calls it `memory`
+    /// (absent in `snippet` and `ids` modes).
     #[serde(default, alias = "memory")]
     pub content: String,
-    /// Search snippet (may be absent).
+    /// Search snippet — populated in `snippet` mode (absent in `full` and `ids` modes).
     #[serde(default)]
     pub snippet: String,
-    /// Relevance score (may be absent).
+    /// Relevance score — populated in `snippet` and `ids` modes (absent in `full` mode,
+    /// where it defaults to `0.0`).
     #[serde(default)]
     pub score: f64,
-    /// Extra metadata carried by the result.
+    /// Extra metadata carried by the result — populated in `full` mode
+    /// (absent in `snippet` and `ids` modes).
     #[serde(default)]
     pub metadata: serde_json::Value,
 }
@@ -326,7 +377,13 @@ impl XavierClient {
         .expect("XavierClient::from_env() failed — check TLS/network configuration")
     }
 
-    /// Search memory with optional query filters.
+    /// Search memory via `POST /v1/memories/search` with optional query filters.
+    ///
+    /// Pass an explicit Xavier `mode` rather than `"hybrid"` (unknown modes fall
+    /// through to `"full"` and yield zero scores):
+    /// - `"full"`: `memory` -> `content`, `user_id` -> `path`, `metadata`; omits `score` and `count`.
+    /// - `"snippet"`: `path`, `snippet`, `score`, `count`; omits `memory` and `metadata`.
+    /// - `"ids"`: `id`, `path`, `score`; omits `memory`, `snippet`, `metadata`, and `count`.
     pub async fn search_with_filters(
         &self,
         query: &str,
@@ -355,7 +412,9 @@ impl XavierClient {
             anyhow::bail!("{}", classify_http_error("search", status, &body));
         }
 
-        Ok(resp.json().await?)
+        let mut parsed: SearchResponse = resp.json().await?;
+        parsed.count = parsed.effective_count();
+        Ok(parsed)
     }
 
     /// Search memory (excludes telemetry/activity namespaces by default).
@@ -503,10 +562,11 @@ impl XavierClient {
     /// Search context — convenience wrapper around `search` that returns
     /// a flat `Vec<String>` of the top-N snippet results.
     ///
-    /// Uses hybrid search mode by default. Returns an empty vec on failure
-    /// (non-fatal; Xavier may be unavailable).
+    /// Requests Xavier `snippet` mode (falling back to `content` when `snippet`
+    /// is empty). Returns an empty vec on failure (non-fatal; Xavier may be
+    /// unavailable).
     pub async fn search_context(&self, query: &str, limit: usize) -> Vec<String> {
-        match self.search(query, limit, "hybrid").await {
+        match self.search(query, limit, "snippet").await {
             Ok(resp) => resp
                 .results
                 .into_iter()
@@ -764,7 +824,7 @@ pub fn build_decision_payload(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -804,7 +864,7 @@ mod tests {
         assert_eq!(val_with_activity["filters"]["include_activity"], true);
     }
 
-    async fn spawn_capturing_json(
+    pub(crate) async fn spawn_capturing_json(
         status: u16,
         body: String,
     ) -> (
@@ -1234,6 +1294,94 @@ mod tests {
         handle.abort();
     }
 
+    #[test]
+    fn test_search_response_deserializes_xavier_full_snippet_and_ids_fixtures() {
+        // full mode: omits `count`, `score`, `snippet`; path comes from `user_id` (nullable).
+        let full_json = r#"{"status":"ok","degraded":false,"results":[
+            {"id":"f1","memory":"Use Tantivy","user_id":"gestalt/decision/dec-1","metadata":{"title":"BM25"},"embedding_status":"indexed"},
+            {"id":"f2","memory":"Unpathed","user_id":null,"metadata":{},"embedding_status":"pending"}
+        ]}"#;
+        let full: SearchResponse = serde_json::from_str(full_json).unwrap();
+        assert_eq!(
+            (full.count, full.effective_count(), full.results.len()),
+            (0, 2, 2)
+        );
+        assert_eq!(full.results[0].path, "gestalt/decision/dec-1");
+        assert_eq!(full.results[0].text(), "Use Tantivy");
+        assert_eq!(full.results[0].score, 0.0);
+        assert_eq!(full.results[0].metadata["title"], "BM25");
+        assert_eq!(full.results[1].path, "");
+
+        // snippet mode: includes `count`, `path`, `snippet`, `score`; omits `memory` and `metadata`.
+        let snippet_json = r#"{"count":1,"workspace_id":"default","mode":"snippet","degraded":false,"results":[
+            {"id":"s1","snippet":"Hybrid excerpt","score":0.875,"path":"gestalt/run/run-42","kind":"run_result"}
+        ]}"#;
+        let snip: SearchResponse = serde_json::from_str(snippet_json).unwrap();
+        assert_eq!((snip.count, snip.effective_count()), (1, 1));
+        assert_eq!(snip.results[0].path, "gestalt/run/run-42");
+        assert_eq!(snip.results[0].content, "");
+        assert_eq!(snip.results[0].text(), "Hybrid excerpt");
+        assert!((snip.results[0].score - 0.875).abs() < 1e-6);
+        assert!(snip.results[0].metadata.is_null());
+
+        // ids mode: omits `count`, `memory`, `snippet`, `metadata`.
+        let ids_json = r#"{"status":"ok","degraded":false,"results":[{"id":"i1","score":0.64,"path":"gestalt/plan/p7"}]}"#;
+        let ids: SearchResponse = serde_json::from_str(ids_json).unwrap();
+        assert_eq!((ids.count, ids.effective_count()), (0, 1));
+        assert_eq!(ids.results[0].path, "gestalt/plan/p7");
+        assert!((ids.results[0].score - 0.64).abs() < 1e-6);
+        assert_eq!(
+            (
+                ids.results[0].content.as_str(),
+                ids.results[0].snippet.as_str()
+            ),
+            ("", "")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_search_effective_count_errors_and_search_context_snippet_mode() {
+        let full_body = r#"{"status":"ok","results":[{"id":"m1","memory":"hello","user_id":"gestalt/decision/1","metadata":{}}]}"#;
+        let (url, rx, handle) = spawn_capturing_json(200, full_body.to_string()).await;
+        let client = XavierClient::new(url, "tok".into()).unwrap();
+        let resp = client.search("hello", 5, "full").await.unwrap();
+        assert_eq!((resp.count, resp.effective_count()), (1, 1));
+        assert_eq!(resp.results[0].path, "gestalt/decision/1");
+        assert_eq!(rx.await.unwrap()["mode"], "full");
+        handle.abort();
+
+        // Malformed JSON and non-2xx HTTP status must remain errors.
+        let (url, handle) = spawn_single_json(200, "{not valid json".to_string()).await;
+        assert!(XavierClient::new(url, "tok".into())
+            .unwrap()
+            .search("hello", 5, "full")
+            .await
+            .is_err());
+        handle.abort();
+
+        let (url, handle) = spawn_single_json(500, r#"{"error":"boom"}"#.to_string()).await;
+        assert!(XavierClient::new(url, "tok".into())
+            .unwrap()
+            .search("hello", 5, "snippet")
+            .await
+            .is_err());
+        handle.abort();
+
+        // search_context requests `snippet` mode and falls back to `content` when `snippet` is empty.
+        let snippet_body = r#"{"count":2,"mode":"snippet","results":[
+            {"id":"s1","snippet":"Snippet one","score":0.91,"path":"gestalt/run/1"},
+            {"id":"s2","memory":"Fallback full content","user_id":"gestalt/run/2","metadata":{}}
+        ]}"#;
+        let (url, rx, handle) = spawn_capturing_json(200, snippet_body.to_string()).await;
+        let texts = XavierClient::new(url, "tok".into())
+            .unwrap()
+            .search_context("ranking", 5)
+            .await;
+        assert_eq!(texts, vec!["Snippet one", "Fallback full content"]);
+        assert_eq!(rx.await.unwrap()["mode"], "snippet");
+        handle.abort();
+    }
+
     #[tokio::test]
     async fn test_get_memory_surfaces_forbidden_and_bad_request_codes() {
         for (status, code, msg) in [
@@ -1308,7 +1456,8 @@ mod tests {
         let (url, handle) = spawn_single_json(200, body.to_string()).await;
         let client = XavierClient::new(url, "tok".into()).unwrap();
         let resp = client.search("first", 5, "full").await.unwrap();
-        assert_eq!(resp.count, 0);
+        assert_eq!(resp.count, 1);
+        assert_eq!(resp.effective_count(), 1);
         assert_eq!(resp.results.len(), 1);
         assert_eq!(resp.results[0].id, "mem-1");
         assert_eq!(resp.results[0].text(), "first line\nsecond line");

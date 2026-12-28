@@ -27,7 +27,7 @@
 //!     "token".into(),
 //! ).await?;
 //!
-//! let results = agent.search("query", 10, "hybrid").await?;
+//! let results = agent.search("query", 10, "snippet").await?;
 //! ```
 
 mod agent;
