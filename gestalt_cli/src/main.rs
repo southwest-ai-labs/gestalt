@@ -314,6 +314,14 @@ enum Commands {
         /// Write the telemetry record to this file instead of stdout
         #[arg(long, value_name = "PATH")]
         telemetry_out: Option<PathBuf>,
+
+        /// Optional port to start the live WebSocket event and log streaming server
+        #[arg(long, value_name = "PORT")]
+        ws_port: Option<u16>,
+
+        /// Disable live streaming of agent stdout/stderr lines to stderr
+        #[arg(long)]
+        no_stream: bool,
     },
 
     /// Gestalt ↔ Xavier Cycle: memory search, index, and git-aware context
@@ -1348,6 +1356,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             json,
             telemetry_json,
             telemetry_out,
+            ws_port,
+            no_stream,
         } => {
             info!(
                 "Starting Gestalt Router run: task='{}', agents={}, max_parallel={}, timeout={}s",
@@ -1365,9 +1375,49 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("   Timeout: {}s", timeout);
             println!();
 
-            // 1. Create SubprocessRunner with the configured timeout
+            // 1. Initialize optional WebSocket server and log sink configuration
+            let ws_server = if let Some(port) = ws_port {
+                let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+                match gestalt_router::ws::gestalt_ws::WsServer::try_bind(addr).await {
+                    Ok(server) => {
+                        eprintln!("📡 WebSocket server listening on ws://{}", addr);
+                        Some(server)
+                    },
+                    Err(e) => {
+                        tracing::warn!(
+                            "Failed to bind WebSocket server on {}: {} (continuing without WebSocket)",
+                            addr,
+                            e
+                        );
+                        eprintln!(
+                            "⚠️  Failed to start WebSocket server on {}: {} (continuing without WebSocket)",
+                            addr, e
+                        );
+                        None
+                    },
+                }
+            } else {
+                None
+            };
+
+            let log_dir = home::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".gestalt")
+                .join("logs");
+            let mut log_sink = gestalt_router::agent::LogSinkConfig::new(log_dir)
+                .with_run_id(uuid::Uuid::new_v4().to_string());
+            if !no_stream {
+                log_sink = log_sink.with_on_line(Arc::new(|agent_id, _stream, line| {
+                    eprintln!("[{}] {}", agent_id, line);
+                }));
+            }
+            if let Some(ref ws) = ws_server {
+                log_sink = log_sink.with_ws_server(ws.clone());
+            }
+
+            // Create SubprocessRunner with the configured timeout and log sink
             let timeout_dur = std::time::Duration::from_secs(timeout);
-            let runner = SubprocessRunner::new(timeout_dur);
+            let runner = SubprocessRunner::new(timeout_dur).with_log_sink(log_sink);
 
             // 4. Build AgentSpecs by resolving registry overrides, built-in presets, or shlex commands
             let registry_path =
@@ -1451,6 +1501,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let state_db =
                 Arc::new(StateDb::open(&state_db_path).expect("Failed to open state database"));
             let mem_state = MemState::new();
+            let _ws_bridge = ws_server.as_ref().map(|ws| {
+                let bridge = gestalt_router::ws::WsRouterBridge::new(ws.clone());
+                bridge.subscribe_to_memstate(&mem_state);
+                bridge
+            });
 
             let mut router = Router::new(
                 None, // VFS mode — Router creates WorktreeManager internally
@@ -1458,7 +1513,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 state_db,
                 mem_state,
                 None, // EventLog is now integrated via StateDbEventLog
-                None, // WebSocket port — set Some(3001) to enable live events
+                ws_server,
             )
             .with_xavier(xavier_client);
             if let Some(engine) = search_engine {
@@ -1522,9 +1577,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if let Some(ref err) = agent.error {
                             println!("      Error: {}", err);
                         }
+                        if let Some(ref log_path) = agent.log_path {
+                            println!("      Log file: {}", log_path);
+                        }
                         if let Some(ref out) = agent.output {
                             if !out.is_empty() {
-                                println!("      Output: {}...", &out[..out.len().min(200)]);
+                                let preview: String = out.chars().take(200).collect();
+                                println!("      Output: {}...", preview);
                             }
                         }
                         if !agent.changed_files.is_empty() {
@@ -2136,7 +2195,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         println!("🔍 Listing recent insights from Xavier...");
                         let search_limit = (limit * 3).max(50);
                         match xavier
-                            .search("gestalt/thinking/", search_limit, "hybrid")
+                            .search_including_activity("gestalt/thinking/", search_limit, "hybrid")
                             .await
                         {
                             Ok(resp) => {
@@ -2172,7 +2231,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         println!("🔍 Searching for insight ID: {}...", id);
                         let mut found_memory = None;
 
-                        if let Ok(resp) = xavier.search(&id, 10, "hybrid").await {
+                        if let Ok(resp) = xavier.search_including_activity(&id, 10, "hybrid").await
+                        {
                             for r in resp.results {
                                 if r.id == id {
                                     found_memory = Some(r);
@@ -2182,8 +2242,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
 
                         if found_memory.is_none() {
-                            if let Ok(resp) =
-                                xavier.search("gestalt/thinking/", 100, "hybrid").await
+                            if let Ok(resp) = xavier
+                                .search_including_activity("gestalt/thinking/", 100, "hybrid")
+                                .await
                             {
                                 for r in resp.results {
                                     if r.id == id {
@@ -2614,4 +2675,62 @@ async fn finalize_shutdown(
     );
     shutdown::print_report(&report);
     std::process::exit(report.exit_code());
+}
+
+#[cfg(test)]
+mod run_cli_tests {
+    use super::*;
+
+    #[test]
+    fn parses_run_ws_port_and_no_stream_flags() {
+        let cli = Args::try_parse_from([
+            "gestalt",
+            "run",
+            "--task",
+            "stream test",
+            "--agents",
+            "echo hi",
+            "--ws-port",
+            "3001",
+            "--no-stream",
+        ])
+        .unwrap();
+
+        match cli.command {
+            Commands::Run {
+                task,
+                ws_port,
+                no_stream,
+                ..
+            } => {
+                assert_eq!(task, "stream test");
+                assert_eq!(ws_port, Some(3001));
+                assert!(no_stream);
+            },
+            other => panic!("Expected Commands::Run, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn defaults_run_ws_port_none_and_streaming_enabled() {
+        let cli = Args::try_parse_from([
+            "gestalt",
+            "run",
+            "--task",
+            "default flags",
+            "--agents",
+            "echo hi",
+        ])
+        .unwrap();
+
+        match cli.command {
+            Commands::Run {
+                ws_port, no_stream, ..
+            } => {
+                assert_eq!(ws_port, None);
+                assert!(!no_stream);
+            },
+            other => panic!("Expected Commands::Run, got {:?}", other),
+        }
+    }
 }
