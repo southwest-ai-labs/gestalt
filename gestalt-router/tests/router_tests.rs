@@ -250,7 +250,6 @@ fn test_conflict_info_and_conflict_kind() {
     let info = ConflictInfo {
         agent_id: "agent-a".into(),
         path: "src/main.rs".into(),
-        ..Default::default()
     };
     assert_eq!(info.agent_id, "agent-a");
     assert_eq!(info.path, "src/main.rs");
@@ -355,7 +354,6 @@ fn test_run_report_serialization() {
     let conflict = ConflictInfo {
         agent_id: "a2".into(),
         path: "f2.rs".into(),
-        ..Default::default()
     };
 
     let report = RunReport {
@@ -368,7 +366,6 @@ fn test_run_report_serialization() {
         events_path: "/tmp/run-events.jsonl".into(),
         success: true,
         review_blocked_branches: vec![],
-        preserved_worktree_path: None,
     };
 
     let json = serde_json::to_string(&report).unwrap();
@@ -709,7 +706,6 @@ fn test_integrate_result_structure() {
         conflicts: vec![ConflictInfo {
             agent_id: "agent-x".into(),
             path: "src/main.rs".into(),
-            ..Default::default()
         }],
     };
 
@@ -1166,7 +1162,6 @@ fn test_overlap_conflict_info_and_kind() {
     let info = ConflictInfo {
         agent_id: String::new(),
         path: "src/main.rs".to_string(),
-        ..Default::default()
     };
     assert!(info.path.ends_with("main.rs"));
 
@@ -1200,12 +1195,10 @@ fn test_merge_test_result_conflicts() {
         ConflictInfo {
             agent_id: String::new(),
             path: "f1.txt".to_string(),
-            ..Default::default()
         },
         ConflictInfo {
             agent_id: String::new(),
             path: "f2.txt".to_string(),
-            ..Default::default()
         },
     ];
     let result = MergeTestResult::Conflicts(conflicts);

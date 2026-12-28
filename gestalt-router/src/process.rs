@@ -290,7 +290,6 @@ async fn run_agents_workflow(
         events_path: "".to_string(),
         success: true,
         review_blocked_branches: vec![],
-        preserved_worktree_path: None,
     })
 }
 

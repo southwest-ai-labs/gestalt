@@ -215,7 +215,6 @@ fn test_integrate_result_with_conflicts() {
         conflicts: vec![gestalt_router::run::ConflictInfo {
             agent_id: "agent-a".to_string(),
             path: "Cargo.toml".to_string(),
-            ..Default::default()
         }],
     };
     assert_eq!(result.conflicts.len(), 1);
@@ -271,7 +270,6 @@ fn test_run_report_with_agents_and_conflicts() {
         events_path: "/tmp/run.jsonl".to_string(),
         success: true,
         review_blocked_branches: vec![],
-        preserved_worktree_path: None,
     };
     assert_eq!(report.agents.len(), 1);
     assert!(report.success);

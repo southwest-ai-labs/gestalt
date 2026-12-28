@@ -132,7 +132,6 @@ mod tests {
             events_path: String::new(),
             success: true,
             review_blocked_branches: vec!["gestalt/x/a".into()],
-            preserved_worktree_path: None,
         };
         let rec = record_from_report(&report, chrono::Utc::now());
         assert_eq!(rec.schema_version, TELEMETRY_SCHEMA_VERSION);

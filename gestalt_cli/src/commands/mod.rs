@@ -4,7 +4,6 @@ pub mod bus_subscribe;
 pub mod cognitive;
 pub mod doctor;
 pub mod doctor_nix;
-pub mod merge;
 pub mod observe_install;
 pub mod review_quota;
 pub mod shadow;

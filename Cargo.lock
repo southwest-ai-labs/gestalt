@@ -1145,14 +1145,7 @@ dependencies = [
 name = "gestalt-merge"
 version = "1.0.0"
 dependencies = [
- "chrono",
- "gestalt-state",
- "serde",
- "serde_json",
- "tempfile",
  "thiserror 2.0.24",
- "tracing",
- "uuid",
 ]
 
 [[package]]
@@ -1172,7 +1165,6 @@ dependencies = [
  "chrono",
  "dirs",
  "futures-util",
- "gestalt-merge",
  "gestalt-state",
  "gestalt-ws",
  "gestalt_core",
@@ -1301,7 +1293,6 @@ dependencies = [
  "colored",
  "config",
  "futures-util",
- "gestalt-merge",
  "gestalt-router",
  "gestalt-search",
  "gestalt-state",

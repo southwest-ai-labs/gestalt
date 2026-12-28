@@ -607,60 +607,6 @@ enum Commands {
         #[command(subcommand)]
         action: AgentAction,
     },
-
-    /// Merge conflict recovery commands (status, continue, abort)
-    Merge {
-        #[command(subcommand)]
-        action: MergeAction,
-    },
-}
-
-#[derive(Subcommand, Debug, Clone)]
-pub enum MergeAction {
-    /// Inspect an active conflicted merge session
-    Status {
-        /// Specific run ID (defaults to the latest conflicted run)
-        #[arg(long)]
-        run_id: Option<String>,
-
-        /// StateDb path (defaults to ~/.gestalt/state.db)
-        #[arg(long)]
-        db: Option<String>,
-
-        /// Output in JSON format
-        #[arg(long)]
-        json: bool,
-    },
-
-    /// Validate conflict resolution, commit, merge remaining branches, and clean up worktrees
-    Continue {
-        /// Specific run ID (defaults to the latest conflicted run)
-        #[arg(long)]
-        run_id: Option<String>,
-
-        /// StateDb path (defaults to ~/.gestalt/state.db)
-        #[arg(long)]
-        db: Option<String>,
-
-        /// Output in JSON format
-        #[arg(long)]
-        json: bool,
-    },
-
-    /// Abort a conflicted merge session, remove preserved worktrees, and mark run aborted
-    Abort {
-        /// Specific run ID (defaults to the latest conflicted run)
-        #[arg(long)]
-        run_id: Option<String>,
-
-        /// StateDb path (defaults to ~/.gestalt/state.db)
-        #[arg(long)]
-        db: Option<String>,
-
-        /// Output in JSON format
-        #[arg(long)]
-        json: bool,
-    },
 }
 
 // Commands::AgentExec or AgentAction represents the CLI structure for thin agent orchestration.
@@ -1706,7 +1652,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
 
             // Initialize state backends
-            let state_db_path = commands::merge::resolve_state_db_path(None);
+            let state_db_path = home::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".gestalt")
+                .join("state.db");
             let state_db =
                 Arc::new(StateDb::open(&state_db_path).expect("Failed to open state database"));
             let mem_state = MemState::new();
@@ -1797,27 +1746,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         println!();
                         println!("   ⚠️  Conflicts:");
                         for conflict in &report.conflicts {
-                            let kind_str = conflict
-                                .kind
-                                .map(|k| format!(" [{k:?}]"))
-                                .unwrap_or_default();
-                            let target_str = conflict
-                                .target_branch
-                                .as_deref()
-                                .map(|b| format!(" (target: {b})"))
-                                .unwrap_or_default();
-                            println!(
-                                "      - {}: {}{}{}",
-                                conflict.agent_id, conflict.path, kind_str, target_str
-                            );
-                        }
-                        if let Some(ref wt_path) = report.preserved_worktree_path {
-                            println!();
-                            println!("   Preserved integration worktree: {}", wt_path);
-                            println!("   Resolve conflicts in that worktree, stage with `git add`, then run:");
-                            println!("      gestalt merge status --run-id {}", report.run_id);
-                            println!("      gestalt merge continue --run-id {}", report.run_id);
-                            println!("      gestalt merge abort --run-id {}", report.run_id);
+                            println!("      - {}: {}", conflict.agent_id, conflict.path);
                         }
                     }
 
@@ -1826,9 +1755,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         println!("{}", serde_json::to_string_pretty(&report)?);
                     }
                     run_guard.finish();
-                    if !report.success || !report.conflicts.is_empty() {
-                        std::process::exit(1);
-                    }
                 },
                 Some(Err(e)) => {
                     error!("Router execution failed: {}", e);
@@ -2898,35 +2824,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         eprintln!("❌ Launcher execution failed: {}", e);
                         std::process::exit(1);
                     },
-                }
-            },
-        },
-
-        Commands::Merge { action } => match action {
-            MergeAction::Status { run_id, db, json } => {
-                if let Err(e) =
-                    commands::merge::run_merge_status(run_id.as_deref(), db.as_deref(), json)
-                {
-                    eprintln!("❌ {e}");
-                    std::process::exit(1);
-                }
-            },
-            MergeAction::Continue { run_id, db, json } => {
-                match commands::merge::run_merge_continue(run_id.as_deref(), db.as_deref(), json) {
-                    Ok(true) => {},
-                    Ok(false) => std::process::exit(1),
-                    Err(e) => {
-                        eprintln!("❌ {e}");
-                        std::process::exit(1);
-                    },
-                }
-            },
-            MergeAction::Abort { run_id, db, json } => {
-                if let Err(e) =
-                    commands::merge::run_merge_abort(run_id.as_deref(), db.as_deref(), json)
-                {
-                    eprintln!("❌ {e}");
-                    std::process::exit(1);
                 }
             },
         },

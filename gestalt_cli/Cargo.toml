@@ -27,7 +27,6 @@ chrono = { workspace = true }
 ulid = "3.0"
 home = "0.5"
 reqwest = { workspace = true, features = ["blocking"] }
-gestalt-merge = { workspace = true }
 gestalt-router = { workspace = true }
 gestalt-state = { workspace = true }
 gestalt-search = { workspace = true }

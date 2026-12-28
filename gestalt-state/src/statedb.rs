@@ -1004,6 +1004,22 @@ impl StateDb {
         })
     }
 
+    fn row_to_merge_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<MergeSessionRow> {
+        let created_at_str: String = row.get(3)?;
+        let updated_at_str: String = row.get(4)?;
+        Ok(MergeSessionRow {
+            run_id: row.get(0)?,
+            status: row.get(1)?,
+            session_json: row.get(2)?,
+            created_at: created_at_str
+                .parse::<DateTime<Utc>>()
+                .unwrap_or_else(|_| Utc::now()),
+            updated_at: updated_at_str
+                .parse::<DateTime<Utc>>()
+                .unwrap_or_else(|_| Utc::now()),
+        })
+    }
+
     /// Retrieve a merge session by run ID.
     pub fn get_merge_session(&self, run_id: &str) -> Result<Option<MergeSessionRow>> {
         let conn = self.conn.lock().unwrap();
@@ -1015,21 +1031,7 @@ impl StateDb {
             .context("Failed to prepare get_merge_session query")?;
 
         let row = stmt
-            .query_row(rusqlite::params![run_id], |row| {
-                let created_at_str: String = row.get(3)?;
-                let updated_at_str: String = row.get(4)?;
-                Ok(MergeSessionRow {
-                    run_id: row.get(0)?,
-                    status: row.get(1)?,
-                    session_json: row.get(2)?,
-                    created_at: created_at_str
-                        .parse::<DateTime<Utc>>()
-                        .unwrap_or_else(|_| Utc::now()),
-                    updated_at: updated_at_str
-                        .parse::<DateTime<Utc>>()
-                        .unwrap_or_else(|_| Utc::now()),
-                })
-            })
+            .query_row(rusqlite::params![run_id], Self::row_to_merge_session)
             .optional()
             .context("Failed to read merge session")?;
 
@@ -1050,21 +1052,7 @@ impl StateDb {
             .context("Failed to prepare get_latest_conflicted_merge_session query")?;
 
         let row = stmt
-            .query_row([], |row| {
-                let created_at_str: String = row.get(3)?;
-                let updated_at_str: String = row.get(4)?;
-                Ok(MergeSessionRow {
-                    run_id: row.get(0)?,
-                    status: row.get(1)?,
-                    session_json: row.get(2)?,
-                    created_at: created_at_str
-                        .parse::<DateTime<Utc>>()
-                        .unwrap_or_else(|_| Utc::now()),
-                    updated_at: updated_at_str
-                        .parse::<DateTime<Utc>>()
-                        .unwrap_or_else(|_| Utc::now()),
-                })
-            })
+            .query_row([], Self::row_to_merge_session)
             .optional()
             .context("Failed to read latest conflicted merge session")?;
 
@@ -1084,21 +1072,7 @@ impl StateDb {
             .context("Failed to prepare list_active_merge_sessions query")?;
 
         let rows = stmt
-            .query_map([], |row| {
-                let created_at_str: String = row.get(3)?;
-                let updated_at_str: String = row.get(4)?;
-                Ok(MergeSessionRow {
-                    run_id: row.get(0)?,
-                    status: row.get(1)?,
-                    session_json: row.get(2)?,
-                    created_at: created_at_str
-                        .parse::<DateTime<Utc>>()
-                        .unwrap_or_else(|_| Utc::now()),
-                    updated_at: updated_at_str
-                        .parse::<DateTime<Utc>>()
-                        .unwrap_or_else(|_| Utc::now()),
-                })
-            })
+            .query_map([], Self::row_to_merge_session)
             .context("Failed to query active merge sessions")?
             .collect::<Result<Vec<_>, _>>()
             .context("Failed to read active merge sessions")?;
@@ -1492,5 +1466,54 @@ mod tests {
             retries,
             metrics.write_latency_ms.load(Ordering::SeqCst)
         );
+    }
+
+    #[test]
+    fn test_merge_sessions_upsert_and_queries() {
+        let db = setup_db();
+
+        assert!(db.get_merge_session("run-missing").unwrap().is_none());
+        assert!(db.get_latest_conflicted_merge_session().unwrap().is_none());
+        assert!(db.list_active_merge_sessions().unwrap().is_empty());
+
+        db.upsert_merge_session("run-1", "conflicted", r#"{"step":1}"#)
+            .unwrap();
+        db.upsert_merge_session("run-2", "conflicted", r#"{"step":2}"#)
+            .unwrap();
+        db.upsert_merge_session("run-3", "completed", r#"{"step":3}"#)
+            .unwrap();
+
+        let s1 = db
+            .get_merge_session("run-1")
+            .unwrap()
+            .expect("run-1 should exist");
+        assert_eq!(s1.run_id, "run-1");
+        assert_eq!(s1.status, "conflicted");
+        assert_eq!(s1.session_json, r#"{"step":1}"#);
+
+        // Latest conflicted should ignore completed run-3 and prefer run-2.
+        let latest = db
+            .get_latest_conflicted_merge_session()
+            .unwrap()
+            .expect("latest conflicted should exist");
+        assert_eq!(latest.run_id, "run-2");
+
+        // Active list should only include conflicted sessions, most recent first.
+        let active = db.list_active_merge_sessions().unwrap();
+        let active_ids: Vec<&str> = active.iter().map(|r| r.run_id.as_str()).collect();
+        assert_eq!(active_ids, vec!["run-2", "run-1"]);
+
+        // Updating run-2 to aborted should leave only run-1 active.
+        db.upsert_merge_session("run-2", "aborted", r#"{"step":2,"aborted":true}"#)
+            .unwrap();
+        let updated = db.get_merge_session("run-2").unwrap().unwrap();
+        assert_eq!(updated.status, "aborted");
+        assert_eq!(updated.session_json, r#"{"step":2,"aborted":true}"#);
+
+        let latest_after = db.get_latest_conflicted_merge_session().unwrap().unwrap();
+        assert_eq!(latest_after.run_id, "run-1");
+        let active_after = db.list_active_merge_sessions().unwrap();
+        assert_eq!(active_after.len(), 1);
+        assert_eq!(active_after[0].run_id, "run-1");
     }
 }

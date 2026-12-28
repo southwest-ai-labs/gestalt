@@ -3,19 +3,10 @@ name = "gestalt-merge"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Gestalt Merge — conflict session management and merge recovery engine"
+description = "Gestalt Merge — 3-way merge engine (Phase 2)"
 
 [lints]
 workspace = true
 
 [dependencies]
-chrono = { workspace = true }
-gestalt-state = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
 thiserror = { workspace = true }
-tracing = { workspace = true }
-
-[dev-dependencies]
-tempfile = { workspace = true }
-uuid = { workspace = true }
