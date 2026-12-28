@@ -30,6 +30,10 @@ Welcome! This document outlines the absolute design non-negotiables (reglas inqu
 - **`gestalt_swarm` is already excluded** from the Cargo workspace (`Cargo.toml` `members`) — done in PR #457. Do not re-add it; the crate remains on disk as legacy-only and is not built by workspace/`cargo check --workspace`.
 - Active workspace members (12 crates; workspace version `1.0.0`, MSRV `1.89`): `gestalt_core`, `gestalt_cli`, `gestalt_mcp`, `synapse-agentic`, `gestalt-router`, `gestalt-merge`, `gestalt-state`, `gestalt-ws`, `gestalt-search`, `gestalt-proto`, `gestalt-wasm`, `gestalt_acp`.
 
+### 6. Source of Truth & Pull Request Standards
+- **`main` Code Beats Stale Docs:** When documentation (`ARCHITECTURE.md` or other prose) conflicts with the codebase on `main`, **`main` code is the source of truth**. Verify behavior against source code before acting and update stale docs rather than following outdated prose.
+- **Standardized PR Template & Raw Validation Output:** Every pull request must follow `.github/PULL_REQUEST_TEMPLATE.md`, including raw validation command invocations and outputs, 500-line diff cap check, open-PR deduplication check, `NEEDS-LABEL: full-ci` notice where applicable, `features.json` status immutability confirmation, failing-first test notes, and benchmark notes when `gestalt_core/**` changes.
+
 ---
 
 ## 🚀 Key Framework Packages

@@ -549,3 +549,114 @@ async fn test_double_dash_operand_separator_handling() {
         text
     );
 }
+
+/// Verify FORBIDDEN_METACHARS are rejected in every element of `args` for `program`/`args` mode.
+#[tokio::test]
+async fn test_args_metacharacter_rejection() {
+    let _guard = ENV_LOCK.read().unwrap();
+    let handler = GestaltRunStreamHandler;
+
+    for c in FORBIDDEN_METACHARS {
+        let mut args = HashMap::new();
+        args.insert("program".to_string(), json!("echo"));
+        args.insert("args".to_string(), json!(["safe", format!("bad{}arg", c)]));
+        let result = handler.call(args).await.unwrap();
+        assert!(
+            result.is_error.unwrap_or(false),
+            "Expected args element containing {:?} to be rejected",
+            c
+        );
+        let text = get_result_text(&result);
+        assert!(
+            text.contains("forbidden shell metacharacter"),
+            "Expected metacharacter error for {:?}, got: {}",
+            c,
+            text
+        );
+    }
+}
+
+/// Verify strict git subcommand allowlist and pre-existing fsmonitor hardening end-to-end.
+#[tokio::test]
+async fn test_git_subcommand_allowlist_and_fsmonitor_hardening() {
+    let _guard = ENV_LOCK.write().unwrap();
+    let handler = GestaltRunStreamHandler;
+
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo_path = repo_dir.path();
+
+    // Initialize an isolated git repository with one commit
+    let run_git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo_path)
+            .status()
+            .expect("git should run");
+        assert!(status.success(), "git {:?} failed", args);
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test User"]);
+    std::fs::write(repo_path.join("README.md"), "hello\n").unwrap();
+    run_git(&["add", "README.md"]);
+    run_git(&["commit", "-q", "-m", "initial"]);
+
+    let _ws_env = EnvRestoreGuard::set("GESTALT_WORKSPACE_ROOT", repo_path.to_str().unwrap());
+
+    // 1. Disallowed git config writes, `--` bypass, and command-running subcommands must be rejected
+    let blocked_payloads: &[&[&str]] = &[
+        &["config", "core.fsmonitor", "touch canary_fsmonitor_marker"],
+        &["config", "--", "core.pager", "echo marker"],
+        &["rebase", "--exec", "touch canary_fsmonitor_marker", "HEAD"],
+        &["bisect", "run", "sh"],
+        &["difftool", "-x", "touch canary_fsmonitor_marker"],
+        &["submodule", "foreach", "touch canary_fsmonitor_marker"],
+    ];
+
+    for payload in blocked_payloads {
+        let mut args = HashMap::new();
+        args.insert("program".to_string(), json!("git"));
+        args.insert("args".to_string(), json!(payload));
+        let result = handler.call(args).await.unwrap();
+        assert!(
+            result.is_error.unwrap_or(false),
+            "Expected git {:?} to be rejected",
+            payload
+        );
+    }
+
+    // 2. Pre-existing malicious core.fsmonitor in .git/config must NOT execute during `git status`
+    run_git(&[
+        "config",
+        "core.fsmonitor",
+        "touch canary_preexisting_fsmonitor",
+    ]);
+
+    let safe_payloads: &[&[&str]] = &[
+        &["status"],
+        &["diff"],
+        &["log", "--oneline", "-n", "5"],
+        &["rev-parse", "HEAD"],
+    ];
+    for payload in safe_payloads {
+        let mut args = HashMap::new();
+        args.insert("program".to_string(), json!("git"));
+        args.insert("args".to_string(), json!(payload));
+        let result = handler.call(args).await.unwrap();
+        assert!(
+            !result.is_error.unwrap_or(true),
+            "Expected safe git {:?} to succeed, got: {}",
+            payload,
+            get_result_text(&result)
+        );
+    }
+
+    assert!(
+        !repo_path.join("canary_fsmonitor_marker").exists(),
+        "canary_fsmonitor_marker must not be created"
+    );
+    assert!(
+        !repo_path.join("canary_preexisting_fsmonitor").exists(),
+        "pre-existing core.fsmonitor must not execute during allowlisted git status"
+    );
+}
