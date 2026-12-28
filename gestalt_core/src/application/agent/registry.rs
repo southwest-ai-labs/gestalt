@@ -64,6 +64,12 @@ pub struct AgentEntry {
     /// Etiquetas para enrutamiento
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Optional executable command/binary override for CLI agents and preset overrides
+    #[serde(default)]
+    pub command: Option<String>,
+    /// Optional argument template (supports `{task}`, `{prompt}`, and `{query}` placeholders)
+    #[serde(default)]
+    pub args: Vec<String>,
     /// Cuándo se marcó como ocupado (para timeout automático)
     #[serde(skip)]
     pub ocupado_desde: Option<Instant>,
@@ -474,6 +480,11 @@ impl AgentRegistry {
         self.agents.iter().collect()
     }
 
+    /// Busca un agente por nombre exacto
+    pub fn find_by_name(&self, name: &str) -> Option<&AgentEntry> {
+        self.agents.iter().find(|a| a.name == name)
+    }
+
     /// Busca agentes por capacidad (coincidencia exacta)
     pub fn find_by_capability(&self, capability: &str) -> Vec<&AgentEntry> {
         self.agents
@@ -713,5 +724,33 @@ rate_limit = { rpm = 60, tpm = 100000 }
         // Reset
         registry.reset_rate_limits();
         assert!(registry.select_agent("task", None).is_some());
+    }
+
+    #[test]
+    fn test_agent_entry_optional_command_and_args() {
+        let toml = r#"
+[[agents]]
+name = "claude"
+provider = "anthropic"
+model = "claude-sonnet"
+type = "Cli"
+capabilities = ["code", "edit"]
+command = "/usr/local/bin/claude"
+args = ["-p", "{task}"]
+
+[[agents]]
+name = "minimal"
+type = "Cli"
+
+[providers]
+"#;
+        let registry = AgentRegistry::from_toml(toml).unwrap();
+        let claude = registry.find_by_name("claude").unwrap();
+        assert_eq!(claude.command.as_deref(), Some("/usr/local/bin/claude"));
+        assert_eq!(claude.args, vec!["-p", "{task}"]);
+
+        let minimal = registry.find_by_name("minimal").unwrap();
+        assert_eq!(minimal.command, None);
+        assert!(minimal.args.is_empty());
     }
 }

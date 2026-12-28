@@ -736,3 +736,28 @@ fn test_run_multibyte_utf8_output_does_not_panic() {
     assert!(stdout.contains("Run Report:"));
     assert!(stdout.contains("Output:"));
 }
+
+#[test]
+fn test_run_rejects_unmatched_quote_in_agents_flag() {
+    let bin_path = env!("CARGO_BIN_EXE_gestalt_cli");
+    let output = Command::new(bin_path)
+        .args([
+            "run",
+            "--task",
+            "test task",
+            "--agents",
+            r#"my-agent --prompt "unclosed quote"#,
+        ])
+        .output()
+        .expect("Failed to execute gestalt_cli run");
+
+    assert!(
+        !output.status.success(),
+        "expected non-zero exit for unmatched quote in --agents"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("unclosed quote"),
+        "expected clear unmatched-quote error on stderr, got:\n{stderr}"
+    );
+}

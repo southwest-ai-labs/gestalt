@@ -11,6 +11,7 @@ pub mod api_routes;
 pub mod admin_telemetry;
 mod agent_wrapper;
 mod bus;
+mod bus_auth;
 mod chain;
 pub mod commands;
 mod config;
@@ -49,178 +50,6 @@ pub struct Task {
     pub status: String,
     pub created_at: String,
     pub result: Option<String>,
-}
-
-/// Output captured from execution of a CLI adapter
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct AdapterOutput {
-    pub stdout: String,
-    pub stderr: String,
-    pub exit_code: Option<i32>,
-}
-
-/// A standard interface to invoke external CLIs (such as agy, codex, claude, jules).
-#[async_trait::async_trait]
-pub trait CliAdapter: Send + Sync {
-    /// Unique identifier for this adapter
-    fn id(&self) -> &str;
-    /// CLI command or path to executable
-    fn command(&self) -> &str;
-    /// CLI arguments
-    fn args(&self) -> &[String];
-    /// Environment variables for execution
-    fn env(&self) -> &HashMap<String, String>;
-    /// Paths allowed for read/write access
-    fn allowed_paths(&self) -> &[PathBuf];
-    /// Execution timeout
-    fn timeout(&self) -> Duration;
-    /// Asynchronously execute the external CLI and capture stdout/stderr and exit code
-    async fn execute(&self) -> Result<AdapterOutput, String>;
-}
-
-/// Concrete implementation of the CliAdapter trait for external tools.
-pub struct ExternalCliAdapter {
-    pub id: String,
-    pub command: String,
-    pub args: Vec<String>,
-    pub env: HashMap<String, String>,
-    pub allowed_paths: Vec<PathBuf>,
-    pub timeout: Duration,
-}
-
-impl ExternalCliAdapter {
-    pub fn new(
-        id: String,
-        command: String,
-        args: Vec<String>,
-        env: HashMap<String, String>,
-        allowed_paths: Vec<PathBuf>,
-        timeout: Duration,
-    ) -> Self {
-        Self {
-            id,
-            command,
-            args,
-            env,
-            allowed_paths,
-            timeout,
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl CliAdapter for ExternalCliAdapter {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn command(&self) -> &str {
-        &self.command
-    }
-
-    fn args(&self) -> &[String] {
-        &self.args
-    }
-
-    fn env(&self) -> &HashMap<String, String> {
-        &self.env
-    }
-
-    fn allowed_paths(&self) -> &[PathBuf] {
-        &self.allowed_paths
-    }
-
-    fn timeout(&self) -> Duration {
-        self.timeout
-    }
-
-    async fn execute(&self) -> Result<AdapterOutput, String> {
-        let mut cmd = tokio::process::Command::new(&self.command);
-        cmd.args(&self.args);
-        cmd.envs(&self.env);
-
-        cmd.stdout(std::process::Stdio::piped());
-        cmd.stderr(std::process::Stdio::piped());
-
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => return Err(format!("Failed to spawn {}: {}", self.command, e)),
-        };
-
-        let mut stdout = child.stdout.take().unwrap();
-        let mut stderr = child.stderr.take().unwrap();
-
-        let mut stdout_bytes = Vec::new();
-        let mut stderr_bytes = Vec::new();
-
-        let read_stdout = tokio::io::AsyncReadExt::read_to_end(&mut stdout, &mut stdout_bytes);
-        let read_stderr = tokio::io::AsyncReadExt::read_to_end(&mut stderr, &mut stderr_bytes);
-        let wait_child = child.wait();
-
-        let timeout_fut = tokio::time::sleep(self.timeout);
-
-        tokio::select! {
-            res = async {
-                tokio::try_join!(read_stdout, read_stderr, wait_child)
-            } => {
-                match res {
-                    Ok((_, _, exit_status)) => {
-                        let stdout_str = String::from_utf8_lossy(&stdout_bytes).into_owned();
-                        let stderr_str = String::from_utf8_lossy(&stderr_bytes).into_owned();
-                        Ok(AdapterOutput {
-                            stdout: stdout_str,
-                            stderr: stderr_str,
-                            exit_code: exit_status.code(),
-                        })
-                    }
-                    Err(e) => Err(format!("Error reading process streams: {}", e)),
-                }
-            }
-            _ = timeout_fut => {
-                let _ = child.kill().await;
-                Err("Timeout reached during execution".to_string())
-            }
-        }
-    }
-}
-
-/// Registry to register and unregister external CLI tools (thread-safe).
-pub struct AdapterRegistry {
-    adapters: std::sync::Mutex<HashMap<String, Arc<dyn CliAdapter>>>,
-}
-
-impl AdapterRegistry {
-    pub fn new() -> Self {
-        Self {
-            adapters: std::sync::Mutex::new(HashMap::new()),
-        }
-    }
-
-    pub fn register(&self, adapter: Arc<dyn CliAdapter>) {
-        let mut lock = self.adapters.lock().unwrap();
-        lock.insert(adapter.id().to_string(), adapter);
-    }
-
-    pub fn unregister(&self, id: &str) -> Option<Arc<dyn CliAdapter>> {
-        let mut lock = self.adapters.lock().unwrap();
-        lock.remove(id)
-    }
-
-    pub fn get(&self, id: &str) -> Option<Arc<dyn CliAdapter>> {
-        let lock = self.adapters.lock().unwrap();
-        lock.get(id).cloned()
-    }
-
-    pub fn list(&self) -> Vec<Arc<dyn CliAdapter>> {
-        let lock = self.adapters.lock().unwrap();
-        lock.values().cloned().collect()
-    }
-}
-
-impl Default for AdapterRegistry {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 /// CLI arguments
@@ -1002,52 +831,6 @@ async fn wait_for_child_or_shutdown(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn test_adapter_registry_and_execution() {
-        let registry = AdapterRegistry::new();
-
-        let adapter = Arc::new(ExternalCliAdapter::new(
-            "echo-adapter".to_string(),
-            "echo".to_string(),
-            vec!["hello world".to_string()],
-            HashMap::new(),
-            vec![],
-            Duration::from_secs(5),
-        ));
-
-        registry.register(adapter.clone());
-
-        let retrieved = registry.get("echo-adapter").unwrap();
-        assert_eq!(retrieved.id(), "echo-adapter");
-        assert_eq!(retrieved.command(), "echo");
-        assert_eq!(retrieved.args(), &["hello world".to_string()]);
-
-        let output = retrieved.execute().await.unwrap();
-        assert!(output.stdout.contains("hello world"));
-        assert_eq!(output.exit_code, Some(0));
-
-        let unregistered = registry.unregister("echo-adapter").unwrap();
-        assert_eq!(unregistered.id(), "echo-adapter");
-        assert!(registry.get("echo-adapter").is_none());
-    }
-
-    #[tokio::test]
-    async fn test_adapter_timeout() {
-        // Sleep command will run for 10 seconds, but timeout is 1 second
-        let adapter = ExternalCliAdapter::new(
-            "sleep-adapter".to_string(),
-            "sleep".to_string(),
-            vec!["10".to_string()],
-            HashMap::new(),
-            vec![],
-            Duration::from_millis(500),
-        );
-
-        let result = adapter.execute().await;
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err(), "Timeout reached during execution");
-    }
-
     #[test]
     fn legacy_swarm_returns_explicit_deprecation_error() {
         let err = legacy_swarm_result().expect_err("gestalt swarm must not return Ok");
@@ -1093,8 +876,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let has_explicit_url = args.url.is_some();
     let url = args.url.unwrap_or_else(|| config.mcp.server_url.clone());
     let default_db = "tasks.json";
-
-    let xavier_url = std::env::var("XAVIER_URL").unwrap_or_else(|_| "http://127.0.0.1:8006".into());
 
     info!("Gestalt CLI starting with URL: {}", url);
 
@@ -1599,27 +1380,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let timeout_dur = std::time::Duration::from_secs(timeout);
             let runner = SubprocessRunner::new(timeout_dur);
 
-            // 4. Build AgentSpecs from the CLI agent commands
-            let agent_specs: Vec<AgentSpec> = agents
-                .iter()
-                .enumerate()
-                .map(|(idx, cmd)| {
-                    let parts: Vec<&str> = cmd.split_whitespace().collect();
-                    let command = parts
-                        .first()
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| cmd.clone());
-                    let args: Vec<String> = parts[1..].iter().map(|s| s.to_string()).collect();
-                    AgentSpec {
-                        id: format!("agent-{}", idx),
-                        command,
-                        args,
-                        allowed_paths: None,
-                        env: None,
-                        capabilities: Vec::new(),
-                    }
-                })
-                .collect();
+            // 4. Build AgentSpecs by resolving registry overrides, built-in presets, or shlex commands
+            let registry_path =
+                gestalt_core::application::agent::registry::AgentRegistry::resolve_path(
+                    "agent-registry.toml",
+                );
+            let registry =
+                gestalt_core::application::agent::registry::AgentRegistry::load(&registry_path)
+                    .ok();
+
+            let mut agent_specs: Vec<AgentSpec> = Vec::with_capacity(agents.len());
+            for (idx, cmd) in agents.iter().enumerate() {
+                let resolved =
+                    match gestalt_core::application::agent::presets::resolve_agent_command(
+                        cmd,
+                        &task,
+                        registry.as_ref(),
+                    ) {
+                        Ok(resolved) => resolved,
+                        Err(e) => {
+                            eprintln!("❌ Invalid --agents specification: {}", e);
+                            std::process::exit(1);
+                        },
+                    };
+
+                agent_specs.push(AgentSpec {
+                    id: format!("agent-{}", idx),
+                    command: resolved.command,
+                    args: resolved.args,
+                    allowed_paths: None,
+                    env: None,
+                    capabilities: resolved.capabilities,
+                });
+            }
 
             // Save agent count before moving into RunSpec
             let agent_count = agent_specs.len();
@@ -1798,23 +1591,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
 
         Commands::Xavier { action } => {
+            let client = XavierClient::from_env();
             match action {
                 XavierAction::Search { query, limit } => {
-                    let client = reqwest::Client::new();
-                    let resp = client
-                        .post(format!("{}/v1/memories/search", xavier_url))
-                        .json(&serde_json::json!({"query": query, "limit": limit}))
-                        .send()
-                        .await?;
-                    let body: serde_json::Value = resp.json().await?;
-                    let empty_results = vec![];
-                    let results = body["results"].as_array().unwrap_or(&empty_results);
-                    println!("Xavier Search ({} results):", results.len());
-                    for (i, r) in results.iter().enumerate() {
-                        let mem = r["memory"].as_str().unwrap_or("");
-                        let kind = r["metadata"]["kind"].as_str().unwrap_or("?");
+                    let resp = client.search(&query, limit, "full").await?;
+                    println!("Xavier Search ({} results):", resp.results.len());
+                    for (i, r) in resp.results.iter().enumerate() {
+                        let mem = r.text();
+                        let kind = r.metadata["kind"].as_str().unwrap_or("?");
                         let first_line = mem.lines().next().unwrap_or("");
-                        let preview = first_line.get(0..80.min(first_line.len())).unwrap_or("");
+                        let preview: String = first_line.chars().take(80).collect();
                         println!(" {}. [{}] {}", i + 1, kind, preview);
                     }
                 },
@@ -1823,25 +1609,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     path,
                     kind,
                 } => {
-                    let client = reqwest::Client::new();
                     let resp = client
-                        .post(format!("{}/v1/memories", xavier_url))
-                        .json(&serde_json::json!({"content": content, "path": path, "kind": kind}))
-                        .send()
+                        .add(&content, &path, &kind, serde_json::json!({}))
                         .await?;
-                    let body: serde_json::Value = resp.json().await?;
-                    println!("Archived: {}", body["id"].as_str().unwrap_or("ok"));
+                    println!("Archived: {}", resp.id);
                 },
                 XavierAction::Stats => {
-                    let client = reqwest::Client::new();
-                    let resp = client
-                        .post(format!("{}/v1/memories/search", xavier_url))
-                        .json(&serde_json::json!({"query": "", "limit": 0}))
-                        .send()
-                        .await?;
-                    let body: serde_json::Value = resp.json().await?;
-                    let count = body["results"].as_array().map(|a| a.len()).unwrap_or(0);
-                    println!("Xavier: {} memories found", count);
+                    let stats = client.stats().await?;
+                    println!("Xavier: {} memories found", stats.total_memories);
                 },
                 XavierAction::Cycle {
                     task,
@@ -1893,22 +1668,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     state = AgentState::Running;
                     println!("Cycle state: {:?} — PRE phase", state);
 
-                    let client = reqwest::Client::new();
-                    let resp = client
-                        .post(format!("{}/v1/memories/search", xavier_url))
-                        .json(&serde_json::json!({"query": &task, "limit": 3}))
-                        .send()
-                        .await?;
-                    let search_body: serde_json::Value = resp.json().await?;
-                    let empty_vec = vec![];
-                    let search_results = search_body["results"].as_array().unwrap_or(&empty_vec);
-                    let result_count = search_results.len();
+                    let search_resp = client.search(&task, 3, "full").await?;
+                    let result_count = search_resp.results.len();
 
                     // Build readable search context for archive
                     let mut search_context = String::new();
-                    for (i, r) in search_results.iter().enumerate() {
-                        let mem = r["memory"].as_str().unwrap_or("");
-                        let kind = r["metadata"]["kind"].as_str().unwrap_or("?");
+                    for (i, r) in search_resp.results.iter().enumerate() {
+                        let mem = r.text();
+                        let kind = r.metadata["kind"].as_str().unwrap_or("?");
                         let preview = mem.lines().next().unwrap_or("");
                         search_context.push_str(&format!("  {}. [{}] {}\n", i + 1, kind, preview));
                     }
@@ -2097,25 +1864,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         state,
                     );
 
-                    let archive_body = serde_json::json!({
-                        "content": archive_content,
-                        "path": format!("gestalt/cycle/{}", timestamp),
-                        "kind": "execution"
-                    });
-
+                    let archive_path = format!("gestalt/cycle/{}", timestamp);
                     let archive_result = client
-                        .post(format!("{}/v1/memories", xavier_url))
-                        .json(&archive_body)
-                        .send()
+                        .add(
+                            &archive_content,
+                            &archive_path,
+                            "execution",
+                            serde_json::json!({}),
+                        )
                         .await;
 
                     match archive_result {
                         Ok(resp) => {
-                            let body: serde_json::Value = resp.json().await.unwrap_or_default();
-                            println!(
-                                "POST: archived (id={})",
-                                body["id"].as_str().unwrap_or("ok")
-                            );
+                            println!("POST: archived (id={})", resp.id);
                         },
                         Err(e) => {
                             eprintln!("POST archive failed: {}", e);

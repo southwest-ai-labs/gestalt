@@ -595,10 +595,8 @@ impl WorktreeHooksConfig {
         let Some(raw_bytes) = read_contained_config_bytes(repo_root)? else {
             return Ok(None);
         };
-        let raw = String::from_utf8(raw_bytes)
-            .map_err(|e| format!("Invalid UTF-8 in .gestalt/worktree.toml: {e}"))?;
-        let parsed: Self = toml::from_str(&raw)
-            .map_err(|e| format!("Invalid TOML in .gestalt/worktree.toml: {e}"))?;
+        let parsed: Self =
+            crate::config_loader::parse_gestalt_toml_bytes(&raw_bytes, ".gestalt/worktree.toml")?;
         parsed.validate()?;
         Ok(Some(parsed))
     }
@@ -639,10 +637,8 @@ impl WorktreeHooksConfig {
             },
         };
 
-        let raw = String::from_utf8(raw_bytes)
-            .map_err(|e| format!("Invalid UTF-8 in .gestalt/worktree.toml: {e}"))?;
-        let parsed: Self = toml::from_str(&raw)
-            .map_err(|e| format!("Invalid TOML in .gestalt/worktree.toml: {e}"))?;
+        let parsed: Self =
+            crate::config_loader::parse_gestalt_toml_bytes(&raw_bytes, ".gestalt/worktree.toml")?;
         parsed.validate_with_approved(&approved_commands)?;
         Ok(HookLoadOutcome::Trusted {
             config: parsed,
