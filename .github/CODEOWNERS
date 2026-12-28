@@ -1,0 +1,15 @@
+# Default repository owner
+* @iberi22
+
+# Governance, CI/CD, hooks, and agent policy
+/.github/ @iberi22
+/AGENTS.md @iberi22
+/hooks/ @iberi22
+/scripts/audit-cargo.sh @iberi22
+
+# Security, sandboxing, and orchestration-critical crates
+/gestalt_core/src/ports/ @iberi22
+/gestalt_core/src/adapters/ @iberi22
+/gestalt-merge/ @iberi22
+/gestalt-router/ @iberi22
+/gestalt_mcp/ @iberi22

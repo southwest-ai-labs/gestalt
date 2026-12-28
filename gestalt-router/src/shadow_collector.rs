@@ -281,13 +281,7 @@ pub fn expand_tilde(path_str: &str) -> PathBuf {
 impl ShadowCollectorConfig {
     /// Loads `.gestalt/collectors.toml` from `repo_root`, falling back to defaults.
     pub fn load_or_default(repo_root: &Path) -> Result<Self, String> {
-        let path = repo_root.join(".gestalt").join("collectors.toml");
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-        let raw = fs::read_to_string(&path)
-            .map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
-        toml::from_str(&raw).map_err(|e| format!("Invalid TOML in {}: {e}", path.display()))
+        crate::config_loader::load_gestalt_toml_or_default(repo_root, "collectors.toml")
     }
 }
 

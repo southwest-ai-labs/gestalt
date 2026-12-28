@@ -5,9 +5,9 @@
 //! via explicit CLI argv before `SerialMergeQueue` integrates the branch.
 //! Never spawns `sh -c` or `powershell -Command`.
 
+use crate::exec_validation::{validate_bare_non_shell_program, ProgramValidationError};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs;
 use std::path::Path;
 use std::process::Command;
 
@@ -148,29 +148,13 @@ impl ReviewDecision {
     }
 }
 
-const DISALLOWED_SHELLS: &[&str] = &[
-    "sh",
-    "bash",
-    "zsh",
-    "dash",
-    "fish",
-    "cmd",
-    "cmd.exe",
-    "powershell",
-    "powershell.exe",
-    "pwsh",
-];
-
 impl CrossModelReviewConfig {
     pub fn load_from_repo(repo_root: &Path) -> Result<Self, String> {
-        let cfg_path = repo_root.join(".gestalt").join("review.toml");
-        if !cfg_path.exists() {
+        let Some(parsed) =
+            crate::config_loader::load_optional_gestalt_toml::<Self>(repo_root, "review.toml")?
+        else {
             return Ok(Self::default());
-        }
-        let raw = fs::read_to_string(&cfg_path)
-            .map_err(|e| format!("Failed reading {}: {e}", cfg_path.display()))?;
-        let parsed: Self = toml::from_str(&raw)
-            .map_err(|e| format!("Invalid TOML in {}: {e}", cfg_path.display()))?;
+        };
         parsed.validate()?;
         Ok(parsed)
     }
@@ -178,14 +162,14 @@ impl CrossModelReviewConfig {
     pub fn validate(&self) -> Result<(), String> {
         for r in &self.reviewers {
             let prog = r.program.trim();
-            if prog.is_empty() || prog.contains('/') || prog.contains('\\') {
-                return Err(format!("Invalid reviewer program name: '{prog}'"));
-            }
-            if DISALLOWED_SHELLS.contains(&prog.to_ascii_lowercase().as_str()) {
-                return Err(format!(
-                    "Shell interpreter '{prog}' is disallowed as reviewer"
-                ));
-            }
+            validate_bare_non_shell_program(prog).map_err(|err| match err {
+                ProgramValidationError::Empty | ProgramValidationError::ContainsPathSeparator => {
+                    format!("Invalid reviewer program name: '{prog}'")
+                },
+                ProgramValidationError::DisallowedShell => {
+                    format!("Shell interpreter '{prog}' is disallowed as reviewer")
+                },
+            })?;
         }
         Ok(())
     }
@@ -366,6 +350,7 @@ fn extract_json_object(raw: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn picks_different_model_family_for_review() {

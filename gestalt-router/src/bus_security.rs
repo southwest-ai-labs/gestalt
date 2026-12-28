@@ -7,8 +7,8 @@
 //!   they enter `StateDb` or `XavierEventSink`.
 
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BusSecurityConfig {
@@ -54,17 +54,30 @@ pub enum AuthOutcome {
 
 impl BusSecurityConfig {
     pub fn load_from_repo(repo_root: &Path) -> Result<Self, String> {
-        let path = repo_root.join(".gestalt").join("bus-security.toml");
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-        let raw = fs::read_to_string(&path)
-            .map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
-        toml::from_str(&raw).map_err(|e| format!("Invalid TOML in {}: {e}", path.display()))
+        crate::config_loader::load_gestalt_toml_or_default(repo_root, "bus-security.toml")
     }
 
     pub fn is_loopback_bind(&self) -> bool {
         matches!(self.bind_host.trim(), "127.0.0.1" | "::1" | "localhost")
+    }
+
+    /// Resolves the bus token from `[self.token_env_var, "GESTALT_API_TOKEN"]`
+    /// using the provided lookup function, trimming whitespace and skipping blank values.
+    pub fn resolve_token_with<F>(&self, mut lookup: F) -> Option<String>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        [self.token_env_var.as_str(), "GESTALT_API_TOKEN"]
+            .iter()
+            .filter_map(|k| lookup(k))
+            .map(|t| t.trim().to_string())
+            .find(|t| !t.is_empty())
+    }
+
+    /// Resolves the bus token from the process environment using
+    /// `[self.token_env_var, "GESTALT_API_TOKEN"]`, trimming whitespace and skipping blank values.
+    pub fn resolve_token(&self) -> Option<String> {
+        self.resolve_token_with(|k| std::env::var(k).ok())
     }
 
     /// Evaluates whether an incoming HTTP or WebSocket request is authorized.
@@ -95,6 +108,33 @@ impl BusSecurityConfig {
             },
         }
     }
+}
+
+/// `.gestalt/bus-security.toml` (cwd), loaded once; defaults when absent/invalid.
+pub fn cached_bus_security() -> &'static BusSecurityConfig {
+    static CFG: OnceLock<BusSecurityConfig> = OnceLock::new();
+    CFG.get_or_init(|| {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        BusSecurityConfig::load_from_repo(&cwd).unwrap_or_else(|e| {
+            tracing::warn!("bus-security.toml ignored, using defaults: {e}");
+            BusSecurityConfig::default()
+        })
+    })
+}
+
+/// Bus token: `<token_env_var>` (default `GESTALT_BUS_TOKEN`), falling back to
+/// the legacy `GESTALT_API_TOKEN`.
+pub fn configured_bus_token() -> Option<String> {
+    cached_bus_security().resolve_token()
+}
+
+/// Formats an `Authorization` header value (`Bearer <token>`) after trimming
+/// whitespace and rejecting empty/blank tokens.
+pub fn format_bearer_header(token: Option<&str>) -> Option<String> {
+    token
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|t| format!("Bearer {t}"))
 }
 
 /// Extracts bearer token from `Authorization: Bearer <token>` or raw header value.
@@ -221,5 +261,52 @@ mod tests {
         assert!(!clean.contains("sk-1234567890abcdef"));
         assert!(!clean.contains("ghp_abcdef1234567890"));
         assert!(clean.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn resolve_token_uses_custom_env_var_and_falls_back_to_api_token() {
+        let cfg = BusSecurityConfig {
+            token_env_var: "CUSTOM_GESTALT_TOKEN".to_string(),
+            ..Default::default()
+        };
+
+        // Custom env var takes precedence and is trimmed.
+        let tok = cfg.resolve_token_with(|k| match k {
+            "CUSTOM_GESTALT_TOKEN" => Some("  custom-secret  ".to_string()),
+            "GESTALT_API_TOKEN" => Some("legacy-secret".to_string()),
+            _ => None,
+        });
+        assert_eq!(tok.as_deref(), Some("custom-secret"));
+
+        // Blank custom env var falls back to GESTALT_API_TOKEN (trimmed).
+        let tok = cfg.resolve_token_with(|k| match k {
+            "CUSTOM_GESTALT_TOKEN" => Some("   \t ".to_string()),
+            "GESTALT_API_TOKEN" => Some("  legacy-secret\n".to_string()),
+            _ => None,
+        });
+        assert_eq!(tok.as_deref(), Some("legacy-secret"));
+
+        // Missing or blank in both returns None.
+        let tok = cfg.resolve_token_with(|k| match k {
+            "CUSTOM_GESTALT_TOKEN" => Some("".to_string()),
+            "GESTALT_API_TOKEN" => Some("   ".to_string()),
+            _ => None,
+        });
+        assert_eq!(tok, None);
+    }
+
+    #[test]
+    fn format_bearer_header_trims_and_rejects_blank_tokens() {
+        assert_eq!(
+            format_bearer_header(Some("secret-123")).as_deref(),
+            Some("Bearer secret-123")
+        );
+        assert_eq!(
+            format_bearer_header(Some("  secret-123 \t\n")).as_deref(),
+            Some("Bearer secret-123")
+        );
+        assert_eq!(format_bearer_header(None), None);
+        assert_eq!(format_bearer_header(Some("")), None);
+        assert_eq!(format_bearer_header(Some("   \t\n ")), None);
     }
 }

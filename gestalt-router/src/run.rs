@@ -48,6 +48,8 @@ pub struct AgentResult {
     pub duration_ms: u64,
     pub run_id: Option<uuid::Uuid>,
     pub worktree_path: Option<String>,
+    #[serde(default)]
+    pub log_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

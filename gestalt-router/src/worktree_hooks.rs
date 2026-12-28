@@ -9,6 +9,7 @@
 //! - Strict relative-path, symlink-rejection, and canonical-containment checks prevent path
 //!   traversal or symlink escape outside `repo_root` / `worktree_root`.
 
+use crate::exec_validation::{validate_bare_non_shell_program, ProgramValidationError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -404,7 +405,27 @@ fn validate_allowed_program_args(canonical_prog: &str, args: &[String]) -> Resul
 }
 
 pub fn validate_hook_command(cmd: &HookCommand) -> Result<(), String> {
-    let prog = validate_program_hygiene(cmd)?;
+    let prog = validate_bare_non_shell_program(&cmd.program).map_err(|err| match err {
+        ProgramValidationError::Empty => "Hook command program cannot be empty".to_string(),
+        ProgramValidationError::ContainsPathSeparator => {
+            if cmd.program.contains('\0') || cmd.args.iter().any(|a| a.contains('\0')) {
+                "Hook command cannot contain NUL bytes".to_string()
+            } else {
+                format!(
+                    "Hook program must be a bare executable name: {}",
+                    cmd.program.trim()
+                )
+            }
+        },
+        ProgramValidationError::DisallowedShell => format!(
+            "Program '{}' is not in the worktree hook allowlist ({}); approve exact command in trusted_hooks.json to opt in",
+            cmd.program.trim(),
+            ALLOWED_HOOK_PROGRAMS.join(", ")
+        ),
+    })?;
+    if prog.contains('\0') || cmd.args.iter().any(|a| a.contains('\0')) {
+        return Err("Hook command cannot contain NUL bytes".to_string());
+    }
     let lower = prog.to_ascii_lowercase();
     let canonical_prog = lower.strip_suffix(".exe").unwrap_or(&lower);
     if !ALLOWED_HOOK_PROGRAMS.contains(&canonical_prog) {
@@ -595,10 +616,8 @@ impl WorktreeHooksConfig {
         let Some(raw_bytes) = read_contained_config_bytes(repo_root)? else {
             return Ok(None);
         };
-        let raw = String::from_utf8(raw_bytes)
-            .map_err(|e| format!("Invalid UTF-8 in .gestalt/worktree.toml: {e}"))?;
-        let parsed: Self = toml::from_str(&raw)
-            .map_err(|e| format!("Invalid TOML in .gestalt/worktree.toml: {e}"))?;
+        let parsed: Self =
+            crate::config_loader::parse_gestalt_toml_bytes(&raw_bytes, ".gestalt/worktree.toml")?;
         parsed.validate()?;
         Ok(Some(parsed))
     }
@@ -639,10 +658,8 @@ impl WorktreeHooksConfig {
             },
         };
 
-        let raw = String::from_utf8(raw_bytes)
-            .map_err(|e| format!("Invalid UTF-8 in .gestalt/worktree.toml: {e}"))?;
-        let parsed: Self = toml::from_str(&raw)
-            .map_err(|e| format!("Invalid TOML in .gestalt/worktree.toml: {e}"))?;
+        let parsed: Self =
+            crate::config_loader::parse_gestalt_toml_bytes(&raw_bytes, ".gestalt/worktree.toml")?;
         parsed.validate_with_approved(&approved_commands)?;
         Ok(HookLoadOutcome::Trusted {
             config: parsed,

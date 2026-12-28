@@ -6,6 +6,7 @@
 //! - `FEAT-GT-027`: Execution-gated `ThinkingLoop` trigger policy (avoids empty cron noise).
 //! - `FEAT-GT-028`: Local `InsightApprovalQueue` (`.gestalt/pending-insights.json`) for human/CLI review.
 
+use crate::exec_validation::{validate_bare_non_shell_program, ProgramValidationError};
 use crate::shadow_collector::stable_dedup_key;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -66,34 +67,25 @@ impl Default for CognitiveConfig {
 
 impl CognitiveConfig {
     pub fn load_from_repo(repo_root: &Path) -> Result<Self, String> {
-        let path = repo_root.join(".gestalt").join("cognitive.toml");
-        if !path.exists() {
+        let Some(parsed) =
+            crate::config_loader::load_optional_gestalt_toml::<Self>(repo_root, "cognitive.toml")?
+        else {
             return Ok(Self::default());
-        }
-        let raw = fs::read_to_string(&path)
-            .map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
-        let parsed: Self =
-            toml::from_str(&raw).map_err(|e| format!("Invalid TOML in {}: {e}", path.display()))?;
+        };
         parsed.validate()?;
         Ok(parsed)
     }
 
     pub fn validate(&self) -> Result<(), String> {
         let cli = self.xavier_cli.trim();
-        if cli.is_empty() || cli.contains('/') || cli.contains('\\') {
-            return Err(format!(
-                "xavier_cli must be a bare executable name: '{cli}'"
-            ));
-        }
-        let lower = cli.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "sh" | "bash" | "zsh" | "cmd" | "cmd.exe" | "powershell" | "pwsh"
-        ) {
-            return Err(format!(
-                "Shell interpreter '{cli}' is disallowed as xavier_cli"
-            ));
-        }
+        validate_bare_non_shell_program(cli).map_err(|err| match err {
+            ProgramValidationError::Empty | ProgramValidationError::ContainsPathSeparator => {
+                format!("xavier_cli must be a bare executable name: '{cli}'")
+            },
+            ProgramValidationError::DisallowedShell => {
+                format!("Shell interpreter '{cli}' is disallowed as xavier_cli")
+            },
+        })?;
         Ok(())
     }
 }
@@ -499,5 +491,62 @@ mod tests {
         let ctx = format_xavier_context(&items, 400).unwrap();
         assert!(ctx.contains("[decision|mem-1] Use xavier add --kind decision"));
         assert!(ctx.contains("[insight|mem-2] Verify XAVIER_TOKEN in doctor"));
+    }
+
+    #[test]
+    fn cognitive_config_validate_rejects_disallowed_shells() {
+        for shell in [
+            "sh",
+            "bash",
+            "zsh",
+            "dash",
+            "fish",
+            "cmd",
+            "cmd.exe",
+            "powershell",
+            "powershell.exe",
+            "pwsh",
+            "PowerShell.EXE",
+            "FISH",
+        ] {
+            let cfg = CognitiveConfig {
+                xavier_cli: shell.to_string(),
+                ..CognitiveConfig::default()
+            };
+            assert_eq!(
+                cfg.validate(),
+                Err(format!(
+                    "Shell interpreter '{shell}' is disallowed as xavier_cli"
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn cognitive_config_validate_rejects_empty_and_path_separators() {
+        for invalid in ["", "   ", "/usr/bin/xavier", "./xavier", "C:\\bin\\xavier"] {
+            let cfg = CognitiveConfig {
+                xavier_cli: invalid.to_string(),
+                ..CognitiveConfig::default()
+            };
+            assert_eq!(
+                cfg.validate(),
+                Err(format!(
+                    "xavier_cli must be a bare executable name: '{}'",
+                    invalid.trim()
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn cognitive_config_validate_accepts_bare_executable_names() {
+        for valid in ["xavier", "  xavier-cli  ", "custom_cli"] {
+            let cfg = CognitiveConfig {
+                xavier_cli: valid.to_string(),
+                ..CognitiveConfig::default()
+            };
+            assert_eq!(cfg.validate(), Ok(()));
+        }
     }
 }

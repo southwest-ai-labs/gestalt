@@ -121,6 +121,7 @@ fn test_agent_result_builder() {
         duration_ms: 5000,
         run_id: Some(Uuid::new_v4()),
         worktree_path: Some("/tmp/wt".to_string()),
+        log_path: None,
     };
     assert_eq!(result.state, AgentState::Success);
     assert!(!result.changed_files.is_empty());
@@ -263,6 +264,7 @@ fn test_run_report_with_agents_and_conflicts() {
             duration_ms: 100,
             run_id: None,
             worktree_path: None,
+            log_path: None,
         }],
         duration_ms: 100,
         merged_branches: vec!["feat/a1".to_string()],

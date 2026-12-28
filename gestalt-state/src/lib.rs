@@ -15,7 +15,7 @@ pub mod vfs_snapshot;
 pub mod virtual_fs;
 
 pub use memstate::MemState;
-pub use schema::{AgentRecord, AgentState, FileLock, RunRecord, TimelineEvent};
+pub use schema::{AgentRecord, AgentState, FileLock, MergeSessionRow, RunRecord, TimelineEvent};
 pub use shadow_store::{
     BatchOutboxOutcome, BatchOutboxUpdateOutcome, BatchPageEvent, BatchPageWriteOutcome,
     BatchReceiptEntry, BatchReceiptWriteOutcome, OutboxStats, PruneReport, ShadowAggregate,

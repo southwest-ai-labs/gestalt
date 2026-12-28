@@ -363,14 +363,32 @@ async fn execute_single_agent(
                 }
             };
 
-            let mut stdout = child.stdout.take().unwrap();
-            let mut stderr = child.stderr.take().unwrap();
+            let stdout = child.stdout.take().unwrap();
+            let stderr = child.stderr.take().unwrap();
 
-            let mut stdout_bytes = Vec::new();
-            let mut stderr_bytes = Vec::new();
-
-            let read_stdout = tokio::io::AsyncReadExt::read_to_end(&mut stdout, &mut stdout_bytes);
-            let read_stderr = tokio::io::AsyncReadExt::read_to_end(&mut stderr, &mut stderr_bytes);
+            let stream_run_id = uuid::Uuid::new_v4().to_string();
+            let read_stdout = crate::agent::stream_pipe_lines(
+                stdout,
+                stream_run_id.clone(),
+                agent_spec.id.clone(),
+                "stdout",
+                None,
+                None,
+                None,
+                crate::agent::MAX_LOG_LINE_BYTES,
+                crate::agent::MAX_CAPTURED_OUTPUT_BYTES,
+            );
+            let read_stderr = crate::agent::stream_pipe_lines(
+                stderr,
+                stream_run_id,
+                agent_spec.id.clone(),
+                "stderr",
+                None,
+                None,
+                None,
+                crate::agent::MAX_LOG_LINE_BYTES,
+                crate::agent::MAX_CAPTURED_OUTPUT_BYTES,
+            );
             let wait_child = child.wait();
 
             tokio::select! {
@@ -378,10 +396,7 @@ async fn execute_single_agent(
                     tokio::try_join!(read_stdout, read_stderr, wait_child)
                 } => {
                     match res {
-                        Ok((_, _, exit_status)) => {
-                            let stdout_str = String::from_utf8_lossy(&stdout_bytes).into_owned();
-                            let stderr_str = String::from_utf8_lossy(&stderr_bytes).into_owned();
-
+                        Ok((stdout_str, stderr_str, exit_status)) => {
                             let state = if exit_status.success() {
                                 AgentState::Success
                             } else {
