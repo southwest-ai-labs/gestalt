@@ -14,6 +14,7 @@ pub mod cross_model_review;
 pub mod dashboard_api;
 pub mod doctor;
 pub mod event_bus;
+pub mod git_review;
 pub mod health;
 pub mod integrate;
 pub mod lease;
