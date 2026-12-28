@@ -301,6 +301,29 @@ impl StateDb {
         )
         .context("Failed to create idx_timeline_project index")?;
 
+        // Additive migrations on `runs` table for git/PR review metadata.
+        let mut cols = std::collections::HashSet::new();
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(runs)")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                cols.insert(row.get::<_, String>(1)?);
+            }
+        }
+        for col in [
+            "base_ref",
+            "integration_branch",
+            "merged_commit_sha",
+            "pr_url",
+            "report_json",
+            "repo_path",
+        ] {
+            if !cols.contains(col) {
+                conn.execute(&format!("ALTER TABLE runs ADD COLUMN {col} TEXT"), [])
+                    .with_context(|| format!("Failed to add {col} column to runs"))?;
+            }
+        }
+
         Ok(())
     }
 
@@ -351,34 +374,109 @@ impl StateDb {
         })
     }
 
-    /// Retrieve a run by its ID.
-    pub fn get_run(&self, run_id: &str) -> Result<Option<RunRecord>> {
+    const RUN_COLS: &'static str = "run_id, spec_json, status, created_at, completed_at, \
+        base_ref, integration_branch, merged_commit_sha, pr_url, report_json, repo_path";
+
+    fn query_runs(&self, clause: &str, params: impl rusqlite::Params) -> Result<Vec<RunRecord>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn
-            .prepare("SELECT run_id, spec_json, status, created_at, completed_at FROM runs WHERE run_id = ?1")
-            .context("Failed to prepare get_run query")?;
-
-        let mut rows = stmt.query_map(rusqlite::params![run_id], |row| {
-            let created_at_str: String = row.get(3)?;
-            let completed_at_str: Option<String> = row.get(4)?;
-
+        let sql = format!("SELECT {} FROM runs {clause}", Self::RUN_COLS);
+        let mut stmt = conn.prepare(&sql)?;
+        let parse_ts = |s: String| s.parse::<DateTime<Utc>>().unwrap_or_else(|_| Utc::now());
+        let rows = stmt.query_map(params, |row| {
             Ok(RunRecord {
                 run_id: row.get(0)?,
                 spec_json: row.get(1)?,
                 status: row.get(2)?,
-                created_at: created_at_str
-                    .parse::<DateTime<Utc>>()
-                    .unwrap_or_else(|_| Utc::now()),
-                completed_at: completed_at_str
-                    .map(|s| s.parse::<DateTime<Utc>>().unwrap_or_else(|_| Utc::now())),
+                created_at: parse_ts(row.get(3)?),
+                completed_at: row.get::<_, Option<String>>(4)?.map(parse_ts),
+                base_ref: row.get(5)?,
+                integration_branch: row.get(6)?,
+                merged_commit_sha: row.get(7)?,
+                pr_url: row.get(8)?,
+                report_json: row.get(9)?,
+                repo_path: row.get(10)?,
             })
         })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
 
-        match rows.next() {
-            Some(Ok(record)) => Ok(Some(record)),
-            Some(Err(e)) => Err(anyhow::anyhow!("Failed to read run: {e}")),
-            None => Ok(None),
+    /// Retrieve a run by its ID.
+    pub fn get_run(&self, run_id: &str) -> Result<Option<RunRecord>> {
+        Ok(self
+            .query_runs("WHERE run_id = ?1", rusqlite::params![run_id])?
+            .into_iter()
+            .next())
+    }
+
+    /// Resolve a run by exact ID or unique ID prefix.
+    pub fn resolve_run(&self, id_or_prefix: &str) -> Result<Option<RunRecord>> {
+        let t = id_or_prefix.trim();
+        if t.is_empty() {
+            return Ok(None);
         }
+        if let Some(exact) = self.get_run(t)? {
+            return Ok(Some(exact));
+        }
+        let mut recs = self.query_runs(
+            "WHERE run_id LIKE ?1 ORDER BY created_at DESC LIMIT 2",
+            rusqlite::params![format!("{t}%")],
+        )?;
+        match recs.len() {
+            0 => Ok(None),
+            1 => Ok(recs.pop()),
+            _ => anyhow::bail!("Ambiguous run ID prefix '{t}': matches multiple runs"),
+        }
+    }
+
+    /// List recent runs ordered newest-first.
+    pub fn list_runs(&self, limit: usize) -> Result<Vec<RunRecord>> {
+        self.query_runs(
+            "ORDER BY created_at DESC LIMIT ?1",
+            rusqlite::params![limit.clamp(1, 200) as i64],
+        )
+    }
+
+    /// Update git/report metadata fields on an existing run (`None` preserves existing values).
+    pub fn update_run_git_metadata(
+        &self,
+        run_id: &str,
+        base_ref: Option<&str>,
+        integration_branch: Option<&str>,
+        merged_commit_sha: Option<&str>,
+        report_json: Option<&str>,
+        repo_path: Option<&str>,
+    ) -> Result<()> {
+        self.execute_transaction(|tx| {
+            let rows = tx.execute(
+                "UPDATE runs SET base_ref = COALESCE(?1, base_ref), \
+                 integration_branch = COALESCE(?2, integration_branch), \
+                 merged_commit_sha = COALESCE(?3, merged_commit_sha), \
+                 report_json = COALESCE(?4, report_json), \
+                 repo_path = COALESCE(?5, repo_path) WHERE run_id = ?6",
+                rusqlite::params![
+                    base_ref,
+                    integration_branch,
+                    merged_commit_sha,
+                    report_json,
+                    repo_path,
+                    run_id
+                ],
+            )?;
+            anyhow::ensure!(rows > 0, "Run {run_id} not found");
+            Ok(())
+        })
+    }
+
+    /// Record the created pull request URL for a run.
+    pub fn set_run_pr_url(&self, run_id: &str, pr_url: &str) -> Result<()> {
+        self.execute_transaction(|tx| {
+            let rows = tx.execute(
+                "UPDATE runs SET pr_url = ?1 WHERE run_id = ?2",
+                rusqlite::params![pr_url, run_id],
+            )?;
+            anyhow::ensure!(rows > 0, "Run {run_id} not found");
+            Ok(())
+        })
     }
 
     // ── Agents ────────────────────────────────────────────────────────
@@ -1127,6 +1225,35 @@ mod tests {
         let run = run.unwrap();
         assert_eq!(run.status, "success");
         assert!(run.completed_at.is_some(), "Run should be completed");
+    }
+
+    #[test]
+    fn test_run_git_metadata_pr_url_and_list_runs() {
+        let db = setup_db();
+        let id = "8f3a1c00-1111-2222-3333-444444444444";
+        db.create_run(id, r#"{"task":"auth"}"#).unwrap();
+        db.update_run_git_metadata(
+            id,
+            Some("main"),
+            Some("feat/auth"),
+            Some("deadbeef"),
+            Some("{}"),
+            Some("/tmp/repo"),
+        )
+        .unwrap();
+        db.set_run_pr_url(id, "https://github.com/org/repo/pull/42")
+            .unwrap();
+
+        let run = db.resolve_run("8f3a1c").unwrap().unwrap();
+        assert_eq!(run.base_ref.as_deref(), Some("main"));
+        assert_eq!(run.integration_branch.as_deref(), Some("feat/auth"));
+        assert_eq!(run.merged_commit_sha.as_deref(), Some("deadbeef"));
+        assert_eq!(
+            run.pr_url.as_deref(),
+            Some("https://github.com/org/repo/pull/42")
+        );
+        assert_eq!(run.repo_path.as_deref(), Some("/tmp/repo"));
+        assert_eq!(db.list_runs(10).unwrap().len(), 1);
     }
 
     #[test]
