@@ -1,0 +1,130 @@
+name: PR Body Check (Report Only)
+
+# Verifies required SWAL PR template sections and fenced validation output blocks.
+# Runs in report-only mode (continue-on-error: true) during initial rollout.
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-body-check-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  pr-body-check:
+    name: PR Body Check
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Inspect PR body for SWAL template and validation output
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+
+          body = os.environ.get("PR_BODY", "") or ""
+          author = (os.environ.get("PR_AUTHOR", "") or "").strip().lower()
+          labels = {
+              lbl.strip().lower()
+              for lbl in (os.environ.get("PR_LABELS", "") or "").split(",")
+              if lbl.strip()
+          }
+
+          dependency_bots = {
+              "dependabot[bot]",
+              "dependabot-preview[bot]",
+              "renovate[bot]",
+          }
+          if author in dependency_bots or "dependencies" in labels or "skip-pr-body-check" in labels:
+              print(f"::notice::PR Body Check bypassed for automated/exempt PR (author={author}, labels={sorted(labels)}).")
+              sys.exit(0)
+
+          def is_docs_only() -> bool:
+              if "docs-only" in labels or "documentation" in labels:
+                  return True
+              try:
+                  out = subprocess.check_output(
+                      ["git", "diff", "--name-only", "HEAD^1", "HEAD"],
+                      stderr=subprocess.DEVNULL,
+                      text=True,
+                  )
+              except Exception:
+                  return False
+              files = [f.strip() for f in out.splitlines() if f.strip()]
+              if not files:
+                  return False
+              for path in files:
+                  lower = path.lower()
+                  if not (
+                      lower.endswith(".md")
+                      or lower.startswith("docs/")
+                      or lower.startswith("license")
+                      or lower.startswith("changelog")
+                  ):
+                      return False
+              return True
+
+          docs_only = is_docs_only()
+          issues = []
+
+          if not re.search(r"(?im)^##\s+(summary|description)\b", body):
+              issues.append("Missing required heading: '## Summary' (or '## Description').")
+
+          if docs_only:
+              if issues:
+                  for msg in issues:
+                      print(f"::warning::{msg}")
+                  sys.exit(1)
+              print("::notice::PR Body Check passed in relaxed mode (docs-only PR).")
+              sys.exit(0)
+
+          val_match = re.search(
+              r"(?im)^##\s+(validation(?:\s+output)?|check\s+evidence)\b",
+              body,
+          )
+          if not val_match:
+              issues.append("Missing required heading: '## Validation Output'.")
+          else:
+              rest = body[val_match.end():]
+              next_h2 = re.search(r"(?m)^##\s+", rest)
+              val_section = rest[: next_h2.start()] if next_h2 else rest
+              blocks = re.findall(r"```[^\n]*\n(.*?)```", val_section, flags=re.DOTALL)
+              meaningful = False
+              for blk in blocks:
+                  cleaned = re.sub(r"<!--.*?-->", "", blk, flags=re.DOTALL).strip()
+                  if cleaned:
+                      meaningful = True
+                      break
+              if not meaningful:
+                  issues.append(
+                      "Missing non-empty fenced validation output block (``` ... ```) under '## Validation Output'."
+                  )
+
+          if not re.search(r"(?im)^##\s+(swal\s+governance\s+checklist|swal\s+checklist|checklist)\b", body):
+              issues.append("Missing required heading: '## SWAL Governance Checklist'.")
+
+          if issues:
+              for msg in issues:
+                  print(f"::warning::{msg}")
+              print("::warning::PR body is missing required SWAL template sections or raw validation output (report-only mode).")
+              sys.exit(1)
+
+          print("::notice::PR Body Check passed: required SWAL headings and fenced validation output block found.")
+          PY

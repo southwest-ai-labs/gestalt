@@ -5,7 +5,9 @@ name: "Guardian Agent"
 
 on:
   pull_request:
-    types: [opened, synchronize, review_submitted, checks_run]
+    types: [opened, synchronize, reopened, ready_for_review]
+  pull_request_review:
+    types: [submitted]
   workflow_dispatch:
     inputs:
       pr_number:
@@ -34,12 +36,9 @@ jobs:
         run: |
           PR_NUM=${PR_NUM_IN}
           case "$PR_NUM" in ""|*[!0-9]*) echo "Invalid PR number" >&2; exit 1;; esac
-          echo "pr_number=$PR_NUM" >> $GITHUB_OUTPUT
+          echo "pr_number=$PR_NUM" >> "$GITHUB_OUTPUT"
 
-          gh pr view $PR_NUM --json title,state,author,baseRefName,headRefName -q '.'
-
-          # Get check status
-          echo "checks=$(gh pr view $PR_NUM --json statusCheckRollup -q '.statusCheckRollup')" >> $GITHUB_OUTPUT
+          gh pr view "$PR_NUM" --json title,state,author,baseRefName,headRefName -q '.'
 
       - name: Calculate Confidence Score
         id: confidence
@@ -50,9 +49,12 @@ jobs:
           PR_JSON="$PR_JSON" python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json
           import os
+          import re
 
           LOCKFILES = {"Cargo.lock", "package-lock.json", "pnpm-lock.yaml", "yarn.lock"}
           SELF_CHECKS = {"guardian", "guardian agent"}
+          TEST_DIR_RE = re.compile(r"(^|/)tests/")
+          TEST_FILE_RE = re.compile(r"(_tests?|\.(test|spec))\.")
 
           data = json.loads(os.environ["PR_JSON"])
           rollup = data.get("statusCheckRollup") or []
@@ -64,9 +66,13 @@ jobs:
           files = data.get("files") or []
 
           non_lockfile_lines = 0
+          has_tests = False
           for f in files:
               path = (f.get("path") or "").replace("\\", "/")
-              if os.path.basename(path) in LOCKFILES:
+              basename = os.path.basename(path)
+              if TEST_DIR_RE.search(path) or TEST_FILE_RE.search(basename):
+                  has_tests = True
+              if basename in LOCKFILES:
                   continue
               non_lockfile_lines += int(f.get("additions") or 0) + int(f.get("deletions") or 0)
 
@@ -90,19 +96,20 @@ jobs:
                   if state != "SUCCESS":
                       all_checks_passed = False
 
-          ci_passed = bool(external_checks) and all_checks_passed and size_ok
+          ci_passed = bool(external_checks) and all_checks_passed
 
           confidence = 50  # Base
           if ci_passed:
               confidence += 30
           if non_lockfile_lines <= 500:
               confidence += 10
-          if len(files) > 0:
+          if has_tests:
               confidence += 10
 
           print(f"confidence={confidence}")
           print(f"ci_passed={'true' if ci_passed else 'false'}")
-          print(f"non_lockfile_lines={non_lockfile_lines}")
+          print(f"changes_size={non_lockfile_lines}")
+          print(f"size_ok={'true' if size_ok else 'false'}")
           PY
 
       - name: Guardian Decision
@@ -111,20 +118,38 @@ jobs:
           PR: ${{ steps.pr-info.outputs.pr_number }}
           CONF: ${{ steps.confidence.outputs.confidence }}
           CI: ${{ steps.confidence.outputs.ci_passed }}
+          CHANGES_SIZE: ${{ steps.confidence.outputs.changes_size }}
+          SIZE_OK: ${{ steps.confidence.outputs.size_ok }}
         run: |
           echo "Guardian Analysis for PR #$PR"
           echo "Confidence Score: $CONF%"
           echo "CI Status: $CI"
+          echo "Non-Lockfile Changed Lines: $CHANGES_SIZE"
+          echo "Size Check Passed: $SIZE_OK"
 
-          # Auto-merge conditions (70% confidence threshold)
-          if [ "$CI" = "true" ] && [ "$CONF" -ge 70 ]; then
+          REASONS=()
+          if [ "$CI" != "true" ]; then
+            REASONS+=("CI checks have not all passed")
+          fi
+          if [ "$SIZE_OK" != "true" ]; then
+            REASONS+=("diff exceeds 500 non-lockfile changed lines ($CHANGES_SIZE lines) without size-exempt label")
+          fi
+          if [ "$CONF" -lt 70 ]; then
+            REASONS+=("confidence score is below 70% ($CONF%)")
+          fi
+
+          # Auto-merge conditions: CI passed, size gate passed, and >= 70% confidence
+          if [ "$CI" = "true" ] && [ "$SIZE_OK" = "true" ] && [ "$CONF" -ge 70 ]; then
             echo "decision=auto-merge" >> "$GITHUB_OUTPUT"
+            echo "reason=" >> "$GITHUB_OUTPUT"
             echo "🤖 Guardian: CONFIDENCE $CONF% - AUTO-MERGE ENABLED"
 
             # In production: gh pr merge "$PR" --auto --delete-branch
           else
+            REASON=$(IFS='; '; echo "${REASONS[*]}")
             echo "decision=review-required" >> "$GITHUB_OUTPUT"
-            echo "🤖 Guardian: CONFIDENCE $CONF% - MANUAL REVIEW REQUIRED"
+            echo "reason=$REASON" >> "$GITHUB_OUTPUT"
+            echo "🤖 Guardian: CONFIDENCE $CONF% - MANUAL REVIEW REQUIRED ($REASON)"
           fi
 
       - name: Post Decision
@@ -132,11 +157,12 @@ jobs:
           PR: ${{ steps.pr-info.outputs.pr_number }}
           DECISION: ${{ steps.decision.outputs.decision }}
           CONF: ${{ steps.confidence.outputs.confidence }}
+          REASON: ${{ steps.decision.outputs.reason }}
         run: |
           if [ "$DECISION" = "auto-merge" ]; then
             BODY="🤖 **Guardian Decision**: AUTO-MERGE (Confidence: $CONF%)"
             gh pr comment "$PR" --body "$BODY"
           else
-            BODY="🤖 **Guardian Decision**: Manual review required. CI must pass and confidence must be ≥70%."
+            BODY="🤖 **Guardian Decision**: Manual review required (Confidence: $CONF%). Reason: $REASON."
             gh pr comment "$PR" --body "$BODY"
           fi

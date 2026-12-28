@@ -24,20 +24,11 @@ pub struct BusEvent {
     pub ts: Option<String>,
 }
 
-/// Reads the bus bearer token from `GESTALT_BUS_TOKEN`, falling back to `GESTALT_API_TOKEN`.
-pub fn bus_auth_token() -> Option<String> {
-    ["GESTALT_BUS_TOKEN", "GESTALT_API_TOKEN"]
-        .iter()
-        .filter_map(|k| std::env::var(k).ok())
-        .map(|t| t.trim().to_string())
-        .find(|t| !t.is_empty())
-}
-
 /// Builds a WebSocket handshake request, attaching `Authorization: Bearer <token>` when set.
 pub fn build_ws_request(ws_url: &str, token: Option<&str>) -> anyhow::Result<Request<()>> {
     let mut request = ws_url.into_client_request()?;
-    if let Some(tok) = token.map(str::trim).filter(|t| !t.is_empty()) {
-        let header_value = HeaderValue::from_str(&format!("Bearer {tok}"))
+    if let Some(header) = gestalt_router::bus_security::format_bearer_header(token) {
+        let header_value = HeaderValue::from_str(&header)
             .map_err(|_| anyhow::anyhow!("Invalid characters in bus auth token header"))?;
         request.headers_mut().insert(AUTHORIZATION, header_value);
     }
@@ -85,7 +76,8 @@ pub async fn run_subscribe(
         println!("🔌 Connecting to WebSocket at {}", ws_url);
     }
 
-    let request = build_ws_request(ws_url, bus_auth_token().as_deref())?;
+    let token = gestalt_router::bus_security::configured_bus_token();
+    let request = build_ws_request(ws_url, token.as_deref())?;
     let (ws_stream, _) = connect_async(request).await?;
     if !json {
         println!("✅ Connected! Waiting for events...");
